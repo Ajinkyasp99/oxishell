@@ -5400,13 +5400,17 @@ fn double_clicking_a_tab_renames_it() {
 }
 
 /// Drain ready events, failing if they continuously reschedule themselves.
+#[track_caller]
 fn pump_bounded(ms: u64) {
     let context = glib::MainContext::default();
     let until = Instant::now() + Duration::from_millis(ms);
     while Instant::now() < until {
-        let deadline = Instant::now() + Duration::from_millis(250);
+        // Tab creation runs a 180 ms enter animation plus initial layout and
+        // shell startup; allow up to 1 s for a single burst to drain under
+        // software rendering while still catching an infinite main-loop spin.
+        let deadline = Instant::now() + Duration::from_millis(1000);
         while context.pending() {
-            assert!(Instant::now() < deadline, "the main loop did not drain within 250 ms");
+            assert!(Instant::now() < deadline, "the main loop did not drain within 1000 ms");
             context.iteration(false);
         }
         std::thread::sleep(Duration::from_millis(2));
