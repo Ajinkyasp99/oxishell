@@ -60,7 +60,7 @@ enum Cmd {
         message: Option<String>,
         #[arg(long)]
         session: Option<String>,
-        /// Read the hook's JSON payload from stdin (Claude Code, Codex, Gemini, Qoder)
+        /// Read the hook's JSON payload from stdin (Claude Code, Codex, Gemini, Antigravity, Qoder)
         #[arg(long)]
         stdin_json: bool,
         /// Treat the last argument as a Codex `notify` JSON payload
@@ -215,7 +215,7 @@ enum NotifCmd {
 
 #[derive(Subcommand)]
 enum HooksCmd {
-    /// Install hooks for an agent (claude, codex, gemini, qoder, opencode) or --all found on PATH
+    /// Install hooks for an agent (claude, codex, gemini, agy, qoder, opencode) or --all found on PATH
     Install {
         agent: Option<String>,
         #[arg(long)]
@@ -243,13 +243,6 @@ fn env_pane() -> Option<u64> {
 
 fn on_path(bin: &str) -> bool {
     std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(bin).is_file()))
-}
-
-fn agent_binary(agent: &str) -> &str {
-    match agent {
-        "qoder" => "qodercli",
-        a => a,
-    }
 }
 
 fn main() -> ExitCode {
@@ -366,16 +359,22 @@ fn main() -> ExitCode {
             payload,
         } => {
             // Hooks must never break the agent: outside oxishell, or on any error, exit 0.
-            let Some(pane) = env_pane() else { return ExitCode::SUCCESS };
+            let pane = env_pane();
             let mut state = state;
             let (mut session, mut message) = (session, message);
             let mut payload_v = None;
-            if stdin_json && !std::io::stdin().is_terminal() {
+            if stdin_json && (pane.is_some() || agent == "agy") && !std::io::stdin().is_terminal() {
                 let mut buf = String::new();
                 let _ = std::io::stdin().take(1 << 20).read_to_string(&mut buf);
                 payload_v = serde_json::from_str::<Value>(&buf).ok();
             }
-            if stdin_json && matches!(agent.as_str(), "codex" | "claude") && payload_v.as_ref().is_none_or(|v| !v.is_object()) {
+            if agent == "agy" {
+                if let Some(reply) = agents::agy_hook_reply(payload_v.as_ref()) {
+                    println!("{reply}");
+                }
+            }
+            let Some(pane) = pane else { return ExitCode::SUCCESS };
+            if stdin_json && matches!(agent.as_str(), "codex" | "claude" | "agy") && payload_v.as_ref().is_none_or(|v| !v.is_object()) {
                 return ExitCode::SUCCESS;
             }
             if codex_json {
@@ -390,7 +389,10 @@ fn main() -> ExitCode {
                 hook = agents::parse_hook_payload(&agent, v);
                 if codex_json {
                     hook.event = Some(agents::HookEvent::Complete);
-                } else if matches!(agent.as_str(), "codex" | "claude") && v.get("hook_event_name").is_some() && hook.event.is_none() {
+                } else if matches!(agent.as_str(), "codex" | "claude" | "agy")
+                    && (v.get("hook_event_name").is_some() || v.get("hookEventName").is_some())
+                    && hook.event.is_none()
+                {
                     return ExitCode::SUCCESS;
                 }
                 if agent == "codex"
@@ -440,13 +442,13 @@ fn main() -> ExitCode {
             match c {
                 HooksCmd::List => Ok(json!(agents::SUPPORTED
                     .iter()
-                    .map(|a| json!({"agent": a, "on_path": on_path(agent_binary(a))}))
+                    .map(|a| json!({"agent": a, "on_path": on_path(agents::binary(a))}))
                     .collect::<Vec<_>>())),
                 HooksCmd::Install { agent, all } => {
                     let targets: Vec<String> = if all {
                         agents::SUPPORTED
                             .iter()
-                            .filter(|a| on_path(agent_binary(a)))
+                            .filter(|a| on_path(agents::binary(a)))
                             .map(|a| a.to_string())
                             .collect()
                     } else {

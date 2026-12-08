@@ -3,7 +3,7 @@
 Any terminal agent runs in an oxishell pane like any other program. What the integration adds:
 
 1. **Identification (no setup)** — the foreground process name is matched against known agents
-   (`claude`, `codex`, `opencode`, `gemini`, `qodercli`, `cursor-agent`, `amp`, `aider`). The sidebar then
+   (`claude`, `codex`, `opencode`, `gemini`, `agy`, `qodercli`, `cursor-agent`, `amp`, `aider`). The sidebar then
    lists the agent with a grey dot. This only says which program is in the foreground; it does not
    claim to know whether the agent is thinking or waiting.
 2. **State and notifications (hooks)** — agents that offer hooks report real events. oxishell shows
@@ -34,13 +34,13 @@ renamed shows its name. All of this is the same on Linux and macOS.
   `?` when it needs input (it does not blink), a green `✓` when done, a grey `·` when detected without
   hooks. The animation pauses while the window is not focused. The workspace name carries the same glyph
   for its most urgent agent (needs input, then running, then done).
-- **Logo**: a small one-colour mark of the agent (Claude, Codex, Gemini; a terminal mark for the others)
+- **Logo**: a small one-colour mark of the agent (Claude, Codex, Gemini, Antigravity; a terminal mark for the others)
   instead of its name. Hover the line for the name. The workspace's folder path is not shown.
 - **Summary**: the terminal title the agent sets (Claude Code sets a short task title), with spinner
   glyphs removed. A title that was already there when the agent started is the shell's own and is never
   used, nor is one that only names the agent. Without a title, the first line of the last prompt you
-  submitted (from the `UserPromptSubmit` hook payload). "Needs input: " is prefixed while it waits.
-- **Model**: only when the agent reports it (Codex hook payloads, Claude Code's status-line payload),
+  submitted (from the `UserPromptSubmit` or `PreInvocation` hook payload). "Needs input: " is prefixed while it waits.
+- **Model**: only when the agent reports it (Codex/Antigravity hook payloads, Claude Code's status-line payload),
   shortened (`claude-opus-5-5` → `opus`, `gpt-5-codex` → `gpt-5`). Never guessed.
 - **Age**: time since the last hook event or title change, refreshed every 30 s.
 
@@ -59,6 +59,7 @@ oxi hooks uninstall claude
 |---|---|---|
 | Claude Code | `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR`) | UserPromptSubmit and input resolution → running, questions and permission or elicitation prompts → waiting, Stop → done, StopFailure / SessionEnd → ended |
 | Gemini CLI | `~/.gemini/settings.json` | BeforeAgent → running, AfterAgent → done, SessionEnd → ended |
+| Antigravity (`agy`) | `~/.gemini/config/hooks.json` | SessionStart → idle, PreInvocation → running, `ask_question` PreToolUse → waiting, `ask_question` PostToolUse → running, Stop → done (or ended when canceled) |
 | Qoder CLI | `~/.qoder/settings.json` | Stop → done, SessionEnd → ended |
 | Codex CLI | `~/.codex/config.toml` (or `$CODEX_HOME/config.toml`, inline `hooks`) | UserPromptSubmit / PreModelRequest / PostToolUse → running, PermissionRequest / request_user_input PreToolUse → waiting, Stop → done, Interrupt / SessionEnd → ended |
 | OpenCode | `~/.config/opencode/plugins/oxishell.js` | session.status busy → running, session.idle → done, permission → waiting |
@@ -74,11 +75,12 @@ Event names use each agent's native hook system. Notes:
   oxishell-managed `notify` entry with lifecycle hooks to avoid duplicate completion alerts.
 - The hook command exits 0 silently when not running inside oxishell, or if the app is not reachable, so
   hooks never break the agent.
-- On Linux and macOS, Claude and Codex hook events follow the foreground agent in the pane. When its
+- On Linux and macOS, Claude, Codex, and Antigravity hook events follow the foreground agent in the pane. When its
   terminal returns to the shell, the live status clears and the session id stays available for resume.
   Duplicate input and completion reports are coalesced. Resolved input alerts remain in history,
   marked read, and OxiShell withdraws their freedesktop and GTK notifications. Claude idle and
-  informational notices are skipped.
+  informational notices are skipped. Antigravity's `oxishell` entry in `~/.gemini/config/hooks.json`
+  is managed alongside any existing named hooks, and subagent events (`parentConversationId`) are ignored.
 - Reinstall the Claude and Codex hooks after upgrading to load the current event filters. Restart your
   agents and review the Codex hooks in `/hooks` when prompted. Qoder's state appears when a turn finishes.
 

@@ -1658,7 +1658,7 @@ impl App {
             let p = i.panes.get_mut(&pane).ok_or(format!("no such pane: {pane}"))?;
             let mut retired = None;
             // Existing oxi versions send the session id without the event name.
-            let terminal_hook = matches!(agent, "claude" | "codex") && (event.is_some() || session.is_some());
+            let terminal_hook = matches!(agent, "claude" | "codex" | "agy") && (event.is_some() || session.is_some());
             if terminal_hook {
                 let Some(group) = p.foreground_job() else { return Ok(()) };
                 let owner = crate::meta::agent_at_pid(group);

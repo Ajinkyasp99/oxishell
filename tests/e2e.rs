@@ -112,7 +112,7 @@ impl Env {
         self.wait_text(pane, &format!("\n{ready}"));
     }
 
-    fn hook(&self, command: &str, pane: Option<u64>, payload: Value) {
+    fn hook_stdout(&self, command: &str, pane: Option<u64>, payload: Value) -> String {
         use std::io::Write;
         let mut cmd = Command::new("/bin/sh");
         cmd.args(["-c", command])
@@ -129,7 +129,13 @@ impl Env {
         // Outside oxishell the hook can exit before reading stdin.
         let _ = child.stdin.take().unwrap().write_all(payload.to_string().as_bytes());
         let out = child.wait_with_output().unwrap();
-        assert!(out.status.success() && out.stdout.is_empty() && out.stderr.is_empty(), "{out:?}");
+        assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    fn hook(&self, command: &str, pane: Option<u64>, payload: Value) {
+        let stdout = self.hook_stdout(command, pane, payload);
+        assert!(stdout.is_empty(), "unexpected stdout: {stdout:?}");
     }
 
     fn wait_notifications(&self, count: usize) -> Value {
@@ -786,6 +792,125 @@ fn claude_hooks_only_alert_for_input_and_completion() {
     send("StopFailure", json!({"error": "rate_limit"}));
     assert_eq!(notes().len(), 3);
     e.stop(app);
+}
+
+#[test]
+fn agy_hooks_install_lifecycle_and_uninstall() {
+    if !have_display() {
+        return;
+    }
+    let e = Env::new("agy");
+    let config_dir = e.root.join("home/.gemini/config");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    let hooks_path = config_dir.join("hooks.json");
+    let original = json!({
+        "lint-checker": {
+            "PostToolUse": [{"matcher": "run_command", "hooks": [{"type": "command", "command": "./lint.sh"}]}]
+        }
+    });
+    std::fs::write(&hooks_path, serde_json::to_string_pretty(&original).unwrap()).unwrap();
+    let manage = |action: &str| {
+        Command::new(env!("CARGO_BIN_EXE_oxi"))
+            .args(["hooks", action, "agy"])
+            .env("HOME", e.root.join("home"))
+            .output()
+            .unwrap()
+    };
+    let installed = manage("install");
+    assert!(installed.status.success(), "{:?}", installed);
+    let report: Value = serde_json::from_slice(&installed.stdout).unwrap();
+    assert_eq!(report["installed"][0]["file"], hooks_path.to_string_lossy().as_ref());
+    assert!(hooks_path.with_extension("json.oxishell.bak").exists());
+    let text = std::fs::read_to_string(&hooks_path).unwrap();
+    assert!(manage("install").status.success());
+    assert_eq!(std::fs::read_to_string(&hooks_path).unwrap(), text);
+    let doc: Value = serde_json::from_str(&text).unwrap();
+
+    let app = e.start();
+    let pane = first_pane(&e);
+    e.start_agent_fixture(pane, "agy");
+    e.ok("workspace.create", json!({"name": "Other workspace"}));
+    let send = |event: &str, extra: Value, inside: bool| -> String {
+        let command = match event {
+            "PreToolUse" | "PostToolUse" => doc["oxishell"][event][0]["hooks"][0]["command"].as_str().unwrap(),
+            _ => doc["oxishell"][event][0]["command"].as_str().unwrap(),
+        };
+        let mut payload = json!({"conversationId": "agy-conv-1", "hookEventName": event, "executionId": "exec-1"});
+        payload.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        e.hook_stdout(command, inside.then_some(pane), payload)
+    };
+    let assert_state = |state: &str| {
+        let info = e.panes().into_iter().find(|p| p["id"] == pane).unwrap();
+        assert_eq!(info["agent"]["agent"], "agy");
+        assert_eq!(info["agent"]["state"], state);
+    };
+
+    assert_eq!(
+        send("SessionStart", json!({"modelName": "gemini-4-hydrogen-high"}), true).trim(),
+        "{}"
+    );
+    assert_state("idle");
+    assert_eq!(
+        send("PreInvocation", json!({"invocationNum": 0, "lastUserInput": "Fix tests"}), true).trim(),
+        "{}"
+    );
+    assert_state("running");
+    assert_eq!(
+        send(
+            "PreToolUse",
+            json!({"toolCall": {"id": "call-1", "name": "ask_question", "args": {"questions": [{"question": "Which option?"}]}}}),
+            true,
+        ),
+        ""
+    );
+    let notes = e.wait_notifications(1);
+    assert_state("waiting");
+    assert_eq!(notes[0]["title"], "Antigravity needs input");
+    assert_eq!(notes[0]["body"], "Which option?");
+    assert_eq!(
+        send("PostToolUse", json!({"toolCall": {"id": "call-1", "name": "ask_question"}}), true).trim(),
+        "{}"
+    );
+    assert_state("running");
+    assert_eq!(e.ok("notification.list", json!({}))[0]["read"], true);
+    // Subagent stop is ignored; parent stop notifies and emits {"decision":""}.
+    assert_eq!(
+        send(
+            "Stop",
+            json!({"parentConversationId": "agy-conv-1", "terminationReason": "NO_TOOL_CALL"}),
+            true
+        )
+        .trim(),
+        "{\"decision\":\"\"}"
+    );
+    assert_state("running");
+    assert_eq!(
+        send("Stop", json!({"terminationReason": "NO_TOOL_CALL"}), true).trim(),
+        "{\"decision\":\"\"}"
+    );
+    assert_state("idle");
+    let notes = e.ok("notification.list", json!({}));
+    assert_eq!(notes.as_array().unwrap().len(), 2);
+    assert_eq!(notes[1]["title"], "Antigravity finished");
+    // Outside oxishell: still emits valid JSON reply and skips IPC.
+    assert_eq!(send("PreInvocation", json!({"invocationNum": 0}), false).trim(), "{}");
+    assert_eq!(
+        send("Stop", json!({"terminationReason": "NO_TOOL_CALL"}), false).trim(),
+        "{\"decision\":\"\"}"
+    );
+    assert_state("idle");
+
+    e.stop(app);
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(e.root.join("state/oxishell/session.json")).unwrap()).unwrap();
+    assert_eq!(saved["panes"][pane.to_string()]["agent"], "agy");
+    assert_eq!(saved["panes"][pane.to_string()]["agent_session"], "agy-conv-1");
+
+    assert!(manage("uninstall").status.success());
+    let after: Value = serde_json::from_str(&std::fs::read_to_string(&hooks_path).unwrap()).unwrap();
+    assert_eq!(after, original);
+    std::fs::write(&hooks_path, "{broken").unwrap();
+    assert!(!manage("install").status.success());
+    assert_eq!(std::fs::read_to_string(&hooks_path).unwrap(), "{broken");
 }
 
 #[test]

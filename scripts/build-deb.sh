@@ -86,7 +86,7 @@ Homepage: https://github.com/Ajinkyasp99/oxishell
 Description: terminal workspaces and split panes for AI coding agents
  Native GTK4/libadwaita terminal (VTE) with a vertical workspace sidebar,
  nested split panes, git/port metadata, notification rings for coding agents
- (Claude Code, Codex, Gemini CLI, Qoder, OpenCode), a command palette and a
+ (Claude Code, Codex, Antigravity, Gemini CLI, Qoder, OpenCode), a command palette and a
  local CLI/socket API ("oxi"). Inspired by cmux for macOS.
 C
 # Refresh desktop caches when available (no-ops otherwise).

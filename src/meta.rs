@@ -56,6 +56,7 @@ pub const AGENTS: &[(&str, &[&str])] = &[
     ("codex", &["codex"]),
     ("opencode", &["opencode"]),
     ("gemini", &["gemini"]),
+    ("agy", &["agy"]),
     ("qoder", &["qodercli"]),
     ("cursor", &["cursor-agent"]),
     ("amp", &["amp"]),
@@ -338,6 +339,7 @@ mod tests {
     #[test]
     fn agent_identification() {
         assert_eq!(agent_for_process("claude", &[]), Some("claude"));
+        assert_eq!(agent_for_process("agy", &[]), Some("agy"));
         assert_eq!(
             agent_for_process("node", &["node".into(), "/usr/lib/node_modules/.bin/codex".into()]),
             Some("codex")

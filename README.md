@@ -137,6 +137,7 @@ After launch, [set up your first workspace](#getting-started-with-ai-agents).
 | --- | :---: | :---: | :---: |
 | Claude Code | Yes | Yes | Yes |
 | OpenAI Codex CLI with lifecycle hooks | Yes | Yes | Yes |
+| Antigravity CLI (`agy`) | Yes | Yes | Yes |
 | Gemini CLI | Yes | — | Yes |
 | Qoder CLI | — | — | Yes |
 | OpenCode plugin | Yes | Yes | Yes |

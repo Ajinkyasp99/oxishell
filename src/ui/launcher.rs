@@ -17,7 +17,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 /// Agents the launcher offers, in menu order.
-const AGENTS: &[&str] = &["claude", "codex", "gemini", "opencode", "qoder"];
+const AGENTS: &[&str] = &["claude", "codex", "gemini", "agy", "opencode", "qoder"];
 
 /// Model choices for agents whose CLI takes stable model aliases: (label,
 /// value for the agent's model flag; `None` keeps its default).
@@ -34,11 +34,11 @@ fn models(agent: &str) -> &'static [(&'static str, Option<&'static str>)] {
 }
 
 /// Effort levels for agents whose CLI takes one: (label, value; `None`
-/// keeps the agent's own setting). Claude Code: `--effort`; Codex: its
-/// `model_reasoning_effort` setting through `-c`.
+/// keeps the agent's own setting). Claude Code & Antigravity: `--effort`;
+/// Codex: its `model_reasoning_effort` setting through `-c`.
 fn efforts(agent: &str) -> &'static [(&'static str, Option<&'static str>)] {
     match agent {
-        "claude" => &[
+        "claude" | "agy" => &[
             ("Default", None),
             ("Low", Some("low")),
             ("Medium", Some("medium")),
@@ -58,7 +58,7 @@ fn efforts(agent: &str) -> &'static [(&'static str, Option<&'static str>)] {
 
 /// Whether the agent's CLI takes a first prompt on its command line.
 fn takes_prompt(agent: &str) -> bool {
-    matches!(agent, "claude" | "codex" | "gemini")
+    matches!(agent, "claude" | "codex" | "gemini" | "agy")
 }
 
 /// The shell command that starts `agent` with `model`, `effort` and a first
@@ -71,7 +71,7 @@ pub fn command(agent: &str, model: Option<&str>, effort: Option<&str>, prompt: &
     }
     if let Some(e) = effort.filter(|e| efforts(agent).iter().any(|(_, v)| *v == Some(*e))) {
         match agent {
-            "claude" => {
+            "claude" | "agy" => {
                 cmd.push_str(" --effort ");
                 cmd.push_str(&crate::agents::shell_quote(e));
             }
@@ -84,8 +84,8 @@ pub fn command(agent: &str, model: Option<&str>, effort: Option<&str>, prompt: &
     }
     let prompt = prompt.trim();
     if !prompt.is_empty() && takes_prompt(agent) {
-        // Gemini only stays interactive with its prompt behind -i.
-        if agent == "gemini" {
+        // Gemini and Antigravity only stay interactive with their prompt behind -i.
+        if matches!(agent, "gemini" | "agy") {
             cmd.push_str(" -i");
         }
         cmd.push(' ');
@@ -123,7 +123,7 @@ fn items(query: &str, tabs: &[(TabId, String, String)]) -> Vec<Item> {
     v.extend(
         AGENTS
             .iter()
-            .filter(|a| crate::agents::display_name(a).to_lowercase().contains(&q))
+            .filter(|a| a.to_lowercase().contains(&q) || crate::agents::display_name(a).to_lowercase().contains(&q))
             .map(|a| Item::Agent(a)),
     );
     v
@@ -600,6 +600,7 @@ mod tests {
         );
         assert_eq!(command("codex", None, None, "it's done?"), "codex 'it'\\''s done?'");
         assert_eq!(command("gemini", None, None, "hi"), "gemini -i hi");
+        assert_eq!(command("agy", None, None, "hi"), "agy -i hi");
         // No model aliases or first prompt known for these: started plain.
         assert_eq!(command("codex", Some("opus"), None, ""), "codex");
         assert_eq!(command("qoder", None, None, "hi"), "qodercli");
@@ -610,6 +611,7 @@ mod tests {
     fn effort_goes_to_the_flag_each_agent_reads() {
         assert_eq!(command("claude", None, Some("high"), ""), "claude --effort high");
         assert_eq!(command("claude", None, Some("max"), "go"), "claude --effort max go");
+        assert_eq!(command("agy", None, Some("xhigh"), "go"), "agy --effort xhigh -i go");
         assert_eq!(command("codex", None, Some("low"), ""), "codex -c 'model_reasoning_effort=\"low\"'");
         // Not a level that agent has, or an agent without one: left out.
         assert_eq!(command("codex", None, Some("max"), ""), "codex");
@@ -637,6 +639,8 @@ mod tests {
                 Item::Agent("claude")
             ]
         );
+        assert_eq!(items("agy", &tabs), vec![Item::Agent("agy")]);
+        assert_eq!(items("antigrav", &tabs), vec![Item::Agent("agy")]);
         assert!(items("nothing here", &tabs).is_empty());
     }
 }
