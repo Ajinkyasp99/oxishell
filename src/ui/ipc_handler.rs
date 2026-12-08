@@ -92,7 +92,10 @@ fn pane_json(a: &AppRc, pane: u64) -> Value {
             "title": p.term.window_title().map(|t| t.to_string()),
             "git": p.git,
             "ports": p.ports,
-            "agent": p.agent.as_ref().map(|(a, s, m)| json!({"agent": a, "state": s, "message": m})),
+            "agent": p.agent.as_ref().map(|(a, s, m)| {
+                let state = if p.pending_agent_input.is_some() { AgentState::Running } else { *s };
+                json!({"agent": a, "state": state, "message": m})
+            }),
             "detected_agent": p.fg_agent,
             "agent_summary": p.agent_summary(),
             "agent_title": p.agent_title,
@@ -329,6 +332,12 @@ fn handle(a: &AppRc, method: &str, p: &Value) -> Result<Value, String> {
                 return Err(format!("no such pane: {pane}"));
             }
             a.usage_footer.claude.borrow_mut().update(pane, crate::usage::claude(p));
+            // The session's running token count, for Stats & usage.
+            let session = param_str(p, "session")?
+                .filter(|s| !s.is_empty() && s.len() <= 128 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+            if let (Some(session), Some(tokens)) = (session, param_u64(p, "tokens")?) {
+                super::activity::tokens("claude", session, tokens, true);
+            }
             if let Some(model) = param_str(p, "model")?
                 .map(|m| crate::notify::sanitize(m, 64))
                 .filter(|m| !m.is_empty())
@@ -359,11 +368,17 @@ fn handle(a: &AppRc, method: &str, p: &Value) -> Result<Value, String> {
             let model = param_str(p, "model")?
                 .map(|m| crate::notify::sanitize(m, 64))
                 .filter(|m| !m.is_empty());
+            let event = serde_json::from_value(p["hook_event"].clone()).map_err(|_| "invalid hook_event")?;
             let info = crate::agents::HookInfo {
                 session,
                 message,
                 prompt,
                 model,
+                event,
+                turn: param_str(p, "turn")?.filter(|s| !s.is_empty() && s.len() <= 128).map(str::to_owned),
+                tool_use: param_str(p, "tool_use")?
+                    .filter(|s| !s.is_empty() && s.len() <= 128)
+                    .map(str::to_owned),
             };
             a.agent_event(pane, agent, state, info)?;
             Ok(json!({"pane": pane}))

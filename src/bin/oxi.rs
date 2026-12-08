@@ -70,7 +70,7 @@ enum Cmd {
         marker: Option<String>,
         payload: Option<String>,
     },
-    /// Forward Claude status-line usage to the sidebar; silent outside oxishell.
+    /// Forward Claude status-line usage to the status bar; silent outside oxishell.
     AgentUsage {
         /// Existing status-line command to run with the original stdin and output
         #[arg(long)]
@@ -321,13 +321,20 @@ fn main() -> ExitCode {
             }
             if let Some(pane) = env_pane() {
                 if let Ok(payload) = serde_json::from_slice::<Value>(&input) {
-                    // Only quota fields and the model name leave this process, never
+                    // Only quota fields, the session's token count (for Stats &
+                    // usage) and the model name leave this process, never
                     // transcript/context data.
                     let model = payload.pointer("/model/display_name").or_else(|| payload.pointer("/model/id"));
+                    let count = |key: &str| payload.pointer(&format!("/context_window/{key}")).and_then(Value::as_u64);
+                    let tokens = match (count("total_input_tokens"), count("total_output_tokens")) {
+                        (None, None) => None,
+                        (i, o) => Some(i.unwrap_or(0) + o.unwrap_or(0)),
+                    };
                     let _ = ipc::call_at_with_timeout(
                         &socket,
                         "agent.usage",
-                        json!({"pane": pane, "rate_limits": payload.get("rate_limits"), "model": model}),
+                        json!({"pane": pane, "rate_limits": payload.get("rate_limits"), "model": model,
+                               "session": payload.get("session_id"), "tokens": tokens}),
                         std::time::Duration::from_millis(250),
                     );
                 }
@@ -368,6 +375,9 @@ fn main() -> ExitCode {
                 let _ = std::io::stdin().take(1 << 20).read_to_string(&mut buf);
                 payload_v = serde_json::from_str::<Value>(&buf).ok();
             }
+            if stdin_json && matches!(agent.as_str(), "codex" | "claude") && payload_v.as_ref().is_none_or(|v| !v.is_object()) {
+                return ExitCode::SUCCESS;
+            }
             if codex_json {
                 payload_v = payload.as_deref().and_then(|p| serde_json::from_str(p).ok());
                 match payload_v.as_ref().and_then(|v| v.get("type")).and_then(Value::as_str) {
@@ -375,19 +385,37 @@ fn main() -> ExitCode {
                     _ => return ExitCode::SUCCESS,
                 }
             }
-            let (mut prompt, mut model) = (None, None);
+            let mut hook = agents::HookInfo::default();
             if let Some(v) = &payload_v {
-                let h = agents::parse_hook_payload(&agent, v);
-                session = session.or(h.session);
-                message = message.or(h.message.map(|m| m.chars().take(300).collect()));
-                prompt = h.prompt.map(|p| p.chars().take(2000).collect::<String>());
-                model = h.model.map(|m| m.chars().take(64).collect::<String>());
+                hook = agents::parse_hook_payload(&agent, v);
+                if codex_json {
+                    hook.event = Some(agents::HookEvent::Complete);
+                } else if matches!(agent.as_str(), "codex" | "claude") && v.get("hook_event_name").is_some() && hook.event.is_none() {
+                    return ExitCode::SUCCESS;
+                }
+                if agent == "codex"
+                    && v["hook_event_name"] == "PermissionRequest"
+                    && hook.event.is_some()
+                    && agents::codex_uses_auto_review(v, &oxishell::usage::codex_home())
+                {
+                    hook.event = Some(agents::HookEvent::AutoReview);
+                }
+                session = session.or(hook.session);
+                message = message.or(hook.message.map(|m| m.chars().take(300).collect()));
             }
-            let Some(state) = state else { return ExitCode::SUCCESS };
+            let state = match (hook.event, state) {
+                // Older desktop builds only understand the coarse state.
+                (Some(agents::HookEvent::AutoReview), _) => json!(agents::AgentState::Running),
+                (Some(event), _) => json!(event.state()),
+                (None, Some(state)) => json!(state),
+                _ => return ExitCode::SUCCESS,
+            };
             let r = call(
                 "agent.event",
                 json!({"pane": pane, "agent": agent, "state": state, "message": message, "session": session,
-                       "prompt": prompt, "model": model}),
+                       "prompt": hook.prompt.map(|p| p.chars().take(2000).collect::<String>()),
+                       "model": hook.model.map(|m| m.chars().take(64).collect::<String>()),
+                       "hook_event": hook.event, "turn": hook.turn, "tool_use": hook.tool_use}),
             );
             if let Err(e) = r {
                 if std::env::var_os("OXISHELL_DEBUG").is_some() {

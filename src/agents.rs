@@ -7,7 +7,7 @@
 //!
 //! | Agent       | File                              | Events used                                       |
 //! |-------------|-----------------------------------|---------------------------------------------------|
-//! | Claude Code | ~/.claude/settings.json           | UserPromptSubmit, Notification, Stop, SessionEnd |
+//! | Claude Code | ~/.claude/settings.json           | UserPromptSubmit, Notification, tool hooks, Stop, ... |
 //! | Gemini CLI  | ~/.gemini/settings.json           | BeforeAgent, AfterAgent, SessionEnd               |
 //! | Qoder CLI   | ~/.qoder/settings.json            | Stop, SessionEnd                                  |
 //! | Codex CLI   | ~/.codex/config.toml (`hooks`)    | UserPromptSubmit, PermissionRequest, Stop, ...     |
@@ -80,14 +80,22 @@ pub fn display_name(agent: &str) -> String {
 fn nested_events(agent: &str) -> &'static [(&'static str, &'static str)] {
     match agent {
         "claude" => &[
+            ("SessionStart", "idle"),
             ("UserPromptSubmit", "running"),
             ("Notification", "waiting"),
+            ("PreToolUse", "waiting"),
+            ("PostToolUse", "running"),
+            ("PostToolUseFailure", "running"),
+            ("PermissionDenied", "running"),
+            ("ElicitationResult", "running"),
             ("Stop", "idle"),
+            ("StopFailure", "idle"),
             ("SessionEnd", "ended"),
         ],
         "gemini" => &[("BeforeAgent", "running"), ("AfterAgent", "idle"), ("SessionEnd", "ended")],
         "qoder" => &[("Stop", "idle"), ("SessionEnd", "ended")],
         "codex" => &[
+            ("SessionStart", "idle"),
             ("UserPromptSubmit", "running"),
             ("PreModelRequest", "running"),
             ("PermissionRequest", "waiting"),
@@ -176,9 +184,15 @@ pub fn install_nested(settings: &mut Value, agent: &str, cli: &str) -> Result<()
             10
         };
         let mut group = json!({"hooks": [{"type": "command", "command": hook_command(cli, agent, state), "timeout": timeout}]});
-        if agent == "codex" && *event == "PreToolUse" {
-            // Only an explicit question means waiting; other tools are still work.
-            group["matcher"] = json!("^request_user_input$");
+        let matcher = match (agent, *event) {
+            ("claude" | "codex", "SessionStart") => Some("^(startup|resume|clear|fork)$"),
+            ("claude", "Notification") => Some("^(permission_prompt|elicitation_dialog|elicitation_url_dialog)$"),
+            ("claude", "PreToolUse") => Some("^AskUserQuestion$"),
+            ("codex", "PreToolUse") => Some("^request_user_input$"),
+            _ => None,
+        };
+        if let Some(matcher) = matcher {
+            group["matcher"] = json!(matcher);
         }
         groups.push(group);
     }
@@ -394,22 +408,130 @@ pub struct HookInfo {
     pub prompt: Option<String>,
     /// Model id or display name, when the agent reports one.
     pub model: Option<String>,
+    pub event: Option<HookEvent>,
+    pub turn: Option<String>,
+    pub tool_use: Option<String>,
+}
+
+/// Lifecycle meaning of a Codex or Claude hook, distinct from the state shown
+/// in the pane. Starting and interrupting a session are silent transitions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HookEvent {
+    Start,
+    Prompt,
+    ModelRequest,
+    ToolResult,
+    Input,
+    /// A hook ran before the agent displayed a permission or question prompt.
+    ProvisionalInput,
+    /// Codex is routing a permission request through automatic review.
+    AutoReview,
+    Complete,
+    Interrupt,
+    End,
+}
+
+impl HookEvent {
+    pub fn from_payload(agent: &str, v: &Value) -> Option<Self> {
+        if !matches!(agent, "codex" | "claude") {
+            return None;
+        }
+        let field = |name| v.get(name).and_then(Value::as_str);
+        // Codex can run tool hooks on behalf of a subagent in the parent session.
+        if agent == "codex" && (v.get("subagent").is_some_and(|s| !s.is_null()) || field("agent_id").is_some_and(|s| !s.is_empty())) {
+            return None;
+        }
+        Some(match (agent, field("hook_event_name")?) {
+            (_, "SessionStart") if field("source") != Some("compact") => Self::Start,
+            (_, "UserPromptSubmit") => Self::Prompt,
+            ("codex", "PreModelRequest") => Self::ModelRequest,
+            ("codex", "PermissionRequest") => Self::ProvisionalInput,
+            ("codex", "PreToolUse") if field("tool_name") == Some("request_user_input") => Self::ProvisionalInput,
+            ("claude", "PreToolUse") if field("tool_name") == Some("AskUserQuestion") => Self::ProvisionalInput,
+            ("claude", "Notification")
+                if matches!(
+                    field("notification_type"),
+                    Some("permission_prompt" | "elicitation_dialog" | "elicitation_url_dialog")
+                ) =>
+            {
+                Self::Input
+            }
+            (_, "PostToolUse") | ("claude", "PostToolUseFailure" | "PermissionDenied" | "ElicitationResult") => Self::ToolResult,
+            (_, "Stop") => Self::Complete,
+            ("claude", "StopFailure") | ("codex", "Interrupt") => Self::Interrupt,
+            (_, "SessionEnd") => Self::End,
+            _ => return None,
+        })
+    }
+
+    pub fn state(self) -> AgentState {
+        match self {
+            Self::Start | Self::Complete => AgentState::Idle,
+            Self::Prompt | Self::ModelRequest | Self::ToolResult => AgentState::Running,
+            Self::Input | Self::ProvisionalInput | Self::AutoReview => AgentState::Waiting,
+            Self::Interrupt | Self::End => AgentState::Ended,
+        }
+    }
+
+    pub fn notifies(self) -> bool {
+        matches!(self, Self::Input | Self::ProvisionalInput | Self::AutoReview | Self::Complete)
+    }
+}
+
+/// A resumed or overridden turn can use a different reviewer than config.toml.
+/// Look only at the matching turn's metadata in a bounded local rollout tail.
+pub fn codex_uses_auto_review(hook: &Value, root: &Path) -> bool {
+    let auto_review = |reviewer: &str| matches!(reviewer, "auto_review" | "guardian_subagent");
+    let turn_review = || {
+        let turn = hook["turn_id"].as_str()?;
+        let sessions = root.join("sessions").canonicalize().ok()?;
+        let path = Path::new(hook["transcript_path"].as_str()?).canonicalize().ok()?;
+        if !path.starts_with(sessions) || !path.is_file() || path.extension().is_none_or(|ext| ext != "jsonl") {
+            return None;
+        }
+        let (truncated, bytes) = crate::usage::read_rollout_tail(&path)?;
+        const CONTEXT: &[u8] = b"\"turn_context\"";
+        bytes
+            .split_inclusive(|b| *b == b'\n')
+            .skip(usize::from(truncated))
+            .filter_map(|line| {
+                if !line.ends_with(b"\n") || !line.windows(CONTEXT.len()).any(|w| w == CONTEXT) {
+                    return None;
+                }
+                let entry: Value = serde_json::from_slice(line).ok()?;
+                let payload = &entry["payload"];
+                if entry["type"] != "turn_context" || payload["turn_id"].as_str() != Some(turn) {
+                    return None;
+                }
+                payload["approvals_reviewer"].as_str().map(auto_review)
+            })
+            .last()
+    };
+    turn_review().unwrap_or_else(|| {
+        std::fs::read_to_string(root.join("config.toml"))
+            .ok()
+            .and_then(|text| toml::from_str::<toml::Table>(&text).ok())
+            .and_then(|config| config.get("approvals_reviewer").and_then(toml::Value::as_str).map(auto_review))
+            .unwrap_or(false)
+    })
 }
 
 /// Extract session id, message, prompt and model from a hook's stdin payload.
 pub fn parse_hook_payload(agent: &str, v: &Value) -> HookInfo {
     let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
     let session = s("session_id").or_else(|| s("sessionId")).or_else(|| s("thread-id"));
+    let question = || {
+        v.pointer("/tool_input/questions/0/question")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    };
     let message = match agent {
-        "codex" => s("last_assistant_message")
+        "codex" | "claude" => s("last_assistant_message")
             .or_else(|| s("last-assistant-message"))
             .or_else(|| s("message"))
             .or_else(|| v.pointer("/tool_input/description").and_then(Value::as_str).map(str::to_string))
-            .or_else(|| {
-                v.pointer("/tool_input/questions/0/question")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            }),
+            .or_else(question),
         _ => s("message"),
     };
     let model = s("model")
@@ -420,6 +542,9 @@ pub fn parse_hook_payload(agent: &str, v: &Value) -> HookInfo {
         message,
         prompt: s("prompt"),
         model,
+        event: HookEvent::from_payload(agent, v),
+        turn: s("turn_id").or_else(|| s("turn-id")),
+        tool_use: s("tool_use_id"),
     }
 }
 

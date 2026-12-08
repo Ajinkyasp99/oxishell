@@ -31,6 +31,7 @@ install -Dm644 docs/TROUBLESHOOTING.md "$R/usr/share/doc/$PKG/TROUBLESHOOTING.md
 install -Dm644 data/themes/LICENSE-warp-themes "$R/usr/share/doc/$PKG/LICENSE-warp-themes"
 install -Dm644 data/themes/NOTICE.md "$R/usr/share/doc/$PKG/THEMES-NOTICE.md"
 install -Dm644 data/fonts/LICENSE.md "$R/usr/share/doc/$PKG/LICENSE-Hack.md"
+install -Dm644 data/fonts/LICENSE-Inter.txt "$R/usr/share/doc/$PKG/LICENSE-Inter.txt"
 install -Dm644 data/fonts/NOTICE.md "$R/usr/share/doc/$PKG/FONTS-NOTICE.md"
 cat > "$R/usr/share/doc/$PKG/copyright" <<C
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
@@ -47,7 +48,13 @@ License: Apache-2.0
  Theme data compiled into the binary comes from https://github.com/warpdotdev/themes.
  See /usr/share/doc/oxishell/LICENSE-warp-themes.
 
-Files: data/fonts/*
+Files: data/fonts/InterVariable.ttf
+Copyright: 2016 The Inter Project Authors
+License: OFL-1.1
+ Unmodified Inter font, bundled in the binary for the app interface.
+ See /usr/share/doc/oxishell/LICENSE-Inter.txt and FONTS-NOTICE.md.
+
+Files: data/fonts/Hack-*
 Copyright: 2018 Source Foundry Authors; 2003 Bitstream Inc.
 License: MIT and Bitstream-Vera
  Unmodified Hack fonts, bundled in the binary.

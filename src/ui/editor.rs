@@ -1,0 +1,1469 @@
+//! Editor tabs: each open file is a tab in its workspace's tab bar, beside
+//! the terminal tabs, with a GtkSourceView editor (syntax highlighting, line
+//! numbers) under a path bar. A file opened with a single click in the
+//! explorer is a preview tab (italic) that the next single click replaces;
+//! a double click, or any edit, pins it. Same on Linux and macOS; saving is
+//! Ctrl+S on Linux and ⌘S on macOS.
+
+use super::links::{self, FileTarget};
+use super::project_files::GitMarks;
+use super::AppRc;
+use crate::gitfiles::{self, DiffLine};
+use crate::model::{PaneId, WorkspaceId};
+use gtk4::prelude::*;
+use gtk4::{gio, glib, Orientation};
+use libadwaita as adw;
+use libadwaita::prelude::AdwDialogExt;
+use sourceview5::prelude::*;
+use std::cell::{Cell, RefCell};
+use std::io::{self, Read};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Mutex;
+use std::time::Duration;
+
+pub(super) const MAX_PREVIEW_BYTES: u64 = 1024 * 1024;
+const DISK_CHANGED: &str = "The file changed on disk. Your edits are still here. Reload from disk to use the latest version.";
+const WATCH_DELAY: Duration = Duration::from_millis(100);
+/// A load faster than this never shows "Loading…", so it does not flash.
+const LOADING_DELAY: Duration = Duration::from_millis(150);
+
+pub(super) type DocId = u64;
+
+fn next_id() -> DocId {
+    thread_local!(static NEXT: Cell<DocId> = const { Cell::new(1) });
+    NEXT.with(|n| n.replace(n.get() + 1))
+}
+
+#[derive(Debug)]
+pub(super) enum PreviewError {
+    Io(io::Error),
+    SpecialFile,
+    TooLarge,
+    Binary,
+}
+
+impl From<io::Error> for PreviewError {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+impl PreviewError {
+    fn message(&self) -> String {
+        match self {
+            Self::Io(err) if err.kind() == io::ErrorKind::NotFound => "This file no longer exists.".into(),
+            Self::Io(err) => format!("Couldn't read file: {err}"),
+            Self::SpecialFile => "Only regular files can be opened.".into(),
+            Self::TooLarge => "This file exceeds the 1 MiB editor limit.".into(),
+            Self::Binary => "This file is binary or uses an encoding other than UTF-8.".into(),
+        }
+    }
+
+    fn can_open(&self) -> bool {
+        !matches!(self, Self::Io(err) if err.kind() == io::ErrorKind::NotFound) && !matches!(self, Self::SpecialFile)
+    }
+}
+
+fn read_text(path: &Path) -> Result<String, PreviewError> {
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(PreviewError::SpecialFile);
+    }
+    // Recheck the opened file. A path replaced with a FIFO between the stat
+    // and open must not block the worker.
+    let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(PreviewError::SpecialFile);
+    }
+    if meta.len() > MAX_PREVIEW_BYTES {
+        return Err(PreviewError::TooLarge);
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_PREVIEW_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_PREVIEW_BYTES {
+        return Err(PreviewError::TooLarge);
+    }
+    if bytes.contains(&0) {
+        return Err(PreviewError::Binary);
+    }
+    String::from_utf8(bytes).map_err(|_| PreviewError::Binary)
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct LoadedText {
+    path: PathBuf,
+    text: String,
+}
+
+fn load_text(path: &Path) -> Result<LoadedText, PreviewError> {
+    let path = path.canonicalize()?;
+    let text = read_text(&path)?;
+    Ok(LoadedText { path, text })
+}
+
+fn save_text(path: &Path, original: &LoadedText, text: &str) -> Result<(), String> {
+    static SAVE_LOCK: Mutex<()> = Mutex::new(());
+    if text.len() as u64 > MAX_PREVIEW_BYTES {
+        return Err("This file exceeds the 1 MiB editor limit.".into());
+    }
+    // Two tabs (or workspaces) can be editing the same file. Serialize the
+    // comparison and replacement so two saves cannot pass the same check.
+    let _guard = SAVE_LOCK.lock().map_err(|e| e.to_string())?;
+    if path.canonicalize().as_ref().ok() != Some(&original.path) {
+        return Err(DISK_CHANGED.into());
+    }
+    let file = gio::File::for_path(&original.path);
+    let info = file
+        .query_info(
+            "standard::type,etag::value,access::can-write",
+            gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
+            gio::Cancellable::NONE,
+        )
+        .map_err(|e| e.to_string())?;
+    if info.file_type() != gio::FileType::Regular {
+        return Err(DISK_CHANGED.into());
+    }
+    if !info.boolean("access::can-write") {
+        return Err("This file is read-only.".into());
+    }
+    let etag = info.etag().ok_or("Couldn't verify the current version of this file.")?;
+    if !matches!(read_text(&original.path), Ok(current) if current == original.text) {
+        return Err(DISK_CHANGED.into());
+    }
+    file.replace_contents(
+        text.as_bytes(),
+        Some(etag.as_str()),
+        false,
+        gio::FileCreateFlags::NONE,
+        gio::Cancellable::NONE,
+    )
+    .map(|_| ())
+    .map_err(|e| {
+        if e.matches(gio::IOErrorEnum::WrongEtag) {
+            DISK_CHANGED.into()
+        } else {
+            e.to_string()
+        }
+    })
+}
+
+fn bar_button(icon_name: &str, tooltip: &str, name: &str) -> gtk4::Button {
+    let button = gtk4::Button::builder()
+        .icon_name(icon_name)
+        .tooltip_text(tooltip)
+        .focus_on_click(false)
+        .valign(gtk4::Align::Center)
+        .build();
+    button.set_widget_name(name);
+    button.add_css_class("flat");
+    button.update_property(&[gtk4::accessible::Property::Label(tooltip)]);
+    button
+}
+
+/// Editor colours that follow the app's light or dark look.
+fn style_scheme() -> Option<sourceview5::StyleScheme> {
+    let dark = adw::StyleManager::default().is_dark();
+    let manager = sourceview5::StyleSchemeManager::default();
+    [
+        if dark { "Adwaita-dark" } else { "Adwaita" },
+        if dark { "classic-dark" } else { "classic" },
+    ]
+    .into_iter()
+    .find_map(|id| manager.scheme(id))
+}
+
+type AfterSave = Box<dyn FnOnce()>;
+
+/// One open file: its tab's state and the editor shown under the tab bar.
+pub(super) struct Doc {
+    pub id: DocId,
+    /// The path as opened (may be a link); the saved one is `loaded.path`.
+    pub path: PathBuf,
+    /// The pane the file was opened from, for "Open with Default App".
+    source: Cell<PaneId>,
+    /// A preview tab: replaced by the next file opened with a single click.
+    preview: Cell<bool>,
+    /// Path bar and editor; a page of the tab bar's stack.
+    pub root: gtk4::Box,
+    view: sourceview5::View,
+    buffer: sourceview5::Buffer,
+    content: gtk4::Stack,
+    status_title: gtk4::Label,
+    status: gtk4::Label,
+    retry: gtk4::Button,
+    diff_view: gtk4::TextView,
+    diff_button: gtk4::ToggleButton,
+    save: gtk4::Button,
+    reload: gtk4::Button,
+    default_app: gtk4::Button,
+    edit_status: gtk4::Label,
+    git: Rc<GitMarks>,
+    loaded: RefCell<Option<LoadedText>>,
+    saving: Cell<bool>,
+    save_error: RefCell<Option<String>>,
+    autosave_delay: Cell<Option<Duration>>,
+    autosave_timer: RefCell<Option<glib::SourceId>>,
+    autosave_due: Cell<bool>,
+    after_save: RefCell<Option<AfterSave>>,
+    reloading: Cell<bool>,
+    file_monitor: RefCell<Option<gio::FileMonitor>>,
+    disk_timer: RefCell<Option<glib::SourceId>>,
+    disk_generation: Cell<u64>,
+    file_request: Cell<u64>,
+    /// Text is being replaced from disk: not an edit.
+    replacing: Cell<bool>,
+    /// Shows "Saved <file>" after a save the user asked for (not autosave).
+    toasts: adw::ToastOverlay,
+    announce_save: Cell<bool>,
+    /// Tells the tab bar that the title, preview or dirty state changed.
+    on_change: RefCell<Option<Rc<dyn Fn()>>>,
+}
+
+/// "~ / proj / src / <b>main.rs</b>": the folders muted, the file name in bold.
+fn path_markup(path: &str) -> String {
+    let parts: Vec<String> = path
+        .split('/')
+        .filter(|p| !p.is_empty())
+        .map(|p| glib::markup_escape_text(p).to_string())
+        .collect();
+    let lead = if path.starts_with('/') { "/ " } else { "" };
+    match parts.split_last() {
+        Some((name, dirs)) if !dirs.is_empty() => format!("{lead}{} / <b>{name}</b>", dirs.join(" / ")),
+        Some((name, _)) => format!("{lead}<b>{name}</b>"),
+        None => glib::markup_escape_text(path).to_string(),
+    }
+}
+
+impl Doc {
+    fn new(app: &AppRc, source: PaneId, path: PathBuf, preview: bool, git: Rc<GitMarks>) -> Rc<Self> {
+        let path_label = gtk4::Label::builder()
+            .xalign(0.0)
+            .hexpand(true)
+            .ellipsize(gtk4::pango::EllipsizeMode::Start)
+            .tooltip_text(path.to_string_lossy())
+            .build();
+        path_label.set_markup(&path_markup(&crate::meta::display_path(&path)));
+        path_label.add_css_class("editor-path");
+        // Shortened to fit the bar; the tooltip has the whole message.
+        let edit_status = gtk4::Label::builder()
+            .xalign(1.0)
+            .ellipsize(gtk4::pango::EllipsizeMode::End)
+            .max_width_chars(48)
+            .build();
+        edit_status.add_css_class("editor-status");
+        edit_status.set_widget_name("project-edit-status");
+        edit_status.set_visible(false);
+        let diff_button = gtk4::ToggleButton::builder()
+            .label("Diff")
+            .tooltip_text("Show changes since the last commit")
+            .focus_on_click(false)
+            .valign(gtk4::Align::Center)
+            .visible(false)
+            .build();
+        diff_button.set_widget_name("project-diff");
+        diff_button.add_css_class("flat");
+        let reload = bar_button("view-refresh-symbolic", "Reload from Disk", "project-reload");
+        let default_app = bar_button("document-open-symbolic", "Open with Default App", "project-default-app");
+        let save = bar_button(
+            "document-save-symbolic",
+            if cfg!(target_os = "macos") {
+                "Save File (⌘S)"
+            } else {
+                "Save File (Ctrl+S)"
+            },
+            "project-save",
+        );
+        let bar = gtk4::Box::new(Orientation::Horizontal, 2);
+        bar.add_css_class("editor-bar");
+        bar.append(&path_label);
+        bar.append(&edit_status);
+        bar.append(&diff_button);
+        bar.append(&reload);
+        bar.append(&default_app);
+        bar.append(&save);
+
+        let buffer = sourceview5::Buffer::new(None);
+        buffer.set_highlight_syntax(true);
+        buffer.set_highlight_matching_brackets(true);
+        buffer.set_enable_undo(true);
+        buffer.set_style_scheme(style_scheme().as_ref());
+        let language = sourceview5::LanguageManager::default().guess_language(Some(&path), None);
+        buffer.set_language(language.as_ref());
+        let view = sourceview5::View::with_buffer(&buffer);
+        view.set_widget_name("editor-text");
+        view.add_css_class("editor-view");
+        view.set_monospace(true);
+        view.set_editable(false);
+        view.set_show_line_numbers(true);
+        view.set_highlight_current_line(true);
+        view.set_auto_indent(true);
+        view.set_tab_width(4);
+        view.set_left_margin(8);
+        view.set_top_margin(6);
+        view.set_bottom_margin(6);
+        view.update_property(&[gtk4::accessible::Property::Label("File contents")]);
+        let text_scroll = gtk4::ScrolledWindow::builder().child(&view).build();
+
+        // Loading and errors: a small card in the middle ("Unable to load file").
+        let status_title = gtk4::Label::new(Some("Unable to load file"));
+        status_title.add_css_class("editor-card-title");
+        status_title.set_xalign(0.0);
+        let status = gtk4::Label::builder().wrap(true).xalign(0.0).max_width_chars(48).build();
+        status.add_css_class("dim-label");
+        status.set_widget_name("file-preview-status");
+        let retry = gtk4::Button::with_label("Retry");
+        retry.set_halign(gtk4::Align::Start);
+        retry.add_css_class("editor-retry");
+        let card = gtk4::Box::new(Orientation::Vertical, 6);
+        card.add_css_class("editor-card");
+        card.set_halign(gtk4::Align::Center);
+        card.set_valign(gtk4::Align::Center);
+        card.append(&status_title);
+        card.append(&status);
+        card.append(&retry);
+
+        let diff_view = gtk4::TextView::builder()
+            .editable(false)
+            .cursor_visible(false)
+            .monospace(true)
+            .left_margin(10)
+            .right_margin(10)
+            .top_margin(8)
+            .bottom_margin(8)
+            .build();
+        diff_view.set_widget_name("file-diff-text");
+        diff_view.add_css_class("file-diff");
+        add_diff_tags(&diff_view.buffer());
+
+        let content = gtk4::Stack::new();
+        super::motion::crossfade(&content);
+        content.set_vexpand(true);
+        content.add_named(&gtk4::Box::new(Orientation::Vertical, 0), Some("blank"));
+        content.add_named(&card, Some("status"));
+        content.add_named(&text_scroll, Some("text"));
+        content.add_named(&gtk4::ScrolledWindow::builder().child(&diff_view).build(), Some("diff"));
+        content.set_visible_child_name("blank");
+
+        let root = gtk4::Box::new(Orientation::Vertical, 0);
+        root.add_css_class("editor");
+        root.set_hexpand(true);
+        root.set_vexpand(true);
+        root.append(&bar);
+        root.append(&content);
+
+        let doc = Rc::new(Self {
+            id: next_id(),
+            path,
+            source: Cell::new(source),
+            preview: Cell::new(preview),
+            root,
+            view,
+            buffer,
+            content,
+            status_title,
+            status,
+            retry,
+            diff_view,
+            diff_button,
+            save,
+            reload,
+            default_app,
+            edit_status,
+            git,
+            loaded: RefCell::new(None),
+            saving: Cell::new(false),
+            save_error: RefCell::new(None),
+            autosave_delay: Cell::new(app.inner.borrow().config.editor.autosave_delay()),
+            autosave_timer: RefCell::new(None),
+            autosave_due: Cell::new(false),
+            after_save: RefCell::new(None),
+            reloading: Cell::new(false),
+            file_monitor: RefCell::new(None),
+            disk_timer: RefCell::new(None),
+            disk_generation: Cell::new(0),
+            file_request: Cell::new(0),
+            replacing: Cell::new(false),
+            toasts: app.toasts.clone(),
+            announce_save: Cell::new(false),
+            on_change: RefCell::new(None),
+        });
+        doc.connect(app);
+        doc
+    }
+
+    fn connect(self: &Rc<Self>, app: &AppRc) {
+        // The cursor position in the status bar follows the caret.
+        {
+            let app_weak = app.weak();
+            self.buffer.connect_cursor_position_notify(move |_| {
+                if let Some(app) = app_weak.upgrade() {
+                    sync_position(&app);
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(self);
+            let app_weak = app.weak();
+            self.default_app.connect_clicked(move |_| {
+                let (Some(doc), Some(app)) = (weak.upgrade(), app_weak.upgrade()) else {
+                    return;
+                };
+                let i = app.inner.borrow();
+                let source = doc.source.get();
+                let pane = if i.panes.contains_key(&source) {
+                    Some(source)
+                } else {
+                    i.state.active_workspace().map(|w| w.focused())
+                };
+                let term = pane.and_then(|pane| i.panes.get(&pane).map(|p| p.term.clone()));
+                drop(i);
+                if let Some(term) = term {
+                    links::open(&app.weak(), &term, &gio::File::for_path(&doc.path).uri());
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(self);
+            self.diff_button.connect_toggled(move |b| {
+                if let Some(doc) = weak.upgrade() {
+                    doc.show_diff(b.is_active());
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(self);
+            self.save.connect_clicked(move |_| {
+                if let Some(doc) = weak.upgrade() {
+                    doc.save_now();
+                }
+            });
+        }
+        for button in [&self.reload, &self.retry] {
+            let weak = Rc::downgrade(self);
+            let app_weak = app.weak();
+            button.connect_clicked(move |_| {
+                if let (Some(doc), Some(app)) = (weak.upgrade(), app_weak.upgrade()) {
+                    doc.reload_file(&app);
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(self);
+            self.buffer.connect_modified_changed(move |b| {
+                if let Some(doc) = weak.upgrade() {
+                    // Editing a preview tab keeps it.
+                    if b.is_modified() && !doc.replacing.get() {
+                        doc.preview.set(false);
+                    }
+                    doc.sync_edit_actions();
+                    doc.schedule_autosave();
+                    doc.changed();
+                }
+            });
+            let weak = Rc::downgrade(self);
+            self.buffer.connect_changed(move |_| {
+                if let Some(doc) = weak.upgrade() {
+                    doc.schedule_autosave();
+                }
+            });
+            let focus = gtk4::EventControllerFocus::new();
+            let weak = Rc::downgrade(self);
+            focus.connect_leave(move |_| {
+                if let Some(doc) = weak.upgrade() {
+                    doc.flush_autosave();
+                }
+            });
+            self.root.add_controller(focus);
+        }
+        {
+            let buffer = self.buffer.downgrade();
+            let id = adw::StyleManager::default().connect_dark_notify(move |_| {
+                if let Some(b) = buffer.upgrade() {
+                    b.set_style_scheme(style_scheme().as_ref());
+                }
+            });
+            // The style manager lives for the whole app: drop the handler with the editor.
+            let handler = RefCell::new(Some(id));
+            self.root.connect_destroy(move |_| {
+                if let Some(id) = handler.take() {
+                    adw::StyleManager::default().disconnect(id);
+                }
+            });
+        }
+    }
+
+    /// Whether this is a preview tab (italic, replaced by the next single click).
+    pub fn is_preview(&self) -> bool {
+        self.preview.get()
+    }
+
+    /// Keep this tab: the next single click opens a new one beside it.
+    pub fn pin(&self) {
+        if self.preview.replace(false) {
+            self.changed();
+        }
+    }
+
+    /// Unsaved edits (or a save still running).
+    pub fn is_dirty(&self) -> bool {
+        self.buffer.is_modified() || self.saving.get()
+    }
+
+    pub fn title(&self) -> String {
+        self.path.file_name().unwrap_or_default().to_string_lossy().into_owned()
+    }
+
+    fn set_on_change(&self, f: Rc<dyn Fn()>) {
+        self.on_change.replace(Some(f));
+    }
+
+    fn changed(&self) {
+        let f = self.on_change.borrow().clone();
+        if let Some(f) = f {
+            f();
+        }
+    }
+
+    /// Put the cursor in the editor once it is on screen.
+    pub fn focus(&self) {
+        let target: gtk4::Widget = if self.content.visible_child_name().as_deref() == Some("text") {
+            self.view.clone().upcast()
+        } else {
+            self.root.clone().upcast()
+        };
+        if target.is_mapped() {
+            target.grab_focus();
+        } else {
+            let handler: Rc<Cell<Option<glib::SignalHandlerId>>> = Rc::default();
+            let h = handler.clone();
+            let id = target.connect_map(move |t| {
+                if let Some(id) = h.take() {
+                    t.disconnect(id);
+                }
+                t.grab_focus();
+            });
+            handler.set(Some(id));
+        }
+    }
+
+    pub(super) fn has_focus_within(&self, focus: &gtk4::Widget) -> bool {
+        focus.is_ancestor(&self.root) || focus == self.root.upcast_ref::<gtk4::Widget>()
+    }
+
+    /// Saving takes focus within the editor (Ctrl+S / ⌘S).
+    pub(super) fn can_save(&self) -> bool {
+        self.editing()
+    }
+
+    fn editing(&self) -> bool {
+        self.loaded.borrow().is_some() && !self.diff_button.is_active()
+    }
+
+    fn show_status(&self, title: Option<&str>, message: &str, retry: bool) {
+        self.status_title.set_visible(title.is_some());
+        if let Some(title) = title {
+            self.status_title.set_label(title);
+        }
+        self.status.set_label(message);
+        self.retry.set_visible(retry);
+        self.content.set_visible_child_name("status");
+    }
+
+    fn set_text(&self, text: &str) {
+        self.replacing.set(true);
+        self.buffer.begin_irreversible_action();
+        self.buffer.set_text(text);
+        self.buffer.end_irreversible_action();
+        self.buffer.set_modified(false);
+        self.replacing.set(false);
+    }
+
+    fn reset(&self) {
+        self.cancel_autosave();
+        self.autosave_due.set(false);
+        self.stop_file_watch();
+        self.file_request.set(self.file_request.get().wrapping_add(1));
+        self.loaded.borrow_mut().take();
+        self.save_error.borrow_mut().take();
+        self.view.set_editable(false);
+        self.diff_button.set_active(false);
+        self.diff_view.buffer().set_text("");
+    }
+
+    /// Read the file and show it, at `location` if given.
+    fn load(self: &Rc<Self>, location: Option<(u32, Option<u32>)>, focus: bool) {
+        self.reset();
+        self.default_app.set_sensitive(false);
+        let request = self.file_request.get();
+        {
+            let weak = Rc::downgrade(self);
+            glib::timeout_add_local_once(LOADING_DELAY, move || {
+                if let Some(doc) = weak
+                    .upgrade()
+                    .filter(|d| d.file_request.get() == request && d.loaded.borrow().is_none())
+                {
+                    if doc.content.visible_child_name().as_deref() == Some("blank") {
+                        doc.show_status(None, "Loading editor…", false);
+                    }
+                }
+            });
+        }
+        let weak = Rc::downgrade(self);
+        let path = self.path.clone();
+        glib::spawn_future_local(async move {
+            let read_path = path.clone();
+            let result = gio::spawn_blocking(move || load_text(&read_path))
+                .await
+                .unwrap_or_else(|_| Err(io::Error::other("File read interrupted").into()));
+            let Some(doc) = weak.upgrade().filter(|d| d.file_request.get() == request) else {
+                return;
+            };
+            doc.default_app
+                .set_sensitive(result.as_ref().err().is_none_or(PreviewError::can_open));
+            match result {
+                Ok(document) => {
+                    doc.content.set_visible_child_name("text");
+                    doc.show_text(&document.text, location);
+                    doc.loaded.replace(Some(document));
+                    doc.watch_file(&path);
+                    doc.view.set_editable(true);
+                    if focus {
+                        doc.focus();
+                    }
+                }
+                Err(err) => doc.show_status(Some("Unable to load file"), &err.message(), true),
+            }
+            doc.sync_edit_actions();
+            doc.changed();
+        });
+    }
+
+    /// Jump to `location` in an already open file.
+    fn goto(&self, location: (u32, Option<u32>)) {
+        if self.loaded.borrow().is_some() {
+            self.place_cursor(Some(location));
+        }
+    }
+
+    fn show_text(&self, text: &str, location: Option<(u32, Option<u32>)>) {
+        self.set_text(text);
+        self.place_cursor(location);
+    }
+
+    fn place_cursor(&self, location: Option<(u32, Option<u32>)>) {
+        let buffer = &self.buffer;
+        let (line, column) = location.unwrap_or((1, None));
+        let line = (line.max(1) - 1).min((buffer.line_count() - 1) as u32) as i32;
+        let start = buffer.iter_at_line(line).unwrap_or_else(|| buffer.start_iter());
+        let mut end = start;
+        if !end.ends_line() {
+            end.forward_to_line_end();
+        }
+        let column = (column.unwrap_or(1).max(1) - 1).min(end.line_offset() as u32) as i32;
+        // The current-line highlight marks the target line.
+        let position = buffer.iter_at_line_offset(line, column).unwrap_or(start);
+        buffer.place_cursor(&position);
+        if location.is_none() {
+            for adjustment in [self.view.hadjustment(), self.view.vadjustment()].into_iter().flatten() {
+                adjustment.set_value(adjustment.lower());
+            }
+            return;
+        }
+        let mark = buffer.get_insert();
+        let scroll = move |v: &sourceview5::View| v.scroll_to_mark(&mark, 0.05, true, 0.0, 0.36);
+        scroll(&self.view);
+        // A tab just opened is not laid out yet, so that did nothing: again
+        // once it is (after layout, or when the tab comes on screen).
+        if self.view.is_mapped() {
+            let view = self.view.downgrade();
+            let scroll = scroll.clone();
+            glib::idle_add_local_full(glib::Priority::LOW, move || {
+                if let Some(view) = view.upgrade() {
+                    scroll(&view);
+                }
+                glib::ControlFlow::Break
+            });
+        } else {
+            let handler: std::rc::Rc<Cell<Option<glib::SignalHandlerId>>> = Default::default();
+            let h = handler.clone();
+            let id = self.view.connect_map(move |view| {
+                if let Some(id) = h.take() {
+                    view.disconnect(id);
+                }
+                let view = view.downgrade();
+                let scroll = scroll.clone();
+                glib::idle_add_local_full(glib::Priority::LOW, move || {
+                    if let Some(view) = view.upgrade() {
+                        scroll(&view);
+                    }
+                    glib::ControlFlow::Break
+                });
+            });
+            handler.set(Some(id));
+        }
+    }
+
+    pub(super) fn pending_edits(&self) -> Option<&'static str> {
+        if self.saving.get() {
+            Some("Wait for the file to finish saving.")
+        } else if self.buffer.is_modified() {
+            Some("Save your edits or reload from disk before closing this file.")
+        } else {
+            None
+        }
+    }
+
+    /// Run `next` once autosave has written the edits. False if autosave is
+    /// off or cannot save them.
+    pub(super) fn after_autosave(self: &Rc<Self>, next: AfterSave) -> bool {
+        if !self.can_autosave() || self.after_save.borrow().is_some() {
+            return false;
+        }
+        self.after_save.replace(Some(next));
+        self.flush_autosave();
+        true
+    }
+
+    pub(super) fn set_autosave(self: &Rc<Self>, delay: Option<Duration>) {
+        if self.autosave_delay.replace(delay) != delay {
+            if delay.is_none() {
+                self.autosave_due.set(false);
+                self.after_save.borrow_mut().take();
+            }
+            self.schedule_autosave();
+            self.sync_edit_actions();
+        }
+    }
+
+    fn can_autosave(&self) -> bool {
+        self.autosave_delay.get().is_some()
+            && self.editing()
+            && self.buffer.is_modified()
+            && !self.reloading.get()
+            && self.save_error.borrow().is_none()
+    }
+
+    fn cancel_autosave(&self) {
+        if let Some(timer) = self.autosave_timer.borrow_mut().take() {
+            timer.remove();
+        }
+    }
+
+    fn schedule_autosave(self: &Rc<Self>) {
+        self.cancel_autosave();
+        let Some(delay) = self.autosave_delay.get().filter(|_| self.can_autosave()) else {
+            return;
+        };
+        let weak = Rc::downgrade(self);
+        let timer = glib::timeout_add_local_once(delay, move || {
+            if let Some(doc) = weak.upgrade() {
+                doc.autosave_timer.borrow_mut().take();
+                doc.flush_autosave();
+            }
+        });
+        self.autosave_timer.replace(Some(timer));
+    }
+
+    pub(super) fn flush_autosave(self: &Rc<Self>) {
+        if self.can_autosave() {
+            self.cancel_autosave();
+            if self.saving.get() {
+                self.autosave_due.set(true);
+            } else {
+                self.save_file();
+            }
+        }
+    }
+
+    fn mark(&self) -> Option<gitfiles::Mark> {
+        self.git.mark(&self.path)
+    }
+
+    pub(super) fn sync_edit_actions(&self) {
+        let diffing = self.diff_button.is_active();
+        let loaded = self.loaded.borrow().is_some();
+        let editing = loaded && !diffing;
+        let modified = self.buffer.is_modified();
+        self.view.set_editable(editing);
+        self.diff_button
+            .set_visible(diffing || (self.mark().is_some() && !modified && loaded));
+        self.save.set_visible(editing);
+        self.save.set_sensitive(modified && !self.saving.get());
+        self.reload.set_visible(!diffing);
+        self.reload.set_sensitive(!self.saving.get());
+        let error = self.save_error.borrow();
+        let autosave_error = error
+            .as_ref()
+            .filter(|_| self.autosave_delay.get().is_some())
+            .map(|message| format!("Autosave paused. {message}"));
+        let status = if self.saving.get() {
+            "Saving…"
+        } else if let Some(message) = autosave_error.as_deref() {
+            message
+        } else if let Some(message) = error.as_deref() {
+            message
+        } else if modified {
+            "Unsaved changes"
+        } else {
+            ""
+        };
+        self.edit_status.set_label(status);
+        self.edit_status.set_tooltip_text(Some(status).filter(|s| !s.is_empty()));
+        self.edit_status.set_visible(editing && !status.is_empty());
+    }
+
+    /// Save because the user asked (Save button, Ctrl+S / ⌘S), and say so
+    /// once it is on disk; already saved (e.g. by autosave) says so at once.
+    pub(super) fn save_now(self: &Rc<Self>) {
+        if !self.editing() {
+            return;
+        }
+        if !self.buffer.is_modified() && !self.saving.get() {
+            self.announce_saved();
+            return;
+        }
+        self.announce_save.set(true);
+        self.save_file();
+    }
+
+    fn announce_saved(&self) {
+        let toast = adw::Toast::builder()
+            .title(glib::markup_escape_text(&format!("Saved {}", self.title())).as_str())
+            .timeout(2)
+            .build();
+        self.toasts.add_toast(toast);
+    }
+
+    pub(super) fn save_file(self: &Rc<Self>) {
+        if !self.editing() || !self.buffer.is_modified() || self.saving.get() {
+            return;
+        }
+        let Some(original) = self.loaded.borrow().clone() else { return };
+        let buffer = self.buffer.clone();
+        let draft = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true).to_string();
+        let path = self.path.clone();
+        self.cancel_autosave();
+        self.autosave_due.set(false);
+        self.invalidate_disk_check();
+        self.saving.set(true);
+        self.save_error.borrow_mut().take();
+        self.sync_edit_actions();
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let result = gio::spawn_blocking(move || {
+                save_text(&path, &original, &draft)?;
+                Ok::<_, String>(LoadedText {
+                    path: original.path,
+                    text: draft,
+                })
+            })
+            .await
+            .unwrap_or_else(|_| Err("File save was interrupted.".into()));
+            let Some(doc) = weak.upgrade() else { return };
+            doc.saving.set(false);
+            match result {
+                Ok(document) => {
+                    let current = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true);
+                    let modified = current.as_str() != document.text;
+                    doc.loaded.replace(Some(document));
+                    buffer.set_modified(modified);
+                    doc.queue_disk_check();
+                    if doc.announce_save.replace(false) {
+                        doc.announce_saved();
+                    }
+                    if !modified {
+                        let next = doc.after_save.borrow_mut().take();
+                        if let Some(next) = next {
+                            next();
+                        }
+                    } else if doc.autosave_due.replace(false) || doc.after_save.borrow().is_some() {
+                        doc.flush_autosave();
+                    } else if doc.autosave_timer.borrow().is_none() {
+                        doc.schedule_autosave();
+                    }
+                }
+                Err(message) => {
+                    doc.announce_save.set(false);
+                    doc.cancel_autosave();
+                    doc.after_save.borrow_mut().take();
+                    doc.save_error.replace(Some(message));
+                }
+            }
+            doc.sync_edit_actions();
+            doc.changed();
+        });
+    }
+
+    fn reload_file(self: &Rc<Self>, app: &AppRc) {
+        if self.saving.get() {
+            return;
+        }
+        if !self.buffer.is_modified() {
+            self.load(None, false);
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        let request = self.file_request.get();
+        self.reloading.set(true);
+        self.cancel_autosave();
+        let dialog = super::dialogs::confirm(
+            app,
+            "Discard unsaved edits?",
+            "Reloading will discard the edits in this tab.",
+            "Discard and Reload",
+            move || {
+                if let Some(doc) = weak.upgrade().filter(|d| d.file_request.get() == request && !d.saving.get()) {
+                    doc.load(None, true);
+                }
+            },
+        );
+        let weak = Rc::downgrade(self);
+        dialog.connect_closed(move |_| {
+            if let Some(doc) = weak.upgrade() {
+                doc.reloading.set(false);
+                doc.schedule_autosave();
+            }
+        });
+    }
+
+    fn watch_file(self: &Rc<Self>, path: &Path) {
+        let Ok(monitor) = gio::File::for_path(path).monitor_file(gio::FileMonitorFlags::WATCH_MOVES, gio::Cancellable::NONE) else {
+            return;
+        };
+        let weak = Rc::downgrade(self);
+        monitor.connect_changed(move |_, _, _, _| {
+            if let Some(doc) = weak.upgrade() {
+                doc.queue_disk_check();
+            }
+        });
+        self.file_monitor.replace(Some(monitor));
+        // Catch an external write between the initial read and watch registration.
+        self.queue_disk_check();
+    }
+
+    fn invalidate_disk_check(&self) {
+        self.disk_generation.set(self.disk_generation.get().wrapping_add(1));
+        if let Some(timer) = self.disk_timer.borrow_mut().take() {
+            timer.remove();
+        }
+    }
+
+    fn stop_file_watch(&self) {
+        if let Some(monitor) = self.file_monitor.borrow_mut().take() {
+            monitor.cancel();
+        }
+        self.invalidate_disk_check();
+    }
+
+    fn queue_disk_check(self: &Rc<Self>) {
+        self.invalidate_disk_check();
+        if self.saving.get() || self.loaded.borrow().is_none() {
+            return;
+        }
+        let generation = self.disk_generation.get();
+        let path = self.path.clone();
+        let weak = Rc::downgrade(self);
+        let timer = glib::timeout_add_local_once(WATCH_DELAY, move || {
+            let Some(doc) = weak.upgrade() else { return };
+            doc.disk_timer.borrow_mut().take();
+            glib::spawn_future_local(async move {
+                let result = gio::spawn_blocking(move || load_text(&path)).await;
+                if let (Some(doc), Ok(result)) = (weak.upgrade(), result) {
+                    if doc.disk_generation.get() == generation {
+                        doc.apply_disk_change(result);
+                    }
+                }
+            });
+        });
+        self.disk_timer.replace(Some(timer));
+    }
+
+    fn apply_disk_change(&self, result: Result<LoadedText, PreviewError>) {
+        if result
+            .as_ref()
+            .is_ok_and(|document| self.loaded.borrow().as_ref() == Some(document))
+        {
+            return;
+        }
+        if self.buffer.is_modified() {
+            self.cancel_autosave();
+            self.save_error.replace(Some(DISK_CHANGED.into()));
+        } else {
+            self.save_error.borrow_mut().take();
+            self.default_app
+                .set_sensitive(result.as_ref().err().is_none_or(PreviewError::can_open));
+            match result {
+                Ok(document) => {
+                    let buffer = &self.buffer;
+                    let offset = buffer.iter_at_mark(&buffer.get_insert()).offset();
+                    self.set_text(&document.text);
+                    buffer.place_cursor(&buffer.iter_at_offset(offset.min(buffer.char_count())));
+                    self.view.scroll_mark_onscreen(&buffer.get_insert());
+                    self.loaded.replace(Some(document));
+                    if !self.diff_button.is_active() {
+                        self.content.set_visible_child_name("text");
+                    }
+                }
+                Err(error) => {
+                    self.loaded.borrow_mut().take();
+                    self.diff_button.set_active(false);
+                    self.set_text("");
+                    self.show_status(Some("Unable to load file"), &error.message(), true);
+                }
+            }
+        }
+        self.sync_edit_actions();
+        self.changed();
+    }
+
+    fn show_diff(self: &Rc<Self>, on: bool) {
+        if !on {
+            let child = if self.loaded.borrow().is_some() { "text" } else { "status" };
+            self.content.set_visible_child_name(child);
+            self.sync_edit_actions();
+            return;
+        }
+        let path = self.path.clone();
+        let untracked = self.mark() == Some(gitfiles::Mark::Untracked);
+        self.flush_autosave();
+        self.show_status(None, "Loading changes…", false);
+        self.sync_edit_actions();
+        let request = self.file_request.get();
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let result = gio::spawn_blocking(move || gitfiles::diff(&path, untracked, MAX_PREVIEW_BYTES as usize))
+                .await
+                .unwrap_or_else(|_| Err("Diff was interrupted.".into()));
+            let Some(doc) = weak
+                .upgrade()
+                .filter(|d| d.file_request.get() == request && d.diff_button.is_active())
+            else {
+                return;
+            };
+            match result {
+                Ok(diff) if diff.trim().is_empty() => doc.show_status(None, "No changes since the last commit.", false),
+                Ok(diff) => {
+                    fill_diff(&doc.diff_view.buffer(), &diff);
+                    doc.content.set_visible_child_name("diff");
+                }
+                Err(message) => doc.show_status(None, &message, false),
+            }
+        });
+    }
+
+    /// Stop timers and watches before the tab goes away.
+    fn dispose(&self) {
+        self.reset();
+        self.on_change.borrow_mut().take();
+        if let Some(stack) = self.root.parent().and_downcast::<gtk4::Stack>() {
+            stack.remove(&self.root);
+        }
+    }
+}
+
+impl Drop for Doc {
+    fn drop(&mut self) {
+        self.cancel_autosave();
+        self.stop_file_watch();
+    }
+}
+
+/// Full-width line backgrounds for added and removed lines, a dim hunk
+/// header. Tints work on light and dark themes alike.
+fn add_diff_tags(buffer: &gtk4::TextBuffer) {
+    let tags = buffer.tag_table();
+    let rgba = |r: f32, g: f32, b: f32, a: f32| gtk4::gdk::RGBA::new(r, g, b, a);
+    tags.add(
+        &gtk4::TextTag::builder()
+            .name("added")
+            .paragraph_background_rgba(&rgba(0.18, 0.63, 0.26, 0.20))
+            .build(),
+    );
+    tags.add(
+        &gtk4::TextTag::builder()
+            .name("removed")
+            .paragraph_background_rgba(&rgba(0.97, 0.32, 0.29, 0.20))
+            .build(),
+    );
+    tags.add(
+        &gtk4::TextTag::builder()
+            .name("hunk")
+            .foreground_rgba(&rgba(0.5, 0.5, 0.55, 1.0))
+            .pixels_above_lines(6)
+            .build(),
+    );
+}
+
+/// Show a unified diff without its file headers, tagging each line.
+fn fill_diff(buffer: &gtk4::TextBuffer, diff: &str) {
+    buffer.set_text("");
+    let mut end = buffer.end_iter();
+    for (kind, line) in gitfiles::classify(diff) {
+        let tag = match kind {
+            DiffLine::Meta => continue,
+            DiffLine::Hunk => Some("hunk"),
+            DiffLine::Added => Some("added"),
+            DiffLine::Removed => Some("removed"),
+            DiffLine::Context => None,
+        };
+        let text = format!("{line}\n");
+        match tag {
+            Some(tag) => buffer.insert_with_tags_by_name(&mut end, &text, &[tag]),
+            None => buffer.insert(&mut end, &text),
+        }
+    }
+    buffer.place_cursor(&buffer.start_iter());
+}
+
+// ---- tabs of a workspace ----------------------------------------------------
+
+/// How a file opens: as a preview tab (single click, terminal link) or a
+/// kept one (double click, "Open in Editor").
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Open {
+    Preview,
+    Pin,
+}
+
+/// The open files of one workspace, in tab order, and the one shown (if a
+/// file rather than a terminal tab is on screen).
+#[derive(Default)]
+pub(super) struct Docs {
+    list: RefCell<Vec<Rc<Doc>>>,
+    shown: Cell<Option<DocId>>,
+}
+
+impl Docs {
+    pub fn all(&self) -> Vec<Rc<Doc>> {
+        self.list.borrow().clone()
+    }
+
+    pub fn get(&self, id: DocId) -> Option<Rc<Doc>> {
+        self.list.borrow().iter().find(|d| d.id == id).cloned()
+    }
+
+    /// The file tab on screen, if any.
+    pub fn shown(&self) -> Option<Rc<Doc>> {
+        self.shown.get().and_then(|id| self.get(id))
+    }
+
+    /// A terminal tab is shown now.
+    pub fn hide(&self) {
+        self.shown.set(None);
+    }
+
+    fn find(&self, path: &Path) -> Option<Rc<Doc>> {
+        let canonical = path.canonicalize().ok();
+        self.list
+            .borrow()
+            .iter()
+            .find(|d| d.path == path || (canonical.is_some() && d.path.canonicalize().ok() == canonical))
+            .cloned()
+    }
+
+    pub fn pending_edits(&self) -> Option<(Rc<Doc>, &'static str)> {
+        self.list.borrow().iter().find_map(|d| d.pending_edits().map(|m| (d.clone(), m)))
+    }
+
+    pub fn set_autosave(&self, delay: Option<Duration>) {
+        for d in self.all() {
+            d.set_autosave(delay);
+        }
+    }
+
+    pub fn flush_autosave(&self) {
+        for d in self.all() {
+            d.flush_autosave();
+        }
+    }
+
+    pub fn sync_edit_actions(&self) {
+        for d in self.list.borrow().iter() {
+            d.sync_edit_actions();
+        }
+    }
+}
+
+fn docs_of(app: &AppRc, wid: WorkspaceId) -> Option<(Rc<super::project_files::Panel>, Rc<Docs>)> {
+    let panel = app.file_panels.borrow().get(&wid).cloned()?;
+    let docs = panel.docs.clone();
+    Some((panel, docs))
+}
+
+/// Open `target` in an editor tab of the workspace holding `pane`, or show
+/// its tab if it is open already. A preview replaces the previous preview
+/// tab; `Pin` keeps the tab. `focus` puts the cursor in the editor.
+pub(super) fn open(app: &AppRc, pane: PaneId, target: FileTarget, how: Open, focus: bool) {
+    let Some(wid) = app.inner.borrow().state.workspace_of(pane) else {
+        return;
+    };
+    let Some((panel, docs)) = docs_of(app, wid) else { return };
+    if let Some(doc) = docs.find(&target.path) {
+        if how == Open::Pin {
+            doc.pin();
+        }
+        if let Some(location) = target.location {
+            doc.goto(location);
+        }
+        show(app, wid, doc.id, focus);
+        return;
+    }
+    let doc = Doc::new(app, pane, target.path.clone(), how == Open::Preview, panel.git.clone());
+    {
+        let w = app.weak();
+        doc.set_on_change(Rc::new(move || {
+            if let Some(a) = w.upgrade() {
+                super::tabs::sync(&a);
+            }
+        }));
+    }
+    let replaced = {
+        let mut list = docs.list.borrow_mut();
+        let old = (how == Open::Preview)
+            .then(|| list.iter().position(|d| d.preview.get() && d.pending_edits().is_none()))
+            .flatten();
+        match old {
+            Some(i) => Some(std::mem::replace(&mut list[i], doc.clone())),
+            None => {
+                list.push(doc.clone());
+                None
+            }
+        }
+    };
+    if let Some(old) = replaced {
+        old.dispose();
+    }
+    doc.load(target.location, focus);
+    app.rebuild_workspace(wid);
+    show(app, wid, doc.id, focus);
+}
+
+/// Show file tab `id` of workspace `wid` (switching workspace if needed).
+pub(super) fn show(app: &AppRc, wid: WorkspaceId, id: DocId, focus: bool) {
+    let Some((_, docs)) = docs_of(app, wid) else { return };
+    let Some(doc) = docs.get(id) else { return };
+    docs.shown.set(Some(id));
+    if app.inner.borrow().state.active != Some(wid) {
+        // Shows the file tab, since it is now the workspace's shown tab.
+        app.select_workspace(wid);
+    } else if let Some(bar) = app.tab_bars.borrow().get(&wid) {
+        bar.show(super::tabs::Entry::File(id));
+    }
+    if focus {
+        doc.focus();
+    }
+    app.refresh();
+}
+
+/// Close file tab `id`. Unsaved edits are saved first when autosave is on;
+/// otherwise the user is asked before they are thrown away.
+pub(super) fn close(app: &AppRc, wid: WorkspaceId, id: DocId) {
+    let Some((_, docs)) = docs_of(app, wid) else { return };
+    let Some(doc) = docs.get(id) else { return };
+    if let Some(message) = doc.pending_edits() {
+        let w = app.weak();
+        if doc.after_autosave(Box::new(move || {
+            if let Some(a) = w.upgrade() {
+                close(&a, wid, id);
+            }
+        })) {
+            return;
+        }
+        if doc.saving.get() {
+            app.toast(message);
+            return;
+        }
+        let w = app.weak();
+        super::dialogs::confirm(
+            app,
+            "Close without saving?",
+            &format!("Your edits to {} will be lost.", doc.title()),
+            "Close Without Saving",
+            move || {
+                if let Some(a) = w.upgrade() {
+                    discard(&a, wid, id);
+                }
+            },
+        );
+        return;
+    }
+    discard(app, wid, id);
+}
+
+fn discard(app: &AppRc, wid: WorkspaceId, id: DocId) {
+    let Some((_, docs)) = docs_of(app, wid) else { return };
+    let (doc, next) = {
+        let mut list = docs.list.borrow_mut();
+        let Some(i) = list.iter().position(|d| d.id == id) else { return };
+        let doc = list.remove(i);
+        // The tab that takes its place on screen: its right neighbour, else its left.
+        let next = list.get(i).or_else(|| i.checked_sub(1).and_then(|j| list.get(j))).map(|d| d.id);
+        (doc, next)
+    };
+    let was_shown = docs.shown.get() == Some(id);
+    doc.dispose();
+    if was_shown {
+        docs.shown.set(next);
+    }
+    app.rebuild_workspace(wid);
+    if !was_shown {
+        return;
+    }
+    match next {
+        Some(next) => show(app, wid, next, true),
+        None => {
+            let pane = app.inner.borrow().state.workspace(wid).map(|w| w.focused());
+            if let Some(pane) = pane {
+                app.focus_pane(pane);
+            }
+        }
+    }
+}
+
+/// Move file tab `id` to place `index` among the file tabs.
+pub(super) fn move_doc(app: &AppRc, wid: WorkspaceId, id: DocId, index: usize) {
+    let Some((_, docs)) = docs_of(app, wid) else { return };
+    {
+        let mut list = docs.list.borrow_mut();
+        let Some(i) = list.iter().position(|d| d.id == id) else { return };
+        let doc = list.remove(i);
+        let index = index.min(list.len());
+        list.insert(index, doc);
+    }
+    app.rebuild_workspace(wid);
+    app.refresh();
+}
+
+/// Keep file tab `id` (double click on the tab or the explorer row).
+pub(super) fn pin(app: &AppRc, wid: WorkspaceId, id: DocId) {
+    if let Some(doc) = docs_of(app, wid).and_then(|(_, docs)| docs.get(id)) {
+        doc.pin();
+    }
+}
+
+/// "Ln 12, Col 4 · Rust" at the right of the status bar while a loaded file
+/// tab is on screen; hidden otherwise.
+pub(super) fn sync_position(app: &AppRc) {
+    let text = shown(app).and_then(|(_, d)| d.position_text());
+    app.editor_position.set_visible(text.is_some());
+    if let Some(text) = text.filter(|t| app.editor_position.label() != *t) {
+        app.editor_position.set_label(&text);
+    }
+}
+
+impl Doc {
+    fn position_text(&self) -> Option<String> {
+        self.loaded.borrow().as_ref()?;
+        let at = self.buffer.iter_at_mark(&self.buffer.get_insert());
+        let column = self.view.visual_column(&at) + 1;
+        let language = self
+            .buffer
+            .language()
+            .map_or_else(|| "Plain text".to_string(), |l| l.name().to_string());
+        Some(format!("Ln {}, Col {column} · {language}", at.line() + 1))
+    }
+}
+
+/// The file tab on screen in the active workspace, if any.
+pub(super) fn shown(app: &AppRc) -> Option<(WorkspaceId, Rc<Doc>)> {
+    let wid = app.inner.borrow().state.active?;
+    let (_, docs) = docs_of(app, wid)?;
+    Some((wid, docs.shown()?))
+}
+
+/// The shown file tab, if the keyboard focus is in it.
+fn focused(app: &AppRc) -> Option<Rc<Doc>> {
+    let focus = gtk4::prelude::GtkWindowExt::focus(&app.window)?;
+    shown(app).map(|(_, d)| d).filter(|d| d.has_focus_within(&focus))
+}
+
+fn focused_view(app: &AppRc) -> Option<sourceview5::View> {
+    let doc = focused(app)?;
+    let focus = gtk4::prelude::GtkWindowExt::focus(&app.window)?;
+    (focus == *doc.view.upcast_ref::<gtk4::Widget>()).then(|| doc.view.clone())
+}
+
+pub fn has_focus(app: &AppRc) -> bool {
+    focused(app).is_some()
+}
+
+pub fn copy_text(app: &AppRc) -> bool {
+    let Some(view) = focused_view(app) else { return false };
+    view.buffer().copy_clipboard(&view.clipboard());
+    true
+}
+
+pub fn paste_text(app: &AppRc) -> bool {
+    let Some(view) = focused_view(app).filter(|v| v.is_editable()) else {
+        return false;
+    };
+    view.buffer().paste_clipboard(&view.clipboard(), None, true);
+    true
+}
+
+/// Ctrl+S (⌘S on macOS) with the focus in an editor tab.
+pub fn save_focused(app: &AppRc) -> bool {
+    match focused(app).filter(|d| d.can_save()) {
+        Some(doc) => {
+            doc.save_now();
+            true
+        }
+        None => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_path_bar_shows_folders_then_the_file_name_in_bold() {
+        assert_eq!(super::path_markup("~/proj/src/main.rs"), "~ / proj / src / <b>main.rs</b>");
+        assert_eq!(super::path_markup("/etc/a&b.conf"), "/ etc / <b>a&amp;b.conf</b>");
+        assert_eq!(super::path_markup("notes.md"), "<b>notes.md</b>");
+    }
+
+    use super::*;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    #[test]
+    fn save_preserves_permissions_and_serializes_competing_edits() {
+        let dir = std::env::temp_dir().join(format!("oxishell-save-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("script");
+        std::fs::write(&path, "initial\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o750)).unwrap();
+        let original = load_text(&path).unwrap();
+        let writes = std::thread::scope(|scope| {
+            let a = scope.spawn(|| save_text(&path, &original, "first edit\n"));
+            let b = scope.spawn(|| save_text(&path, &original, "second edit\n"));
+            [a.join().unwrap(), b.join().unwrap()]
+        });
+        assert_eq!(writes.iter().filter(|result| result.is_ok()).count(), 1, "{writes:?}");
+        let expected = if writes[0].is_ok() { "first edit\n" } else { "second edit\n" };
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o750);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn save_refuses_a_removed_file_or_retargeted_symlink() {
+        let dir = std::env::temp_dir().join(format!("oxishell-save-links-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("file");
+        let other = dir.join("other");
+        let link = dir.join("link");
+        std::fs::write(&path, "initial").unwrap();
+        std::fs::write(&other, "initial").unwrap();
+        symlink(&path, &link).unwrap();
+        let original = load_text(&link).unwrap();
+        std::fs::remove_file(&link).unwrap();
+        symlink(&other, &link).unwrap();
+        assert!(save_text(&link, &original, "draft").is_err());
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "initial");
+        std::fs::remove_file(&path).unwrap();
+        assert!(save_text(&path, &original, "draft").is_err());
+        assert!(!path.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

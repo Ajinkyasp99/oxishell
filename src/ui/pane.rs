@@ -2,7 +2,7 @@
 //! a search bar, and process lifecycle helpers.
 
 use super::{App, AppRc};
-use crate::agents::AgentState;
+use crate::agents::{AgentState, HookEvent};
 use crate::config::Config;
 use crate::meta::GitInfo;
 use crate::model::{PaneId, WorkspaceId};
@@ -15,8 +15,46 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 use vte4::prelude::*;
 
-/// Silence after which a "running" agent counts as waiting for the user.
+/// Silence after which an agent without a reliable interrupt hook shows as idle.
 const STALL: Duration = Duration::from_secs(15);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PendingAgentInput {
+    GracePeriod(Instant),
+    AutoReview,
+}
+
+#[derive(Default)]
+pub struct TerminalAgent {
+    pub group: i32,
+    pub turn: Option<String>,
+    pub input_tool: Option<String>,
+}
+
+impl TerminalAgent {
+    pub fn accepts(&self, event: HookEvent, previous: Option<AgentState>, turn: Option<&str>, tool: Option<&str>) -> bool {
+        let different_turn = turn.zip(self.turn.as_deref()).is_some_and(|(incoming, active)| incoming != active);
+        let finished_turn = matches!(previous, Some(AgentState::Idle | AgentState::Ended)) && self.turn.is_some() && !different_turn;
+        match event {
+            HookEvent::Start => previous.is_none(),
+            HookEvent::ModelRequest => {
+                !finished_turn && !(different_turn && matches!(previous, Some(AgentState::Running | AgentState::Waiting)))
+            }
+            HookEvent::ToolResult => {
+                previous == Some(AgentState::Waiting)
+                    && !different_turn
+                    && tool
+                        .zip(self.input_tool.as_deref())
+                        .is_none_or(|(incoming, pending)| incoming == pending)
+            }
+            HookEvent::Input | HookEvent::ProvisionalInput | HookEvent::AutoReview => {
+                !different_turn && previous != Some(AgentState::Ended) && !finished_turn
+            }
+            HookEvent::Complete | HookEvent::Interrupt => !different_turn && previous != Some(AgentState::Ended),
+            HookEvent::Prompt | HookEvent::End => true,
+        }
+    }
+}
 
 pub struct Pane {
     pub id: PaneId,
@@ -31,10 +69,15 @@ pub struct Pane {
     pub ports: Vec<u16>,
     /// Agent program detected in the foreground (process name only).
     pub fg_agent: Option<&'static str>,
+    pub fg_agent_group: Option<i32>,
     /// Name of the program holding the terminal, when it is not the shell.
     pub fg_program: Option<String>,
     /// Last state reported by agent hooks: (agent, state, message).
     pub agent: Option<(String, AgentState, Option<String>)>,
+    /// The terminal owner of a Claude or Codex hook session.
+    pub terminal_agent: Option<TerminalAgent>,
+    pub agent_input_notice: Option<u64>,
+    pub(super) pending_agent_input: Option<PendingAgentInput>,
     /// When the agent's current turn started (first Running report).
     pub agent_since: Option<Instant>,
     /// (agent, session id) reported by hooks, offered for explicit resume.
@@ -97,11 +140,39 @@ impl Pane {
 
     /// True when a program other than the shell holds the terminal's foreground.
     pub fn has_running_child(&self) -> bool {
-        let Some(pid) = self.pid.get() else { return false };
-        match crate::meta::foreground_pgrp(self.pty_fd()) {
-            Some(pg) => pg != pid,
-            None => false,
+        self.foreground_job().is_some()
+    }
+
+    /// The shell's foreground job, if any.
+    pub fn foreground_job(&self) -> Option<i32> {
+        let shell = self.pid.get()?;
+        crate::meta::foreground_pgrp(self.pty_fd()).filter(|group| *group != shell)
+    }
+
+    /// Drop the live status when the PTY gives control back to the shell or
+    /// switches jobs. Keep the session id for the explicit resume action.
+    pub fn reconcile_agent(&mut self) -> (bool, Option<u64>) {
+        if self.terminal_agent.is_none() && self.fg_agent_group.is_none() {
+            return (false, None);
         }
+        let group = self.foreground_job();
+        let mut changed = false;
+        if self.fg_agent_group.is_some() && self.fg_agent_group != group {
+            self.fg_agent = None;
+            self.fg_agent_group = None;
+            if self.agent_id().is_none() {
+                self.clear_agent_info();
+            }
+            changed = true;
+        }
+        if self.terminal_agent.as_ref().is_some_and(|agent| Some(agent.group) != group) {
+            self.terminal_agent = None;
+            self.agent = None;
+            self.agent_since = None;
+            self.clear_agent_info();
+            return (true, self.agent_input_notice.take());
+        }
+        (changed, None)
     }
 
     /// The shell's own line editor has the keyboard, so what is typed is a
@@ -149,6 +220,7 @@ impl Pane {
     pub fn agent_state(&self) -> Option<AgentState> {
         let state = self.agent.as_ref().map(|(_, s, _)| *s).filter(|s| *s != AgentState::Ended);
         match state {
+            Some(AgentState::Waiting) if self.pending_agent_input.is_some() => Some(AgentState::Running),
             Some(AgentState::Running) if self.agent_stalled() => Some(AgentState::Idle),
             s => s,
         }
@@ -156,7 +228,10 @@ impl Pane {
 
     /// The hooks say running, but nothing has been drawn for [`STALL`].
     pub fn agent_stalled(&self) -> bool {
-        matches!(self.agent, Some((_, AgentState::Running, _))) && self.last_output.get().elapsed() >= STALL
+        self.agent
+            .as_ref()
+            .is_some_and(|(agent, state, _)| *state == AgentState::Running && (agent != "codex" || self.terminal_agent.is_none()))
+            && self.last_output.get().elapsed() >= STALL
     }
 
     /// What the live agent is doing (title, else prompt, else state).
@@ -172,6 +247,7 @@ impl Pane {
     /// Forget what the previous agent was doing; the current title stays the
     /// shell's, so it cannot become the next agent's summary.
     pub fn clear_agent_info(&mut self) {
+        self.pending_agent_input = None;
         self.agent_title = None;
         self.agent_prompt = None;
         self.agent_model = None;
@@ -546,6 +622,9 @@ impl App {
                 let w = w.clone();
                 glib::idle_add_local_once(move || {
                     let Some(a) = w.upgrade() else { return };
+                    if a.confirm_agent_input(id, PendingAgentInput::AutoReview) {
+                        return;
+                    }
                     let allowed = {
                         let i = a.inner.borrow();
                         let Some(p) = i.panes.get(&id) else { return };
@@ -553,7 +632,10 @@ impl App {
                         if !recent {
                             p.last_bell.set(Some(Instant::now()));
                         }
-                        i.config.notifications.bell_attention && !recent
+                        i.config.notifications.bell_attention
+                            && !recent
+                            // Codex and Claude already report attention through their hooks.
+                            && !p.terminal_agent.as_ref().is_some_and(|agent| p.foreground_job() == Some(agent.group))
                     };
                     if allowed {
                         a.notify(Some(id), "Bell", "A program rang the terminal bell", "bell");
@@ -714,8 +796,12 @@ impl App {
                 git: None,
                 ports: vec![],
                 fg_agent: None,
+                fg_agent_group: None,
                 fg_program: None,
                 agent: None,
+                terminal_agent: None,
+                agent_input_notice: None,
+                pending_agent_input: None,
                 agent_since: None,
                 agent_session: None,
                 agent_title: None,

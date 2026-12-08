@@ -14,6 +14,9 @@ const PANE_MOVE_FALLBACK: &str = "list-drag-handle-symbolic";
 /// Docker Compose launcher button: stacked containers.
 const COMPOSE: &str = "oxishell-compose-symbolic";
 const COMPOSE_FALLBACK: &str = "system-run-symbolic";
+/// Sidebar workspace filter: two sliders.
+const FILTER: &str = "oxishell-filter-symbolic";
+const FILTER_FALLBACK: &str = "view-sort-descending-symbolic";
 
 /// Sidebar logos of AI agents (one colour, recoloured by CSS).
 const AGENT_ICONS: [(&str, &str, &[u8]); 4] = [
@@ -75,9 +78,10 @@ fn install(display: &gdk::Display) -> Result<(), String> {
     let theme_dir = dir.join("hicolor");
     let icon_dir = theme_dir.join("scalable/actions");
     crate::paths::ensure_private_dir(&icon_dir).map_err(|e| e.to_string())?;
-    let icons: [(&str, &[u8]); 2] = [
+    let icons: [(&str, &[u8]); 3] = [
         (PANE_MOVE, include_bytes!("../../data/icons/oxishell-pane-move-symbolic.svg")),
         (COMPOSE, include_bytes!("../../data/icons/oxishell-compose-symbolic.svg")),
+        (FILTER, include_bytes!("../../data/icons/oxishell-filter-symbolic.svg")),
     ];
     let agent_icons = AGENT_ICONS.iter().map(|(_, name, bytes)| (*name, *bytes));
     for (name, bytes) in icons.into_iter().chain(agent_icons) {
@@ -118,6 +122,15 @@ pub fn compose() -> &'static str {
         COMPOSE
     } else {
         COMPOSE_FALLBACK
+    }
+}
+
+/// Icon name for the sidebar's workspace filter.
+pub fn filter() -> &'static str {
+    if REGISTERED.get().copied().unwrap_or(false) {
+        FILTER
+    } else {
+        FILTER_FALLBACK
     }
 }
 

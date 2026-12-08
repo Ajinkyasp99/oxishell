@@ -57,7 +57,7 @@ oxi hooks uninstall claude
 
 | Agent | File changed | Events → state |
 |---|---|---|
-| Claude Code | `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR`) | UserPromptSubmit → running, Notification → waiting, Stop → done, SessionEnd → ended |
+| Claude Code | `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR`) | UserPromptSubmit and input resolution → running, questions and permission or elicitation prompts → waiting, Stop → done, StopFailure / SessionEnd → ended |
 | Gemini CLI | `~/.gemini/settings.json` | BeforeAgent → running, AfterAgent → done, SessionEnd → ended |
 | Qoder CLI | `~/.qoder/settings.json` | Stop → done, SessionEnd → ended |
 | Codex CLI | `~/.codex/config.toml` (or `$CODEX_HOME/config.toml`, inline `hooks`) | UserPromptSubmit / PreModelRequest / PostToolUse → running, PermissionRequest / request_user_input PreToolUse → waiting, Stop → done, Interrupt / SessionEnd → ended |
@@ -74,7 +74,13 @@ Event names use each agent's native hook system. Notes:
   oxishell-managed `notify` entry with lifecycle hooks to avoid duplicate completion alerts.
 - The hook command exits 0 silently when not running inside oxishell, or if the app is not reachable, so
   hooks never break the agent.
-- Only states the agent's hook system emits are shown. Qoder's state appears when a turn finishes.
+- On Linux and macOS, Claude and Codex hook events follow the foreground agent in the pane. When its
+  terminal returns to the shell, the live status clears and the session id stays available for resume.
+  Duplicate input and completion reports are coalesced. Resolved input alerts remain in history,
+  marked read, and OxiShell withdraws their freedesktop and GTK notifications. Claude idle and
+  informational notices are skipped.
+- Reinstall the Claude and Codex hooks after upgrading to load the current event filters. Restart your
+  agents and review the Codex hooks in `/hooks` when prompted. Qoder's state appears when a turn finishes.
 
 ### Codex setup
 
@@ -96,6 +102,12 @@ The sidebar shows Running while working, Needs input for approvals and `request_
 and Done with the final response preview when the turn stops. Tool completion or a new model request
 restores Running after input. Interrupting or ending the session clears the hook status without a
 finished notification. Session ids from hooks enable the existing explicit `codex resume` action.
+
+Early Codex and Claude prompt hooks get a two-second grace period on Linux and macOS. A request that
+resolves during that period creates no input alert. For Codex automatic review, OxiShell waits for
+the Codex terminal bell before announcing a request. This lets automatic review run for as long as
+needed without a popup. Keep Codex TUI approval notifications enabled with the `auto` or `bel`
+notification method to receive alerts for prompts routed to you during automatic review.
 
 For an older Codex CLI without lifecycle hooks, keep the completion-only integration by adding this at
 the **top level** of `config.toml` instead of installing lifecycle hooks (use your absolute `oxi` path):

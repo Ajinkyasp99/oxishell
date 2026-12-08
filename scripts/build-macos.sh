@@ -6,7 +6,7 @@
 # The GTK 4 / libadwaita libraries come from Homebrew, and VTE from a source build
 # (VTE_SOURCE=1, default) or Homebrew (VTE_SOURCE=0); all are copied into the
 # bundle, so users need neither Homebrew nor any other install.
-# Requires (Homebrew): gtk4 libadwaita vte3 librsvg adwaita-icon-theme
+# Requires (Homebrew): gtk4 libadwaita vte3 gtksourceview5 librsvg adwaita-icon-theme
 #                      pkgconf dylibbundler meson ninja
 # plus Rust and the Xcode command line tools (Xcode 16.3 or newer for the VTE
 # build). Run from anywhere.
@@ -149,6 +149,7 @@ printf 'APPL????' > "$C/PkgInfo"
 mkdir -p "$C/Resources/doc"
 cp README.md LICENSE docs/RELEASE_NOTES.md "$C/Resources/doc/"
 cp data/fonts/LICENSE.md "$C/Resources/doc/LICENSE-Hack-fonts.md"
+cp data/fonts/LICENSE-Inter.txt "$C/Resources/doc/LICENSE-Inter-font.txt"
 cp data/themes/LICENSE-warp-themes "$C/Resources/doc/"
 
 # --- icon -----------------------------------------------------------------------
@@ -180,6 +181,13 @@ mkdir -p "$R/share/icons/hicolor"
 cp "$BREW/share/icons/hicolor/index.theme" "$R/share/icons/hicolor/"
 mkdir -p "$R/share/icons/hicolor/scalable/apps"
 cp data/icons/dev.oxishell.Oxishell.svg "$R/share/icons/hicolor/scalable/apps/"
+# GtkSourceView language definitions and colour schemes for editor tabs
+# (found through XDG_DATA_DIRS, like the icons).
+if [[ -d $BREW/share/gtksourceview-5 ]]; then
+    cp -RL "$BREW/share/gtksourceview-5" "$R/share/"
+else
+    echo "warning: $BREW/share/gtksourceview-5 missing; editor tabs will have no highlighting" >&2
+fi
 # Fontconfig configuration (Pango may consult it next to CoreText).
 if [[ -d $BREW/etc/fonts ]]; then
     mkdir -p "$R/etc"

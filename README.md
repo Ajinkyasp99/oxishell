@@ -31,18 +31,35 @@ which agent is active and, when supported by its hooks, whether it is running, w
 
 ## Features
 
-- **Workspaces and split panes.** Group projects in a sidebar, open tabs with independent split layouts,
-  and move focus by keyboard. Background tabs and workspaces keep running while you switch between them.
+- **Workspaces and split panes.** Keep workspaces in a sidebar, grouped by the git repository their first
+  terminal is in; click a group's header to fold it away. **Open folder** (the folder button in the
+  sidebar, the main menu, or ⌘O on macOS) starts a workspace in any project, named after its folder; a
+  group's **+** starts another one in the same repository, and **New workspace** one in the current folder.
+  Use the project header menu to set its sidebar name and icon or close all workspaces in it. Right-click
+  a workspace card and choose **Rename…** to rename it. Project names and icons are remembered by repository path.
+  Cards hang under their project's header on a guide line, and show the focused terminal's branch and its
+  folder within the project (nothing at the project root; the full path outside a repository). **Search** above the list finds workspaces by name
+  or agent title, and the filter button lists all workspaces, only those with agents, or those that need you.
+  Open tabs with independent split layouts, and move focus by keyboard. Background tabs and workspaces keep running while you switch between them.
+  Drag a tab along the bar to reorder it (<kbd>Esc</kbd> puts it back). The tab bar's **+** opens a launcher:
+  start a terminal, split right, open a folder, or browse Compose files. Search for a tab or select an
+  agent to choose its model, effort (Claude Code: `--effort`; Codex: `model_reasoning_effort`) and first
+  prompt in the launcher before starting a new tab. A
+  closed tab fades out while the others slide into its place. Open the command palette from the main menu
+  or with Ctrl+Shift+P (⌘⇧P on macOS).
   On restart, OxiShell restores layouts and directories. Previous output is optional, and you can
   explicitly resume agent sessions that reported an ID. See [session setup](docs/AGENTS.md#session-resume).
 - **Agent awareness.** See recognized agents in the sidebar. Supported hooks add state updates, pane
   highlights, workspace badges, and desktop notifications. Codex and Claude Code can also show local
   usage limits. See [supported agents](#supported-ai-coding-agents).
 - **Terminal workflow.** Search command history and scrollback, accept inline suggestions, inspect command
-  blocks with exit status and duration, open web links, and [preview files beside the terminal](#project-explorer-and-file-previews).
+  blocks with exit status and duration, open web links, and [open files in editor tabs](#project-explorer-and-editor-tabs) with syntax highlighting.
   Context chips show the active directory, Git branch, and Python environment when available.
 - **Appearance and navigation.** Pick from 41 bundled Warp themes, import a theme, adjust the font,
-  cursor, line spacing and padding, and remap shortcuts. The sidebar and the file panel fade, session
+  cursor, line spacing and padding, and remap shortcuts. Settings fills the window under the header, with
+  categories on the left and a search over every option (Ctrl+F, ⌘F on macOS) that lists the matches of all
+  categories on one page, the matching words marked; Esc goes back. **Shortcuts** also shows the default keys of
+  both platforms (Linux or macOS switch). The sidebar and the file panel fade, session
   lists slide open, and new rows fade in (120–160 ms) instead of jumping. A pane that takes focus flashes
   its border once. All motion follows GNOME's "Reduce animation" on Linux and "Reduce motion" on macOS.
   The command palette searches actions, workspaces, themes, and custom commands.
@@ -142,15 +159,29 @@ workspace on API tests and another on a Codex task, then jump back when Codex as
 <p><a href="docs/assets/notifications.png"><img src="docs/assets/notifications.png" width="720" alt="OxiShell Notifications panel with a Claude Code request for input and a completed build"></a></p>
 </details>
 
-### Project Explorer and file previews
+### Project Explorer and editor tabs
 
+- Files open as tabs in the workspace's tab bar, after its terminal tabs, with syntax highlighting and line
+  numbers. A path bar above the editor shows where the file is (its name in bold) and holds **Diff**,
+  **Reload from Disk**, **Open with Default App** and **Save**. The status bar shows the cursor's line, column
+  and the file's language.
 - Click a local file path in terminal output and choose **Edit File** to start editing at the referenced location.
   The link menu also offers **Preview**, **Open in External Editor**, and **Copy Path**.
-  Ctrl-click on Linux or Cmd-click on macOS opens the preview directly. Use **Edit** in the preview to start editing.
+  Ctrl-click on Linux or Cmd-click on macOS opens the preview directly.
 - Select the folder button in the header or choose **Explore Project** from the main menu or command palette.
   Expand folders from the focused terminal's Git worktree root, or from its current folder outside Git.
-  Opening a text file brings up the editor beside the terminal. **Back to Project** returns to your place in the tree. Use
-  **Refresh Project** to pick up files added or removed on disk.
+  A single click opens a file as a *preview tab* (its name in italics) that the next single click replaces.
+  A double click, or any edit, keeps the tab. Use **Refresh Project** to pick up files added or removed on disk,
+  and **Collapse All Folders** to close the tree. The row of the file on screen stays selected.
+- **Find files** under the explorer header searches the project: **Names** by file name, **Contents** inside text
+  files (up to 1 MiB each), with the match marked. Enter or a click opens the first or chosen result as a preview
+  (a contents result at its line); a double click keeps it. In a Git repository only the files Git lists are
+  searched, so ignored folders such as `target/` stay out; elsewhere `node_modules`, `target`, `dist`, `build`
+  and hidden folders are skipped. Esc clears the search.
+- Switch between file and terminal tabs by clicking them or with Ctrl+Tab and Ctrl+Shift+Tab (the same keys on
+  macOS). Drag a file tab to reorder it among the file tabs. Close it with its × button, a middle click,
+  or the Close pane shortcut (Ctrl+Shift+W on Linux, Cmd+W on macOS) while it is shown. A dot on the tab marks
+  unsaved edits; closing it then saves first when autosave is on, or asks before discarding them.
 - Files show a coloured icon for their type and a Git letter when they changed: **M** modified, **A** added,
   **U** untracked, **D** deleted, **R** renamed. A dot marks folders with changes inside. Letters refresh when the
   explorer opens or refreshes, after a save, when an agent finishes its turn, and when the window comes back to the
@@ -158,11 +189,11 @@ workspace on API tests and another on a Codex task, then jump back when Codex as
 - **Diff** in the header of a changed file shows its changes since the last commit, with added and removed lines
   highlighted. Select it again to return to the editor.
 - The editor supports UTF-8 files up to 1 MiB. Autosave writes after one second of inactivity or when
-  you leave the editor. Choose **Settings → Terminal → Editor** to change the delay or turn autosave off.
-  **Save**, Ctrl+S on Linux, and Cmd+S on macOS still save immediately.
+  you leave the editor. Choose **Settings → Editor** to change the delay or turn autosave off.
+  **Save**, Ctrl+S on Linux, and Cmd+S on macOS still save immediately and say "Saved" with the file name.
 - When another program changes the file, a clean editor refreshes. An editor with a draft pauses
   autosave and keeps your edits. **Reload from Disk** reads the latest version after confirming any discard.
-- For binaries, images, and larger files, use **Open with Default App** in the preview header.
+- For binaries, images, and larger files, use **Open with Default App** in the path bar.
 
 ### Docker Compose launcher
 
@@ -193,14 +224,24 @@ review generated commands before pressing Enter. [Compose launcher guide](docs/C
 
 ### Codex and Claude usage limits
 
-The sidebar shows 5-hour and weekly usage with reset times when local data is available. Each limit is a row
-of cells: five for the hours of the 5-hour window and seven for the days of the week. Cells fill as you use the
-limit, a white underline marks the hours or days already gone, and the reset time and date sit underneath. The
-meter turns amber at 90% used. It looks the same on Linux and macOS. OxiShell reads
+While Claude Code or Codex runs in a pane, the status bar shows how much of each agent's 5-hour limit is
+used, for example "Used ✳ 32%". Click it to open **Agent limits**. Each card shows the 5-hour quota and
+its reset countdown. Expand a card to see both limits, the last report time, and the account, or choose
+**Show all limits** to expand every card. **Used ⇅** switches the percentages to what is left. Bars are
+green below 80% used, amber below 95% and red from 95%. **Usage details and settings**
+opens **Settings → Stats & usage**, where you can hide the status-bar item, pick used or left, and stop
+tracking either agent. Cards name the plan when the agent's files do ("Claude Code · Max 5x", "Codex · Plus"). **Manage accounts…** (or
+**Add another account…**) opens the Accounts group: **Sign in to another account…** opens a tab running the
+agent's own login (`claude auth login`, `codex login`), which replaces the current account; each agent keeps one
+account at a time. **Settings → Stats & usage** also counts, on this computer only, the agent sessions started,
+the time agents worked and the sessions resumed, and shows each provider's tokens and sessions of the last 14
+days with a bar per day (kept 30 days in `~/.local/state/oxishell/stats.json`). It looks and works the same on
+Linux and macOS. OxiShell reads
 Codex's local session logs. For live Claude Code updates, run `oxi hooks install claude` and restart
 the agent to use the status-line bridge. The bridge preserves the output of an existing status-line
-command. Usage alerts are configurable in **Settings → Notifications**.
-[Agent setup](docs/AGENTS.md#hooks) · [Usage screenshot](docs/assets/usage.png)
+command. Nothing is sent anywhere. Usage alerts are configurable in
+**Settings → Notifications**.
+[Agent setup](docs/AGENTS.md#hooks)
 
 ### Suggestions and context chips
 
@@ -228,6 +269,7 @@ The CLI also supports splitting and focusing panes, reading recent output, and p
 | Action | Linux | macOS |
 | --- | --- | --- |
 | New workspace | Ctrl+Shift+N | ⌘T |
+| Open folder as workspace | unbound (set one in Settings) | ⌘O |
 | New tab | Ctrl+Shift+T | ⇧⌘T |
 | Split right / down | Ctrl+Shift+E / Ctrl+Shift+O | ⌘D / ⇧⌘D |
 | Focus adjacent pane | Alt+Arrow | ⌥⌘+Arrow |
@@ -238,6 +280,9 @@ The CLI also supports splitting and focusing panes, reading recent output, and p
 | Notifications panel | Ctrl+Shift+I | ⇧⌘I |
 | Jump to latest unread | Ctrl+Shift+U | ⇧⌘U |
 | Settings | Ctrl+, | ⌘, |
+
+**New tab** opens a terminal straight away on both platforms; the **+** button opens the launcher instead.
+**Open folder as workspace** has no Linux default because Ctrl+Shift+O is Split down.
 
 See **Settings → Shortcuts** for the full list of remappable actions and your current bindings.
 [Complete Linux and macOS defaults](src/config.rs) · [Shortcut configuration](docs/CONFIGURATION.md)

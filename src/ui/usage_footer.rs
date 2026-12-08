@@ -1,22 +1,44 @@
-//! Account usage pinned below the scrolling workspace list.
+//! Agent usage in the status bar: "Used ✳ 32% ◎ 41%" (the 5-hour limit of
+//! each agent with an open session) opens a popover with expandable agent
+//! cards for reset times, both limits, and account information. Bars and
+//! numbers move to new values (250 ms, eased out; at
+//! once with reduced motion). Same on Linux and macOS.
+//!
+//! The numbers are the last quota snapshot each CLI reported: Claude Code
+//! through its status line and usage cache, Codex through its session logs.
+//! No credentials, no network requests, and no history is kept.
 
 use super::AppRc;
 use crate::agents::AgentState;
-use crate::usage::{ClaudeReports, Usage, Window, FIVE_HOUR_SECS, WEEK_SECS};
+use crate::usage::{ClaudeReports, Usage, Window};
 use crate::usage_alerts::Alerts;
 use gtk4::prelude::*;
 use gtk4::{glib, Orientation};
-use std::cell::RefCell;
+use libadwaita as adw;
+use libadwaita::prelude::*;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+/// The agents with tracked limits: (id, name, short name).
+pub(super) const PROVIDERS: [(&str, &str, &str); 2] = [("claude", "Claude Code", "Claude"), ("codex", "Codex", "Codex")];
+
 pub struct Footer {
-    pub root: gtk4::Box,
+    /// The status-bar button; its popover has the details.
+    pub button: gtk4::MenuButton,
     pub claude: RefCell<ClaudeReports>,
     codex: RefCell<Option<Usage>>,
+    /// When Codex reported `codex` (unix seconds; 0 = unknown).
+    codex_at: Cell<i64>,
+    /// Codex's plan as its logs name it ("plus", "pro", …).
+    pub(super) codex_plan: RefCell<Option<String>>,
+    /// The Claude Code account signed in.
+    pub(super) claude_account: RefCell<crate::usage::ClaudeAccount>,
     /// Wake the reader thread: (Codex active, Claude active).
     tx: std::sync::mpsc::SyncSender<(bool, bool)>,
-    codex_row: UsageRow,
-    claude_row: UsageRow,
+    word: gtk4::Label,
+    chips: Vec<Chip>,
+    pop: Pop,
     /// Limit thresholds already announced (saved across restarts).
     alerts: RefCell<Alerts>,
 }
@@ -27,260 +49,479 @@ fn alerts_path() -> std::path::PathBuf {
 
 /// What the background thread reads from disk.
 pub struct Polled {
-    codex: Option<Usage>,
+    codex: Option<(i64, Usage)>,
+    /// Each recent Codex session's token total, for Stats & usage.
+    codex_sessions: Vec<crate::usage::CodexSession>,
+    codex_plan: Option<String>,
     /// Claude Code's own cached usage: (fetched at, usage).
     claude_cache: Option<(i64, Usage)>,
+    /// The Claude Code account signed in (email, plan).
+    claude_account: crate::usage::ClaudeAccount,
 }
 
-#[derive(PartialEq)]
-struct RowSnapshot {
-    usage: Option<Usage>,
-    expired: [bool; 2],
-    /// Cells whose hour (5h) or day (week) is already over.
-    passed: [usize; 2],
+// ---- moving numbers and bars ------------------------------------------------
+
+/// A whole-percent number that counts to its new value.
+struct Counter {
+    label: gtk4::Label,
+    value: Rc<Cell<f64>>,
+    anim: RefCell<Option<adw::TimedAnimation>>,
 }
 
-struct UsageRow {
-    button: gtk4::MenuButton,
-    five_hour: UsageLane,
-    weekly: UsageLane,
-    details: gtk4::Box,
-    name: &'static str,
-    claude: bool,
-    snapshot: RefCell<Option<RowSnapshot>>,
-}
-
-/// Height of one meter cell in pixels.
-const CELL_HEIGHT: i32 = 10;
-/// One cell per hour of the 5-hour window and per day of the weekly window.
-const FIVE_HOUR_CELLS: usize = 5;
-const WEEK_CELLS: usize = 7;
-
-/// A single meter cell: a track, a fill rising from the bottom and an
-/// underline once its hour or day has passed.
-struct UsageCell {
-    root: gtk4::Overlay,
-    fill: gtk4::Box,
-    passed: gtk4::Box,
-}
-
-impl UsageCell {
-    fn new() -> Self {
-        let root = gtk4::Overlay::new();
-        root.add_css_class("usage-cell");
-        root.set_overflow(gtk4::Overflow::Hidden);
-        root.set_hexpand(true);
-        let track = gtk4::Box::new(Orientation::Vertical, 0);
-        track.set_size_request(-1, CELL_HEIGHT);
-        let fill = gtk4::Box::new(Orientation::Vertical, 0);
-        fill.add_css_class("usage-cell-fill");
-        fill.set_valign(gtk4::Align::End);
-        fill.set_can_target(false);
-        let passed = gtk4::Box::new(Orientation::Vertical, 0);
-        passed.add_css_class("usage-cell-passed");
-        passed.set_valign(gtk4::Align::End);
-        passed.set_size_request(-1, 2);
-        passed.set_can_target(false);
-        root.set_child(Some(&track));
-        root.add_overlay(&fill);
-        root.add_overlay(&passed);
-        Self { root, fill, passed }
-    }
-
-    /// `filled` is 0..=1 of the cell's height.
-    fn set(&self, filled: f64, passed: bool) {
-        let height = (filled * f64::from(CELL_HEIGHT)).round() as i32;
-        self.fill.set_visible(filled > 0.0);
-        self.fill.set_size_request(-1, height.max(1));
-        self.passed.set_visible(passed);
-    }
-}
-
-/// One limit window: label, cells, percent and a "resets" line underneath.
-struct UsageLane {
-    root: gtk4::Box,
-    cells: Vec<UsageCell>,
-    percent: gtk4::Label,
-    reset: gtk4::Label,
-}
-
-impl UsageLane {
-    fn new(short: &str, cells: usize) -> Self {
-        let root = gtk4::Box::new(Orientation::Vertical, 0);
-        let line = gtk4::Box::new(Orientation::Horizontal, 7);
-        let name = label(short, "usage-window");
-        name.set_width_chars(2);
-        let strip = gtk4::Box::new(Orientation::Horizontal, 3);
-        strip.set_homogeneous(true);
-        strip.set_hexpand(true);
-        strip.set_valign(gtk4::Align::Center);
-        let cells: Vec<UsageCell> = (0..cells).map(|_| UsageCell::new()).collect();
-        for cell in &cells {
-            strip.append(&cell.root);
-        }
-        let percent = label("—", "usage-percent");
-        percent.set_width_chars(4);
-        percent.set_xalign(1.0);
-        line.append(&name);
-        line.append(&strip);
-        line.append(&percent);
-        let reset = label("—", "usage-reset");
-        reset.set_use_markup(true);
-        root.append(&line);
-        root.append(&reset);
+impl Counter {
+    fn new(class: &str) -> Self {
+        let label = gtk4::Label::new(Some("—"));
+        label.add_css_class(class);
+        label.add_css_class("usage-number");
         Self {
-            root,
-            cells,
-            percent,
-            reset,
+            label,
+            value: Rc::new(Cell::new(0.0)),
+            anim: RefCell::new(None),
         }
     }
 
-    /// Fill the cells from `used` (0..=1): cell `i` holds the share of the
-    /// total that falls between `i` and `i + 1`. The first `passed` cells
-    /// get the underline.
-    fn set(&self, used: Option<f64>, percent: &str, passed: usize) {
-        let total = used.unwrap_or(0.0) * self.cells.len() as f64;
-        for (i, cell) in self.cells.iter().enumerate() {
-            cell.set((total - i as f64).clamp(0.0, 1.0), i < passed);
+    /// Show `to` (or "—" for `None`). `from_zero` counts up from 0, as when
+    /// the popover opens.
+    fn set(&self, to: Option<f64>, from_zero: bool) {
+        if let Some(a) = self.anim.borrow_mut().take() {
+            a.pause();
         }
-        self.percent.set_label(percent);
-        if used.is_some_and(|u| u >= 0.8) {
-            self.root.add_css_class("usage-low");
-        } else {
-            self.root.remove_css_class("usage-low");
-        }
-    }
-}
-
-#[cfg(test)]
-impl UsageLane {
-    /// Fill height in pixels of each cell (0 = empty).
-    fn fills(&self) -> Vec<i32> {
-        self.cells
-            .iter()
-            .map(|c| if c.fill.is_visible() { c.fill.height_request() } else { 0 })
-            .collect()
-    }
-
-    /// How many cells carry the "already passed" underline.
-    fn passed(&self) -> usize {
-        self.cells.iter().filter(|c| c.passed.is_visible()).count()
-    }
-}
-
-/// Cells already over, from the reset time and the window length.
-fn passed_cells(window: Option<&Window>, now: i64, cells: usize, length: i64) -> usize {
-    window
-        .filter(|w| !w.expired(now))
-        .and_then(|w| w.elapsed_fraction(now, length))
-        .map_or(0, |e| (e * cells as f64).ceil() as usize)
-}
-
-impl UsageRow {
-    fn new(name: &'static str, short_name: &str, claude: bool) -> Self {
-        let content = gtk4::Box::new(Orientation::Vertical, 2);
-        content.set_hexpand(true);
-        let five_hour = UsageLane::new("5h", FIVE_HOUR_CELLS);
-        let weekly = UsageLane::new("wk", WEEK_CELLS);
-        content.append(&label(short_name, "usage-agent"));
-        content.append(&five_hour.root);
-        content.append(&weekly.root);
-        let details = gtk4::Box::new(Orientation::Vertical, 0);
-        details.add_css_class("usage-details");
-        details.set_size_request(230, -1);
-        let popover = gtk4::Popover::builder().child(&details).position(gtk4::PositionType::Top).build();
-        let button = gtk4::MenuButton::builder()
-            .child(&content)
-            .popover(&popover)
-            .has_frame(false)
-            .build();
-        button.add_css_class("usage-summary");
-        button.set_visible(false);
-        Self {
-            button,
-            five_hour,
-            weekly,
-            details,
-            name,
-            claude,
-            snapshot: RefCell::new(None),
-        }
-    }
-
-    fn update(&self, usage: Option<&Usage>, now: i64) {
-        let windows = [usage.and_then(|u| u.five_hour.as_ref()), usage.and_then(|u| u.weekly.as_ref())];
-        // Update dates across midnight even when the quota snapshot is unchanged.
-        self.five_hour.reset.set_label(&compact_reset(windows[0], now, false));
-        self.weekly.reset.set_label(&compact_reset(windows[1], now, true));
-        let passed = [
-            passed_cells(windows[0], now, FIVE_HOUR_CELLS, FIVE_HOUR_SECS),
-            passed_cells(windows[1], now, WEEK_CELLS, WEEK_SECS),
-        ];
-        let snapshot = RowSnapshot {
-            usage: usage.cloned(),
-            expired: windows.map(|w| w.is_some_and(|w| w.expired(now))),
-            passed,
+        let Some(to) = to else {
+            self.value.set(0.0);
+            self.label.set_label("—");
+            return;
         };
-        if self.snapshot.borrow().as_ref() == Some(&snapshot) {
+        let from = if from_zero || self.label.label() == "—" {
+            0.0
+        } else {
+            self.value.get()
+        };
+        let (label, value) = (self.label.clone(), self.value.clone());
+        let show = move |v: f64| {
+            value.set(v);
+            let text = format!("{:.0}", v.round());
+            if label.label() != text {
+                label.set_label(&text);
+            }
+        };
+        if (to - from).abs() < 0.5 || !self.label.is_mapped() {
+            show(to);
             return;
         }
-        for (lane, title, window, passed) in [
-            (&self.five_hour, "5-hour limit", windows[0], passed[0]),
-            (&self.weekly, "Weekly limit", windows[1], passed[1]),
+        let target = adw::CallbackAnimationTarget::new(show);
+        let a = adw::TimedAnimation::new(&self.label, from, to, super::motion::SLOW_MS, target);
+        a.set_easing(adw::Easing::EaseOutCubic);
+        a.play();
+        self.anim.replace(Some(a));
+    }
+}
+
+/// A thin bar that slides to its new length: green, amber from 80% used,
+/// red from 95%.
+struct Meter {
+    bar: gtk4::ProgressBar,
+    anim: RefCell<Option<adw::TimedAnimation>>,
+}
+
+impl Meter {
+    fn new() -> Self {
+        let bar = gtk4::ProgressBar::new();
+        bar.add_css_class("usage-bar");
+        bar.set_hexpand(true);
+        bar.set_valign(gtk4::Align::Center);
+        Self {
+            bar,
+            anim: RefCell::new(None),
+        }
+    }
+
+    /// `fraction` is what the bar shows (used or left); `used` sets the colour.
+    fn set(&self, fraction: Option<f64>, used: Option<f64>, from_zero: bool) {
+        for (class, on) in [
+            ("usage-warn", used.is_some_and(|u| (80.0..95.0).contains(&u))),
+            ("usage-hot", used.is_some_and(|u| u >= 95.0)),
         ] {
-            let current = window.filter(|w| !w.expired(now));
-            let percent = current
-                .map(|w| {
-                    if w.used_percent.fract() == 0.0 {
-                        format!("{:.0}%", w.used_percent)
-                    } else {
-                        format!("{:.1}%", w.used_percent)
-                    }
-                })
-                .unwrap_or_else(|| "—".into());
-            lane.set(current.map(|w| w.used_percent / 100.0), &percent, passed);
-            lane.root
-                .set_tooltip_text(Some(&format!("{title} · {percent} used\n{}", reset_text(window, now))));
+            if on {
+                self.bar.add_css_class(class);
+            } else {
+                self.bar.remove_css_class(class);
+            }
         }
-        self.button.set_tooltip_text(Some(&format!(
-            "{} · quota used\n5-hour: {}\nWeekly: {}\nClick for details",
-            self.name,
-            reset_text(windows[0], now),
-            reset_text(windows[1], now)
-        )));
-        // Keep the same button and popover alive across background refreshes.
-        while let Some(child) = self.details.first_child() {
-            self.details.remove(&child);
+        if let Some(a) = self.anim.borrow_mut().take() {
+            a.pause();
         }
-        card(&self.details, self.name, usage, self.claude, now);
-        *self.snapshot.borrow_mut() = Some(snapshot);
+        let to = fraction.unwrap_or(0.0).clamp(0.0, 1.0);
+        let from = if from_zero { 0.0 } else { self.bar.fraction() };
+        if (to - from).abs() < 0.001 || !self.bar.is_mapped() {
+            self.bar.set_fraction(to);
+            return;
+        }
+        let bar = self.bar.clone();
+        let target = adw::CallbackAnimationTarget::new(move |v| bar.set_fraction(v));
+        let a = adw::TimedAnimation::new(&self.bar, from, to, super::motion::SLOW_MS, target);
+        a.set_easing(adw::Easing::EaseOutCubic);
+        a.play();
+        self.anim.replace(Some(a));
+    }
+}
+
+/// A number with its "%" right after it.
+fn with_percent(number: &gtk4::Label) -> gtk4::Box {
+    let b = gtk4::Box::new(Orientation::Horizontal, 1);
+    b.set_valign(gtk4::Align::Center);
+    b.append(number);
+    b.append(&label("%", "usage-limit-unit"));
+    b
+}
+
+/// One limit: "5h · resets 3:10 PM" over a bar, with the number on the right.
+struct Limit {
+    root: gtk4::Box,
+    reset: gtk4::Label,
+    number: Counter,
+    meter: Meter,
+}
+
+impl Limit {
+    fn new(short: &str) -> Self {
+        let root = gtk4::Box::new(Orientation::Vertical, 4);
+        root.add_css_class("usage-limit");
+        let line = gtk4::Box::new(Orientation::Horizontal, 6);
+        line.append(&label(short, "usage-limit-name"));
+        let reset = label("", "usage-limit-reset");
+        reset.set_hexpand(true);
+        line.append(&reset);
+        let number = Counter::new("usage-limit-number");
+        line.append(&with_percent(&number.label));
+        let meter = Meter::new();
+        root.append(&line);
+        root.append(&meter.bar);
+        Self {
+            root,
+            reset,
+            number,
+            meter,
+        }
+    }
+
+    fn set(&self, window: Option<&Window>, left: bool, now: i64, from_zero: bool) {
+        let current = window.filter(|w| !w.expired(now));
+        let used = current.map(|w| w.used_percent);
+        let shown = used.map(|u| if left { 100.0 - u } else { u });
+        self.number.set(shown, from_zero);
+        self.meter.set(shown.map(|v| v / 100.0), used, from_zero);
+        self.reset.set_label(&match window {
+            Some(w) if w.expired(now) => "· updating".to_string(),
+            Some(_) => format!("· {}", reset_text(window, now).replacen("Resets", "resets", 1)),
+            None => "· not reported yet".to_string(),
+        });
+        self.root
+            .set_tooltip_text(window.and_then(|w| w.resets_at).and_then(full_date).as_deref());
+    }
+}
+
+// ---- status bar -------------------------------------------------------------
+
+/// An agent's 5-hour number in the status bar.
+struct Chip {
+    root: gtk4::Box,
+    number: Counter,
+}
+
+// ---- popover ----------------------------------------------------------------
+
+/// A compact snapshot with a disclosure for both limits and the account.
+struct ProviderRow {
+    name: &'static str,
+    root: gtk4::Box,
+    row: gtk4::ToggleButton,
+    left_time: gtk4::Label,
+    mini: Meter,
+    number: Counter,
+    five_hour: Limit,
+    weekly: Limit,
+    /// "Updated 3m ago": when the agent last reported.
+    updated: gtk4::Label,
+    note: gtk4::Label,
+    /// "Claude Code · Max 5x".
+    title: gtk4::Label,
+    /// The signed-in account, and "Add another account…".
+    account: gtk4::Label,
+    add_account: gtk4::Button,
+}
+
+struct Pop {
+    popover: gtk4::Popover,
+    refresh: gtk4::Button,
+    count: gtk4::Button,
+    detailed: gtk4::ToggleButton,
+    rows: Vec<ProviderRow>,
+    details_link: gtk4::Button,
+    accounts_link: gtk4::Button,
+}
+
+fn label(text: &str, class: &str) -> gtk4::Label {
+    let label = gtk4::Label::builder()
+        .label(text)
+        .xalign(0.0)
+        .ellipsize(gtk4::pango::EllipsizeMode::End)
+        .build();
+    label.add_css_class(class);
+    label
+}
+
+impl ProviderRow {
+    fn new(id: &str, name: &'static str) -> Self {
+        let icon = gtk4::Image::from_icon_name(super::icons::agent(id));
+        icon.add_css_class("usage-provider-icon");
+        let title = label(name, "usage-provider-name");
+        title.set_hexpand(true);
+        let left_time = label("", "usage-provider-reset");
+        let mini = Meter::new();
+        mini.bar.add_css_class("usage-mini");
+        let number = Counter::new("usage-provider-number");
+        number.label.set_width_chars(3);
+        number.label.set_xalign(1.0);
+        let chevron = gtk4::Image::from_icon_name("go-down-symbolic");
+        chevron.add_css_class("usage-chevron");
+        let heading = gtk4::Box::new(Orientation::Horizontal, 8);
+        heading.append(&icon);
+        heading.append(&title);
+        heading.append(&with_percent(&number.label));
+        heading.append(&chevron);
+        let summary = gtk4::Box::new(Orientation::Horizontal, 8);
+        summary.append(&mini.bar);
+        summary.append(&left_time);
+        let content = gtk4::Box::new(Orientation::Vertical, 6);
+        content.append(&heading);
+        content.append(&summary);
+        let row = gtk4::ToggleButton::builder().child(&content).build();
+        row.add_css_class("flat");
+        row.add_css_class("usage-provider");
+        row.set_widget_name(&format!("usage-row-{id}"));
+
+        let five_hour = Limit::new("5-hour");
+        let weekly = Limit::new("Weekly");
+        let updated = label("", "usage-updated");
+        let note = label("", "usage-source");
+        note.set_wrap(true);
+        note.set_ellipsize(gtk4::pango::EllipsizeMode::None);
+        let account = label("Signed-in account", "usage-account");
+        account.set_hexpand(true);
+        let add_account = gtk4::Button::with_label("Add another account…");
+        add_account.add_css_class("flat");
+        add_account.add_css_class("usage-add-account");
+        add_account.set_widget_name(&format!("usage-add-account-{id}"));
+        let account_row = gtk4::Box::new(Orientation::Horizontal, 8);
+        account_row.append(&account);
+        account_row.append(&add_account);
+        let detail_box = gtk4::Box::new(Orientation::Vertical, 8);
+        detail_box.add_css_class("usage-provider-details");
+        detail_box.append(&five_hour.root);
+        detail_box.append(&weekly.root);
+        detail_box.append(&updated);
+        detail_box.append(&note);
+        detail_box.append(&account_row);
+        let details = gtk4::Revealer::builder().child(&detail_box).build();
+        super::motion::reveal(&details, gtk4::RevealerTransitionType::SlideDown);
+        let details_weak = details.downgrade();
+        row.connect_toggled(move |row| {
+            if let Some(details) = details_weak.upgrade() {
+                details.set_reveal_child(row.is_active());
+                chevron.set_icon_name(Some(if row.is_active() { "go-up-symbolic" } else { "go-down-symbolic" }));
+            }
+        });
+
+        let root = gtk4::Box::new(Orientation::Vertical, 0);
+        root.add_css_class("usage-quota");
+        root.append(&row);
+        root.append(&details);
+        Self {
+            name,
+            root,
+            row,
+            left_time,
+            mini,
+            number,
+            five_hour,
+            weekly,
+            updated,
+            note,
+            title,
+            account,
+            add_account,
+        }
+    }
+
+    fn set_updated(&self, at: i64, now: i64) {
+        self.updated.set_visible(at > 0);
+        self.updated.set_label(&updated_text(at, now));
+    }
+
+    fn set(&self, usage: Option<&Usage>, claude: bool, left: bool, now: i64, from_zero: bool) {
+        let five = usage.and_then(|u| u.five_hour.as_ref());
+        let week = usage.and_then(|u| u.weekly.as_ref());
+        let current = five.filter(|w| !w.expired(now));
+        let used = current.map(|w| w.used_percent);
+        let shown = used.map(|u| if left { 100.0 - u } else { u });
+        self.number.set(shown, from_zero);
+        self.mini.set(shown.map(|v| v / 100.0), used, from_zero);
+        self.left_time.set_label(&time_left(five, now));
+        self.five_hour.set(five, left, now, from_zero);
+        self.weekly.set(week, left, now, from_zero);
+        let empty = usage.is_none_or(|u| u.five_hour.is_none() && u.weekly.is_none());
+        self.note.set_label(if empty && claude {
+            "Nothing reported yet. Run oxi hooks install claude, restart Claude Code and send a prompt."
+        } else if empty {
+            "Nothing reported yet. Codex writes its limits to its session logs after a response."
+        } else if claude {
+            "From Claude Code's status line and usage cache, after each response."
+        } else {
+            "From the newest Codex session logs, after each response."
+        });
+    }
+}
+
+impl Pop {
+    fn new() -> Self {
+        let title = label("Agent limits", "usage-pop-title");
+        title.set_hexpand(true);
+        let refresh = gtk4::Button::builder()
+            .icon_name("view-refresh-symbolic")
+            .tooltip_text("Read the latest numbers")
+            .focus_on_click(false)
+            .build();
+        refresh.add_css_class("flat");
+        refresh.add_css_class("usage-pop-button");
+        refresh.set_widget_name("usage-refresh");
+        let count = gtk4::Button::builder()
+            .label("Used")
+            .tooltip_text("Show what is used or what is left")
+            .focus_on_click(false)
+            .build();
+        count.add_css_class("flat");
+        count.add_css_class("usage-pop-button");
+        count.set_widget_name("usage-count");
+        let head = gtk4::Box::new(Orientation::Horizontal, 6);
+        head.add_css_class("usage-pop-head");
+        head.append(&title);
+        head.append(&count);
+        head.append(&refresh);
+
+        let detailed = gtk4::ToggleButton::with_label("Show all limits");
+        detailed.set_widget_name("usage-detailed");
+        detailed.add_css_class("flat");
+        detailed.add_css_class("usage-pop-button");
+        detailed.set_halign(gtk4::Align::Start);
+
+        let rows: Vec<_> = PROVIDERS.iter().map(|(id, name, _)| ProviderRow::new(id, name)).collect();
+        let list = gtk4::Box::new(Orientation::Vertical, 8);
+        for r in &rows {
+            list.append(&r.root);
+        }
+        let toggles: Vec<_> = rows.iter().map(|r| r.row.clone()).collect();
+        detailed.connect_toggled(move |button| {
+            for row in &toggles {
+                row.set_active(button.is_active());
+            }
+        });
+        let details_link = gtk4::Button::builder().focus_on_click(false).build();
+        let link_box = gtk4::Box::new(Orientation::Horizontal, 6);
+        let link_label = label("Usage details and settings", "usage-link");
+        link_label.set_hexpand(true);
+        link_box.append(&link_label);
+        link_box.append(&gtk4::Image::from_icon_name("go-next-symbolic"));
+        details_link.set_child(Some(&link_box));
+        details_link.add_css_class("flat");
+        details_link.add_css_class("usage-link-button");
+        details_link.set_widget_name("usage-details-link");
+        let accounts_link = gtk4::Button::builder().focus_on_click(false).build();
+        let accounts_box = gtk4::Box::new(Orientation::Horizontal, 6);
+        let accounts_label = label("Manage accounts…", "usage-link");
+        accounts_label.set_hexpand(true);
+        accounts_box.append(&accounts_label);
+        accounts_box.append(&gtk4::Image::from_icon_name("go-next-symbolic"));
+        accounts_link.set_child(Some(&accounts_box));
+        accounts_link.add_css_class("flat");
+        accounts_link.add_css_class("usage-link-button");
+        accounts_link.set_widget_name("usage-accounts-link");
+
+        let actions = gtk4::Box::new(Orientation::Horizontal, 4);
+        actions.append(&details_link);
+        actions.append(&accounts_link);
+        let root = gtk4::Box::new(Orientation::Vertical, 8);
+        root.add_css_class("usage-pop");
+        root.set_size_request(356, -1);
+        root.append(&head);
+        root.append(&list);
+        root.append(&detailed);
+        root.append(&actions);
+        let popover = gtk4::Popover::builder()
+            .child(&root)
+            .position(gtk4::PositionType::Top)
+            .has_arrow(false)
+            .build();
+        popover.add_css_class("usage-popover");
+        Self {
+            popover,
+            refresh,
+            count,
+            detailed,
+            rows,
+            details_link,
+            accounts_link,
+        }
     }
 }
 
 impl Footer {
     pub fn new() -> (Self, async_channel::Receiver<Polled>) {
-        let root = gtk4::Box::new(Orientation::Vertical, 2);
-        root.add_css_class("usage-footer");
-        root.set_visible(false);
-        root.append(&label("USAGE · % USED", "usage-heading"));
-        let codex_row = UsageRow::new("Codex", "Codex", false);
-        let claude_row = UsageRow::new("Claude Code", "Claude", true);
-        root.append(&codex_row.button);
-        root.append(&claude_row.button);
+        let word = label("Used", "usage-word");
+        let chips_box = gtk4::Box::new(Orientation::Horizontal, 8);
+        let chips: Vec<Chip> = PROVIDERS
+            .iter()
+            .map(|(id, name, _)| {
+                let root = gtk4::Box::new(Orientation::Horizontal, 4);
+                root.set_tooltip_text(Some(name));
+                let icon = gtk4::Image::from_icon_name(super::icons::agent(id));
+                icon.add_css_class("usage-chip-icon");
+                let number = Counter::new("usage-chip-number");
+                root.append(&icon);
+                root.append(&with_percent(&number.label));
+                root.set_visible(false);
+                chips_box.append(&root);
+                Chip { root, number }
+            })
+            .collect();
+        let content = gtk4::Box::new(Orientation::Horizontal, 8);
+        content.append(&word);
+        content.append(&gtk4::Separator::new(Orientation::Vertical));
+        content.append(&chips_box);
+        let pop = Pop::new();
+        let button = gtk4::MenuButton::builder()
+            .child(&content)
+            .popover(&pop.popover)
+            .has_frame(false)
+            .tooltip_text("Agent usage limits")
+            .build();
+        button.add_css_class("usage-status");
+        button.set_widget_name("usage-status");
+        button.set_visible(false);
+
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let (utx, urx) = async_channel::bounded(1);
         std::thread::Builder::new()
             .name("oxishell-usage".into())
             .spawn(move || {
                 let mut last = None;
-                let mut cached = None;
+                let mut cached = crate::usage::CodexReport::default();
                 let claude_file = crate::usage::claude_config_file();
                 let mut claude_mtime = None;
                 let mut claude_cache = None;
+                let mut claude_account = crate::usage::ClaudeAccount::default();
                 while let Ok((codex, claude)) = rx.recv() {
                     if codex && last.is_none_or(|t: Instant| t.elapsed() >= Duration::from_secs(15)) {
-                        cached = crate::usage::read_codex(&crate::usage::codex_home());
+                        cached = crate::usage::read_codex_report(&crate::usage::codex_home());
                         last = Some(Instant::now());
                     }
                     if claude {
@@ -289,11 +530,15 @@ impl Footer {
                         if m != claude_mtime {
                             claude_mtime = m;
                             claude_cache = crate::usage::read_claude_cache(&claude_file);
+                            claude_account = crate::usage::read_claude_account(&claude_file);
                         }
                     }
                     let polled = Polled {
-                        codex: cached.clone(),
+                        codex: cached.usage.clone(),
+                        codex_sessions: cached.sessions.clone(),
+                        codex_plan: cached.plan.clone(),
                         claude_cache: claude_cache.clone(),
+                        claude_account: claude_account.clone(),
                     };
                     if utx.send_blocking(polled).is_err() {
                         break;
@@ -303,16 +548,55 @@ impl Footer {
             .expect("spawn usage thread");
         (
             Self {
-                root,
+                button,
                 claude: RefCell::new(ClaudeReports::default()),
                 codex: RefCell::new(None),
+                codex_at: Cell::new(0),
+                codex_plan: RefCell::new(None),
+                claude_account: RefCell::new(crate::usage::ClaudeAccount::default()),
                 tx,
-                codex_row,
-                claude_row,
+                word,
+                chips,
+                pop,
                 alerts: RefCell::new(Alerts::load(&alerts_path())),
             },
             urx,
         )
+    }
+
+    /// The last snapshot of agent `id` ("claude" or "codex").
+    fn usage_of(&self, id: &str) -> Option<Usage> {
+        match id {
+            "claude" => Some(self.claude.borrow().latest.clone()),
+            _ => self.codex.borrow().clone(),
+        }
+    }
+
+    /// The plan of agent `id` ("Max 5x", "Plus"), if its files name one.
+    fn plan_of(&self, id: &str) -> Option<String> {
+        match id {
+            "claude" => self.claude_account.borrow().plan.clone(),
+            _ => {
+                let raw = self.codex_plan.borrow().clone()?;
+                let mut c = raw.chars();
+                Some(c.next()?.to_uppercase().chain(c).collect())
+            }
+        }
+    }
+
+    fn account_of(&self, id: &str) -> Option<String> {
+        match id {
+            "claude" => self.claude_account.borrow().email.clone(),
+            _ => None,
+        }
+    }
+
+    /// When agent `id` last reported its limits (unix seconds; 0 = never).
+    fn updated_at(&self, id: &str) -> i64 {
+        match id {
+            "claude" => self.claude.borrow().latest_at(),
+            _ => self.codex_at.get(),
+        }
     }
 }
 
@@ -324,6 +608,8 @@ fn active_provider<'a>(foreground: Option<&'a str>, hook: Option<(&'a str, Agent
     matches!(agent, "codex" | "claude").then_some(agent)
 }
 
+/// Which tracked agents have an open session: (Codex, Claude), as far as
+/// they are turned on in Settings.
 fn active(app: &AppRc) -> (bool, bool) {
     let i = app.inner.borrow();
     let mut codex = false;
@@ -339,7 +625,7 @@ fn active(app: &AppRc) -> (bool, bool) {
             _ => {}
         }
     }
-    (codex, claude)
+    (codex && i.config.usage.codex, claude && i.config.usage.claude)
 }
 
 pub fn attach(app: &AppRc, rx: async_channel::Receiver<Polled>) {
@@ -347,11 +633,22 @@ pub fn attach(app: &AppRc, rx: async_channel::Receiver<Polled>) {
     glib::spawn_future_local(async move {
         while let Ok(polled) = rx.recv().await {
             let Some(a) = w.upgrade() else { return };
-            *a.usage_footer.codex.borrow_mut() = polled.codex;
+            let (codex_at, codex) = polled.codex.map_or((0, None), |(at, usage)| (at, Some(usage)));
+            *a.usage_footer.codex.borrow_mut() = codex;
+            a.usage_footer.codex_at.set(codex_at);
+            *a.usage_footer.codex_plan.borrow_mut() = polled.codex_plan;
+            // Token growth of each session; one first seen counts only if it
+            // reported today.
+            let today = super::activity::today();
+            for s in &polled.codex_sessions {
+                let new_counts = super::activity::day_of(s.at) == today;
+                super::activity::tokens("codex", &s.id, s.total_tokens, new_counts);
+            }
+            *a.usage_footer.claude_account.borrow_mut() = polled.claude_account;
             if let Some((fetched_at, usage)) = polled.claude_cache {
                 a.usage_footer.claude.borrow_mut().merge_cache(fetched_at, usage);
             }
-            render(&a);
+            render(&a, false);
         }
     });
     let w = app.weak();
@@ -361,6 +658,65 @@ pub fn attach(app: &AppRc, rx: async_channel::Receiver<Polled>) {
         refresh(&a);
         glib::ControlFlow::Continue
     });
+    connect_popover(app);
+}
+
+fn connect_popover(app: &AppRc) {
+    let pop = &app.usage_footer.pop;
+    // Opening counts every number and bar up from zero.
+    let w = app.weak();
+    pop.popover.connect_map(move |_| {
+        if let Some(a) = w.upgrade() {
+            render(&a, true);
+        }
+    });
+    let w = app.weak();
+    pop.refresh.connect_clicked(move |_| {
+        if let Some(a) = w.upgrade() {
+            refresh(&a);
+        }
+    });
+    let w = app.weak();
+    pop.count.connect_clicked(move |_| {
+        if let Some(a) = w.upgrade() {
+            let left = a.inner.borrow().config.usage.show == "left";
+            set_view(&a, |u| u.show = if left { "used" } else { "left" }.into());
+        }
+    });
+    let w = app.weak();
+    pop.detailed.connect_toggled(move |b| {
+        if let Some(a) = w.upgrade() {
+            let on = b.is_active();
+            if a.inner.borrow().config.usage.detailed != on {
+                set_view(&a, move |u| u.detailed = on);
+            }
+        }
+    });
+    let w = app.weak();
+    pop.details_link.connect_clicked(move |_| {
+        if let Some(a) = w.upgrade() {
+            a.usage_footer.pop.popover.popdown();
+            super::settings::show(&a, Some(super::settings::PAGE_USAGE));
+        }
+    });
+    // Accounts live on the same page (its Accounts group).
+    let buttons = std::iter::once(&pop.accounts_link).chain(pop.rows.iter().map(|r| &r.add_account));
+    for b in buttons {
+        let w = app.weak();
+        b.connect_clicked(move |_| {
+            if let Some(a) = w.upgrade() {
+                a.usage_footer.pop.popover.popdown();
+                super::settings::show(&a, Some(super::settings::PAGE_USAGE));
+            }
+        });
+    }
+}
+
+/// Change the usage view settings from the popover, save them and redraw.
+fn set_view(app: &AppRc, f: impl FnOnce(&mut crate::config::UsageView)) {
+    f(&mut app.inner.borrow_mut().config.usage);
+    app.save_config();
+    render(app, false);
 }
 
 pub fn refresh(app: &AppRc) {
@@ -372,30 +728,39 @@ pub fn refresh(app: &AppRc) {
     if codex || claude {
         let _ = app.usage_footer.tx.try_send((codex, claude));
     }
-    render(app);
+    render(app, false);
 }
 
-fn render(app: &AppRc) {
+fn render(app: &AppRc, from_zero: bool) {
     let (codex, claude) = active(app);
     let now = crate::usage::now();
-    render_cards(&app.usage_footer, codex, claude, now);
+    let view = app.inner.borrow().config.usage.clone();
+    render_ui(&app.usage_footer, codex, claude, &view, now, from_zero);
     announce(app, now);
 }
 
 /// Notify once when a limit passes 80% or 95%, and when such a window resets.
 fn announce(app: &AppRc, now: i64) {
-    if !app.inner.borrow().config.notifications.usage_alerts {
+    let (enabled, claude_on, codex_on) = {
+        let c = &app.inner.borrow().config;
+        (c.notifications.usage_alerts, c.usage.claude, c.usage.codex)
+    };
+    if !enabled {
         return;
     }
     let due = {
         let footer = &app.usage_footer;
         let mut alerts = footer.alerts.borrow_mut();
         let mut due = Vec::new();
-        if let Some(usage) = footer.codex.borrow().as_ref() {
-            due.extend(alerts.check("codex", usage, now).into_iter().map(|a| ("codex", a)));
+        if codex_on {
+            if let Some(usage) = footer.codex.borrow().as_ref() {
+                due.extend(alerts.check("codex", usage, now).into_iter().map(|a| ("codex", a)));
+            }
         }
-        let claude = footer.claude.borrow().latest.clone();
-        due.extend(alerts.check("claude", &claude, now).into_iter().map(|a| ("claude", a)));
+        if claude_on {
+            let claude = footer.claude.borrow().latest.clone();
+            due.extend(alerts.check("claude", &claude, now).into_iter().map(|a| ("claude", a)));
+        }
         if !due.is_empty() {
             if let Err(e) = alerts.save(&alerts_path()) {
                 eprintln!("oxishell: saving usage alerts: {e}");
@@ -410,85 +775,64 @@ fn announce(app: &AppRc, now: i64) {
     }
 }
 
-fn render_cards(footer: &Footer, codex: bool, claude: bool, now: i64) {
-    footer.root.set_visible(codex || claude);
-    footer.codex_row.button.set_visible(codex);
-    footer.claude_row.button.set_visible(claude);
-    if codex {
-        let usage = footer.codex.borrow();
-        footer.codex_row.update(usage.as_ref(), now);
+fn render_ui(footer: &Footer, codex: bool, claude: bool, view: &crate::config::UsageView, now: i64, from_zero: bool) {
+    let left = view.show == "left";
+    let shown = [claude, codex];
+    footer.button.set_visible(view.status_bar && (codex || claude));
+    footer.word.set_label(if left { "Left" } else { "Used" });
+    footer.pop.count.set_label(if left { "Left ⇅" } else { "Used ⇅" });
+    if footer.pop.detailed.is_active() != view.detailed {
+        footer.pop.detailed.set_active(view.detailed);
     }
-    if claude {
-        footer.claude_row.update(Some(&footer.claude.borrow().latest), now);
-    }
-}
-
-fn label(text: &str, class: &str) -> gtk4::Label {
-    let label = gtk4::Label::builder()
-        .label(text)
-        .xalign(0.0)
-        .ellipsize(gtk4::pango::EllipsizeMode::End)
-        .build();
-    label.add_css_class(class);
-    label
-}
-
-fn card(root: &gtk4::Box, name: &str, usage: Option<&Usage>, claude: bool, now: i64) {
-    let card = gtk4::Box::new(Orientation::Vertical, 6);
-    card.append(&label(name, "ws-name"));
-    limit(&card, "5-hour limit", usage.and_then(|u| u.five_hour.as_ref()), now);
-    limit(&card, "Weekly limit", usage.and_then(|u| u.weekly.as_ref()), now);
-    let empty = usage.is_none_or(|u| u.five_hour.is_none() && u.weekly.is_none());
-    if empty {
-        let hint = if claude {
-            "Enable usage: oxi hooks install claude\nThen restart Claude and send a prompt."
-        } else {
-            "Waiting for Codex usage data"
-        };
-        let l = label(hint, "ws-sub");
-        l.set_wrap(true);
-        l.set_selectable(true);
-        l.set_ellipsize(gtk4::pango::EllipsizeMode::None);
-        l.set_tooltip_text(Some(if claude {
-            "Run oxi hooks install claude, then restart Claude. Limits come from Claude Code's cached usage, and live from its status line after each response. API-key sessions may not report quotas."
-        } else {
-            "Limits are read from local Codex session logs after a response. API-key sessions may not report subscription quotas."
-        }));
-        card.append(&l);
-    } else {
-        card.set_tooltip_text(Some("Last quota snapshot reported by the CLI, shared across sessions. Updated after agent responses; usage elsewhere may not appear until the next response."));
-    }
-    root.append(&card);
-}
-
-fn limit(card: &gtk4::Box, title: &str, window: Option<&Window>, now: i64) {
-    let group = gtk4::Box::new(Orientation::Vertical, 2);
-    let current = window.filter(|w| !w.expired(now));
-    let text = current
-        .map(|w| format!("{title} · {:.1}% used", w.used_percent))
-        .unwrap_or_else(|| format!("{title} · —"));
-    group.append(&label(&text, "usage-limit"));
-    let bar = gtk4::ProgressBar::new();
-    bar.set_fraction(current.map(|w| w.used_percent / 100.0).unwrap_or(0.0));
-    bar.set_hexpand(true);
-    if current.is_some_and(|w| w.used_percent >= 80.0) {
-        bar.add_css_class("usage-low");
-    }
-    group.append(&bar);
-    let reset = reset_text(window, now);
-    let reset_label = label(&reset, "ws-sub");
-    if let Some(timestamp) = window.and_then(|w| w.resets_at) {
-        if let Ok(date) = glib::DateTime::from_unix_local(timestamp) {
-            let time = reset_time(&date);
-            if let Ok(formatted) = date.format("%a %d %b %Y") {
-                reset_label.set_tooltip_text(Some(&format!("Resets {formatted}, {time} ({})", date.timezone_abbreviation())));
+    for (n, (id, _, _)) in PROVIDERS.iter().enumerate() {
+        let usage = if shown[n] { footer.usage_of(id) } else { None };
+        let five = usage
+            .as_ref()
+            .and_then(|u| u.five_hour.as_ref())
+            .filter(|w| !w.expired(now))
+            .map(|w| if left { 100.0 - w.used_percent } else { w.used_percent });
+        let chip = &footer.chips[n];
+        chip.root.set_visible(shown[n]);
+        chip.number.set(five, false);
+        let row = &footer.pop.rows[n];
+        row.root.set_visible(shown[n]);
+        if shown[n] {
+            row.set(usage.as_ref(), *id == "claude", left, now, from_zero);
+            row.set_updated(footer.updated_at(id), now);
+            let title = match footer.plan_of(id) {
+                Some(plan) => format!("{} · {plan}", row.name),
+                None => row.name.to_string(),
+            };
+            if row.title.label() != title {
+                row.title.set_label(&title);
             }
+            row.account
+                .set_label(&footer.account_of(id).unwrap_or_else(|| "Signed-in account".into()));
         }
     }
-    group.append(&reset_label);
-    card.append(&group);
 }
 
+/// "Updated just now", "Updated 4m ago", "Updated 2h ago", "Updated 3d ago".
+fn updated_text(at: i64, now: i64) -> String {
+    let ago = (now - at).max(0);
+    match ago {
+        0..60 => "Updated just now".into(),
+        60..3600 => format!("Updated {}m ago", ago / 60),
+        3600..86_400 => format!("Updated {}h ago", ago / 3600),
+        _ => format!("Updated {}d ago", ago / 86_400),
+    }
+}
+
+/// "3h 26m" until the window resets, or "—".
+fn time_left(window: Option<&Window>, now: i64) -> String {
+    match window {
+        Some(w) if !w.expired(now) && w.resets_at.is_some() => w.reset_text(now).trim_start_matches("Resets in ").to_string(),
+        Some(w) if w.expired(now) => "updating".into(),
+        _ => "—".into(),
+    }
+}
+
+/// "Resets 07 Nov, 8:30 PM", or why there is no time.
 fn reset_text(window: Option<&Window>, now: i64) -> String {
     let Some(window) = window else { return "Not reported yet".into() };
     if window.expired(now) {
@@ -502,27 +846,71 @@ fn reset_text(window: Option<&Window>, now: i64) -> String {
     "Reset time unavailable".into()
 }
 
+fn full_date(timestamp: i64) -> Option<String> {
+    let date = glib::DateTime::from_unix_local(timestamp).ok()?;
+    let day = date.format("%a %d %b %Y").ok()?;
+    Some(format!("Resets {day}, {} ({})", reset_time(&date), date.timezone_abbreviation()))
+}
+
 fn reset_time(date: &glib::DateTime) -> String {
     let hour = date.hour();
     let hour12 = if hour % 12 == 0 { 12 } else { hour % 12 };
     format!("{hour12}:{:02} {}", date.minute(), if hour < 12 { "AM" } else { "PM" })
 }
 
-/// Under each meter, as Pango markup (the time in bold): "resets 3:10 PM" for
-/// the 5-hour window, "resets 3:10 PM · 24 Nov" for the weekly one.
-fn compact_reset(window: Option<&Window>, now: i64, weekly: bool) -> String {
-    let Some(window) = window else { return "—".into() };
-    if window.expired(now) {
-        return "Updating".into();
+// ---- Settings → Stats & usage -----------------------------------------------
+
+/// What Settings shows for each tracked agent: (id, name, last snapshot).
+pub(super) fn snapshots(app: &AppRc) -> Vec<(&'static str, &'static str, Option<Usage>)> {
+    PROVIDERS
+        .iter()
+        .map(|(id, name, _)| (*id, *name, app.usage_footer.usage_of(id)))
+        .collect()
+}
+
+/// The plan an agent's own files name ("Plus" for Codex), if any.
+pub(super) fn plan(app: &AppRc, id: &str) -> Option<String> {
+    app.usage_footer.plan_of(id)
+}
+
+/// The signed-in account as Settings and the agent card name it: the email
+/// where the agent's files give one.
+pub(super) fn account(app: &AppRc, id: &str) -> Option<String> {
+    app.usage_footer.account_of(id)
+}
+
+/// A settings row for one limit: its reset time, and a bar and number that
+/// count up when the page is shown.
+pub(super) fn limit_row(title: &str, window: Option<&Window>, left: bool) -> adw::ActionRow {
+    let now = crate::usage::now();
+    let row = adw::ActionRow::builder()
+        .title(title)
+        .subtitle(glib::markup_escape_text(&reset_text(window, now)).as_str())
+        .build();
+    let meter = Rc::new(Meter::new());
+    meter.bar.set_size_request(140, -1);
+    let number = Rc::new(Counter::new("usage-limit-number"));
+    let suffix = gtk4::Box::new(Orientation::Horizontal, 8);
+    suffix.set_valign(gtk4::Align::Center);
+    suffix.append(&meter.bar);
+    suffix.append(&number.label);
+    suffix.append(&label(if left { "% left" } else { "% used" }, "usage-limit-unit"));
+    row.add_suffix(&suffix);
+    let current = window.filter(|w| !w.expired(now));
+    let used = current.map(|w| w.used_percent);
+    let shown = used.map(|u| if left { 100.0 - u } else { u });
+    if let Some(stamp) = window.and_then(|w| w.resets_at).and_then(full_date) {
+        row.set_tooltip_text(Some(&stamp));
     }
-    let Some(date) = window.resets_at.and_then(|t| glib::DateTime::from_unix_local(t).ok()) else {
-        return "—".into();
-    };
-    let time = reset_time(&date);
-    match date.format("%d %b") {
-        Ok(day) if weekly => format!("resets <b>{time}</b> · {day}"),
-        _ => format!("resets <b>{time}</b>"),
-    }
+    meter.set(None, used, true);
+    number.set(None, true);
+    // Count up once the row is on screen.
+    let (m, n) = (meter.clone(), number.clone());
+    row.connect_map(move |_| {
+        m.set(shown.map(|v| v / 100.0), used, true);
+        n.set(shown, true);
+    });
+    row
 }
 
 #[cfg(test)]
@@ -549,203 +937,98 @@ mod tests {
     }
 
     #[test]
-    fn footer_widgets_show_both_windows_and_hide_closed_sessions() {
+    fn updated_says_how_long_ago_the_agent_reported() {
+        assert_eq!(updated_text(1000, 1030), "Updated just now");
+        assert_eq!(updated_text(1000, 1000 + 4 * 60 + 5), "Updated 4m ago");
+        assert_eq!(updated_text(1000, 1000 + 2 * 3600), "Updated 2h ago");
+        assert_eq!(updated_text(1000, 1000 + 3 * 86_400), "Updated 3d ago");
+        assert_eq!(updated_text(2000, 1000), "Updated just now", "a clock step back is not the future");
+    }
+
+    #[test]
+    fn time_left_counts_down_to_the_reset() {
+        let w = Window {
+            used_percent: 30.0,
+            resets_at: Some(1000 + 3 * 3600 + 26 * 60),
+        };
+        assert_eq!(time_left(Some(&w), 1000), "3h 26m");
+        assert_eq!(time_left(Some(&w), w.resets_at.unwrap() + 1), "updating");
+        assert_eq!(time_left(None, 1000), "—");
+    }
+
+    #[test]
+    fn status_bar_and_popover_show_used_or_left_for_open_sessions() {
         if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
-            eprintln!("skipped GTK footer test: no display; run under xvfb-run");
+            eprintln!("skipped GTK usage test: no display; run under xvfb-run");
             return;
         }
-        super::super::fonts::register().unwrap();
-        gtk4::init().unwrap();
-        let font = gtk4::Label::new(None)
-            .pango_context()
-            .load_font(&gtk4::pango::FontDescription::from_string("Hack 11"))
-            .unwrap();
-        assert_eq!(font.describe().family().as_deref(), Some("Hack"));
-        let (footer, _rx) = Footer::new();
-        let five_reset = glib::DateTime::from_local(2026, 11, 7, 20, 30, 0.0).unwrap().to_unix();
-        let week_reset = glib::DateTime::from_local(2026, 11, 14, 8, 15, 0.0).unwrap().to_unix();
-        let now = five_reset - 3600;
-        let usage = Usage {
-            five_hour: Some(Window {
-                used_percent: 20.0,
-                resets_at: Some(five_reset),
-            }),
-            weekly: Some(Window {
-                used_percent: 65.0,
-                resets_at: Some(week_reset),
-            }),
-        };
-        *footer.codex.borrow_mut() = Some(usage.clone());
-        footer.claude.borrow_mut().update(1, usage);
-        render_cards(&footer, false, false, now);
-        assert!(!footer.root.get_visible());
-        assert!(!footer.codex_row.button.get_visible());
-        assert!(!footer.claude_row.button.get_visible());
-        render_cards(&footer, true, true, now);
-        assert!(footer.root.get_visible());
-        assert_eq!(footer.codex_row.five_hour.percent.text(), "20%");
-        assert_eq!(footer.codex_row.weekly.percent.text(), "65%");
-        assert_eq!(footer.claude_row.five_hour.percent.text(), "20%");
-        // 20% of 5 hour-cells is exactly one full cell; 65% of 7 day-cells is
-        // four full cells and a little over half of the fifth.
-        let full = CELL_HEIGHT;
-        assert_eq!(footer.codex_row.five_hour.fills(), [full, 0, 0, 0, 0]);
-        assert_eq!(footer.codex_row.weekly.fills(), [full, full, full, full, 5, 0, 0]);
-        assert_eq!(footer.claude_row.five_hour.fills(), [full, 0, 0, 0, 0]);
-        // One hour left of five: 4 of 5 hours passed. About 6.5 of 7 days left: day 1 only.
-        assert_eq!(footer.codex_row.five_hour.passed(), 4);
-        assert_eq!(footer.codex_row.weekly.passed(), 1);
-        assert_eq!(footer.codex_row.five_hour.reset.text(), "resets 8:30 PM");
-        assert_eq!(footer.codex_row.weekly.reset.text(), "resets 8:15 AM · 14 Nov");
-        assert!(footer
-            .codex_row
-            .five_hour
-            .root
-            .tooltip_text()
-            .unwrap()
-            .contains("Resets 07 Nov, 8:30 PM"));
-        assert!(footer
-            .codex_row
-            .weekly
-            .root
-            .tooltip_text()
-            .unwrap()
-            .contains("Resets 14 Nov, 8:15 AM"));
-        let first = footer.codex_row.details.first_child().unwrap();
-        let second = footer.claude_row.details.first_child().unwrap();
-        for (card, title) in [(&first, "Codex"), (&second, "Claude Code")] {
-            let name = card.first_child().unwrap().downcast::<gtk4::Label>().unwrap();
-            assert_eq!(name.text(), title);
-            let five_hour = name.next_sibling().unwrap();
-            let weekly = five_hour.next_sibling().unwrap();
-            for (group, text, fraction, reset) in [
-                (five_hour, "5-hour limit · 20.0% used", 0.2, "Resets 07 Nov, 8:30 PM"),
-                (weekly, "Weekly limit · 65.0% used", 0.65, "Resets 14 Nov, 8:15 AM"),
-            ] {
-                let l = group.first_child().unwrap().downcast::<gtk4::Label>().unwrap();
-                assert_eq!(l.text(), text);
-                let bar = l.next_sibling().unwrap().downcast::<gtk4::ProgressBar>().unwrap();
-                assert_eq!(bar.fraction(), fraction);
-                let r = bar.next_sibling().unwrap().downcast::<gtk4::Label>().unwrap();
-                assert_eq!(r.text(), reset);
-                assert!(r.tooltip_text().unwrap().starts_with("Resets "));
-            }
-        }
-        render_cards(&footer, false, true, five_reset + 1);
-        assert!(!footer.codex_row.button.get_visible());
-        assert!(footer.claude_row.button.get_visible());
-        assert_eq!(footer.claude_row.five_hour.percent.text(), "—");
-        assert_eq!(footer.claude_row.five_hour.fills(), [0; 5]);
-        assert_eq!(footer.claude_row.five_hour.passed(), 0);
-        assert_eq!(footer.claude_row.five_hour.reset.text(), "Updating");
-        let claude = footer.claude_row.details.first_child().unwrap();
-        let group = claude.first_child().unwrap().next_sibling().unwrap();
-        assert_eq!(
-            group.first_child().unwrap().downcast::<gtk4::Label>().unwrap().text(),
-            "5-hour limit · —"
-        );
-        render_cards(&footer, false, false, five_reset + 1);
-        assert!(!footer.root.get_visible());
-
-        // Background refreshes retain the row/popover and its existing content.
-        // (Both instants sit inside the same hour-cell, so the meter is unchanged.)
-        render_cards(&footer, true, true, now - 60);
-        let detail = footer.codex_row.details.first_child().unwrap();
-        render_cards(&footer, true, true, now - 45);
-        assert_eq!(footer.codex_row.details.first_child().unwrap(), detail);
-        footer.claude.borrow_mut().latest = Usage::default();
-        render_cards(&footer, true, true, now);
-        assert_eq!(footer.claude_row.five_hour.percent.text(), "—");
-        assert_eq!(footer.claude_row.weekly.percent.text(), "—");
-        assert_eq!(footer.claude_row.weekly.fills(), [0; 7]);
-        assert_eq!(footer.claude_row.weekly.reset.text(), "—");
-
-        let css = gtk4::CssProvider::new();
-        css.load_from_string(include_str!("style.css"));
-        gtk4::style_context_add_provider_for_display(
-            &gtk4::gdk::Display::default().unwrap(),
-            &css,
-            gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
-        );
-        let (_, height, _, _) = footer.root.measure(Orientation::Vertical, 230);
-        assert!(
-            height <= 230,
-            "footer should stay compact with meters, reset lines and both agents: {height}px"
-        );
-
-        for percent in [0.0, 32.0, 90.0, 100.0] {
-            let card = gtk4::Box::new(Orientation::Vertical, 0);
-            let window = Window {
-                used_percent: percent,
-                resets_at: Some(4600),
-            };
-            limit(&card, "5-hour limit", Some(&window), 1000);
-            let group = card.first_child().unwrap();
-            let text = group.first_child().unwrap().downcast::<gtk4::Label>().unwrap();
-            assert_eq!(text.text(), format!("5-hour limit · {percent:.1}% used"));
-            let bar = text.next_sibling().unwrap().downcast::<gtk4::ProgressBar>().unwrap();
-            assert_eq!(bar.fraction(), percent / 100.0);
-            assert_eq!(bar.has_css_class("usage-low"), percent >= 80.0);
-
+        gtk4::test_synced(|| {
+            let (footer, _rx) = Footer::new();
+            let five_reset = glib::DateTime::from_local(2026, 11, 7, 20, 30, 0.0).unwrap().to_unix();
+            let week_reset = glib::DateTime::from_local(2026, 11, 14, 8, 15, 0.0).unwrap().to_unix();
+            let now = five_reset - 3600;
             let usage = Usage {
-                five_hour: Some(window),
-                weekly: None,
-            };
-            footer.codex_row.update(Some(&usage), 1000);
-            let lane = &footer.codex_row.five_hour;
-            assert_eq!(lane.percent.text(), format!("{percent}%"));
-            let filled = (percent / 100.0 * FIVE_HOUR_CELLS as f64 * f64::from(CELL_HEIGHT)).round() as i32;
-            assert_eq!(lane.fills().iter().sum::<i32>(), filled.max(if percent > 0.0 { 1 } else { 0 }));
-            assert_eq!(lane.root.has_css_class("usage-low"), percent >= 80.0);
-        }
-
-        if let Some(path) = std::env::var_os("OXISHELL_USAGE_SCREENSHOT") {
-            use gtk4::gsk::prelude::*;
-            libadwaita::init().unwrap();
-            libadwaita::StyleManager::default().set_color_scheme(libadwaita::ColorScheme::ForceDark);
-            let mut sample = Usage {
                 five_hour: Some(Window {
-                    used_percent: 32.0,
+                    used_percent: 20.0,
                     resets_at: Some(five_reset),
                 }),
                 weekly: Some(Window {
-                    used_percent: 6.0,
+                    used_percent: 96.0,
                     resets_at: Some(week_reset),
                 }),
             };
-            *footer.codex.borrow_mut() = Some(sample.clone());
-            sample.five_hour.as_mut().unwrap().used_percent = 100.0;
-            sample.weekly.as_mut().unwrap().used_percent = 49.0;
-            footer.claude.borrow_mut().latest = sample;
-            render_cards(&footer, true, true, now);
-            let theme = gtk4::CssProvider::new();
-            theme.load_from_string(&crate::theme::resolve("warp_dark", true).0.css());
-            gtk4::style_context_add_provider_for_display(
-                &gtk4::gdk::Display::default().unwrap(),
-                &theme,
-                gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
+            *footer.codex.borrow_mut() = Some(usage.clone());
+            footer.claude.borrow_mut().update(1, usage);
+            let mut view = crate::config::UsageView::default();
+
+            // No open session: nothing in the status bar.
+            render_ui(&footer, false, false, &view, now, false);
+            assert!(!footer.button.get_visible());
+
+            // Claude only (Claude is first, Codex second).
+            render_ui(&footer, false, true, &view, now, false);
+            assert!(footer.button.get_visible());
+            assert!(footer.chips[0].root.get_visible() && !footer.chips[1].root.get_visible());
+            assert_eq!(footer.chips[0].number.label.text(), "20");
+            let row = &footer.pop.rows[0];
+            assert!(row.root.get_visible() && !footer.pop.rows[1].root.get_visible());
+            assert_eq!(row.number.label.text(), "20");
+            assert_eq!(row.left_time.text(), "1h 0m");
+            assert_eq!(row.mini.bar.fraction(), 0.2);
+            assert_eq!(row.weekly.number.label.text(), "96");
+            assert!(row.weekly.meter.bar.has_css_class("usage-hot"), "95% and over is red");
+            assert!(!row.five_hour.meter.bar.has_css_class("usage-warn"));
+            assert!(
+                row.five_hour.reset.text().contains("resets 07 Nov, 8:30 PM"),
+                "{}",
+                row.five_hour.reset.text()
             );
-            footer.root.add_css_class("oxishell-root");
-            let window = gtk4::Window::builder()
-                .child(&footer.root)
-                .default_width(230)
-                .resizable(false)
-                .decorated(false)
-                .build();
-            window.present();
-            let context = glib::MainContext::default();
-            let start = Instant::now();
-            while start.elapsed() < Duration::from_millis(200) {
-                while context.pending() {
-                    context.iteration(false);
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            let snapshot = gtk4::Snapshot::new();
-            gtk4::WidgetPaintable::new(Some(&footer.root)).snapshot(&snapshot, footer.root.width() as f64, footer.root.height() as f64);
-            let node = snapshot.to_node().unwrap();
-            window.renderer().unwrap().render_texture(node, None).save_to_png(path).unwrap();
-            window.close();
-        }
+            assert!(!row.row.is_active(), "compact by default");
+
+            // Left instead of used; detailed view.
+            view.show = "left".into();
+            view.detailed = true;
+            render_ui(&footer, true, true, &view, now, false);
+            assert_eq!(footer.word.text(), "Left");
+            assert_eq!(footer.chips[0].number.label.text(), "80");
+            assert_eq!(footer.chips[1].number.label.text(), "80");
+            assert_eq!(footer.pop.rows[1].weekly.number.label.text(), "4");
+            assert!(
+                footer.pop.rows[1].weekly.meter.bar.has_css_class("usage-hot"),
+                "colour follows what is used"
+            );
+            assert!(footer.pop.rows[0].row.is_active());
+            assert!(footer.pop.detailed.is_active());
+
+            // An expired window shows no number until the CLI reports again.
+            render_ui(&footer, false, true, &view, five_reset + 1, false);
+            assert_eq!(footer.chips[0].number.label.text(), "—");
+            assert_eq!(footer.pop.rows[0].left_time.text(), "updating");
+
+            // Turned off in the status bar.
+            view.status_bar = false;
+            render_ui(&footer, true, true, &view, now, false);
+            assert!(!footer.button.get_visible());
+        });
     }
 }

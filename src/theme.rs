@@ -487,7 +487,7 @@ impl Theme {
 .oxishell-root .statusbar {{ background: {surf_t}; color: {fg_dim}; }}
 .oxishell-root headerbar, .oxishell-root .statusbar {{ border-color: {line}; }}
 .oxishell-root .sidebar-pane {{ border-right: 1px solid {line}; }}
-.ws-list > row:selected {{ background: {sel}; }}
+.ws-list > row:selected .ws-card {{ background: {sel}; }}
 .badge {{ background: {accent_css}; color: {afg}; }}
 .pane.focused {{ border-color: {focus}; }}
 .pane.attention {{ border-color: {a}; box-shadow: 0 0 0 1px {a}, 0 0 10px {glow}; }}

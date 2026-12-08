@@ -36,6 +36,7 @@ libc = "0.2"
 async-channel = "2"
 yaml-rust2 = { version = "0.13", default-features = false }
 ureq = { version = "3", default-features = false, features = ["rustls"] }
+sourceview5 = "0.9"
 
 [profile.release]
 lto = true

@@ -483,6 +483,18 @@ pub fn validate_name(name: &str) -> Result<String, ModelError> {
     Ok(n.to_string())
 }
 
+/// `base` as a workspace name, with " 2", " 3"… added when a workspace is
+/// already called that, and cut to the name limit.
+pub fn unique_name<'a>(base: &str, taken: impl IntoIterator<Item = &'a str>) -> String {
+    let taken: Vec<&str> = taken.into_iter().collect();
+    let base: String = base.trim().chars().filter(|c| !c.is_control()).take(56).collect();
+    let base = if base.is_empty() { "Workspace".to_string() } else { base };
+    (1..)
+        .map(|n| if n == 1 { base.clone() } else { format!("{base} {n}") })
+        .find(|name| !taken.contains(&name.as_str()))
+        .unwrap()
+}
+
 /// What happened when a pane was closed.
 #[derive(Debug, PartialEq, Eq)]
 pub enum PaneClosed {
@@ -1250,5 +1262,14 @@ mod tests {
         assert!(json["workspaces"][0]["tabs"][0].get("name").is_none());
         let back: AppState = serde_json::from_value(json).unwrap();
         assert_eq!(back.workspace(w).unwrap().tabs[1].name.as_deref(), Some("api"));
+    }
+
+    #[test]
+    fn unique_names_count_up_from_the_folder_name() {
+        assert_eq!(unique_name("shop", ["api", "web"]), "shop");
+        assert_eq!(unique_name("shop", ["shop", "shop 2"]), "shop 3");
+        assert_eq!(unique_name("  ", ["Workspace"]), "Workspace 2");
+        let long = "x".repeat(80);
+        assert!(validate_name(&unique_name(&long, [long.as_str()])).is_ok());
     }
 }

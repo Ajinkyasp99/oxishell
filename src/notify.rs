@@ -184,6 +184,12 @@ impl NotificationCenter {
         self.items.iter().any(|n| n.id == id && !n.read)
     }
 
+    pub fn mark_read(&mut self, id: u64) {
+        if let Some(item) = self.items.iter_mut().find(|n| n.id == id) {
+            item.read = true;
+        }
+    }
+
     pub fn unread_total(&self) -> usize {
         self.items.iter().filter(|n| !n.read).count()
     }

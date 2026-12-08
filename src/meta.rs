@@ -79,6 +79,12 @@ pub fn agent_for_process(comm: &str, argv: &[String]) -> Option<&'static str> {
         .map(|(id, _)| *id)
 }
 
+/// Identify the agent leading a foreground process group.
+pub fn agent_at_pid(pid: i32) -> Option<&'static str> {
+    let name = comm(pid)?;
+    agent_for_process(&name, &[]).or_else(|| agent_for_process(&name, &cmdline(pid)))
+}
+
 /// Map pid -> parent pid for every process.
 #[cfg(not(target_os = "macos"))]
 pub fn ppid_table() -> HashMap<i32, i32> {

@@ -65,6 +65,8 @@ pub struct Desktop {
     body_markup: Cell<bool>,
     /// Our id → server id, for notifications the server still shows.
     shown: RefCell<HashMap<u64, u32>>,
+    /// Notifications delivered through GApplication, keyed by our id.
+    fallback: RefCell<HashMap<u64, String>>,
     /// Our ids sent but not yet acknowledged with a server id.
     pending: RefCell<HashSet<u64>>,
     /// Pending ids that were read (or replaced) before the server answered.
@@ -89,6 +91,7 @@ impl Desktop {
             server_sound: Cell::new(None),
             body_markup: Cell::new(true),
             shown: RefCell::default(),
+            fallback: RefCell::default(),
             pending: RefCell::default(),
             retired: RefCell::default(),
             by_pane: RefCell::default(),
@@ -210,6 +213,7 @@ impl Desktop {
         let mut replaces = 0u32;
         if let Some(pane) = r.pane {
             if let Some(prev) = self.by_pane.borrow_mut().insert(pane, r.id) {
+                self.withdraw_fallback(prev);
                 if let Some(sid) = self.shown.borrow_mut().remove(&prev) {
                     replaces = sid;
                 } else if self.pending.borrow().contains(&prev) {
@@ -277,7 +281,9 @@ impl Desktop {
                         }
                     }
                     None => {
-                        d.retired.borrow_mut().remove(&id);
+                        if d.retired.borrow_mut().remove(&id) {
+                            return;
+                        }
                         eprintln!("oxishell: notification server unavailable, using GTK notifications");
                         d.server_sound.set(Some(false));
                         let r = fallback.request();
@@ -314,7 +320,15 @@ impl Desktop {
             Some(p) => format!("oxishell-pane-{p}"),
             None => format!("oxishell-{}", r.id),
         };
+        self.fallback.borrow_mut().retain(|_, current| *current != key);
         self.gapp.send_notification(Some(&key), &n);
+        self.fallback.borrow_mut().insert(r.id, key);
+    }
+
+    fn withdraw_fallback(&self, id: u64) {
+        if let Some(key) = self.fallback.borrow_mut().remove(&id) {
+            self.gapp.withdraw_notification(&key);
+        }
     }
 
     /// Withdraw desktop notifications whose in-app entry has been read
@@ -330,6 +344,10 @@ impl Desktop {
         for (id, sid) in stale {
             self.shown.borrow_mut().remove(&id);
             self.close(sid);
+        }
+        let stale_fallback: Vec<_> = self.fallback.borrow().keys().copied().filter(|id| !is_unread(*id)).collect();
+        for id in stale_fallback {
+            self.withdraw_fallback(id);
         }
         let late: Vec<u64> = self.pending.borrow().iter().copied().filter(|id| !is_unread(*id)).collect();
         self.retired.borrow_mut().extend(late);
@@ -355,6 +373,9 @@ impl Desktop {
 
     /// On quit: nothing would answer a click any more, so withdraw everything.
     pub fn close_all(&self) {
+        for (_, key) in self.fallback.borrow_mut().drain() {
+            self.gapp.withdraw_notification(&key);
+        }
         let Some(conn) = &self.conn else { return };
         let all: Vec<u32> = self.shown.borrow_mut().drain().map(|(_, s)| s).collect();
         for sid in all {

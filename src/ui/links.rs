@@ -11,7 +11,7 @@
 //!
 //! A click that selects text (drag, double-click) never triggers anything.
 
-use super::project_files::{self, FileMode};
+use super::editor as editor_tabs;
 use super::{App, AppRc};
 use crate::editor;
 use crate::model::{Orient, PaneId};
@@ -252,7 +252,7 @@ fn activate(ctx: &Ctx, term: &vte4::Terminal, link: &Link) {
         Link::Url(u) => open(&ctx.app, term, u),
         Link::File(target) => {
             if let Some(app) = ctx.app.upgrade() {
-                project_files::open_file(&app, ctx.pane, target.clone(), FileMode::Preview);
+                editor_tabs::open(&app, ctx.pane, target.clone(), editor_tabs::Open::Preview, true);
             }
         }
     }
@@ -266,7 +266,7 @@ fn activate_editor(ctx: &Ctx, _term: &vte4::Terminal, link: &Link) {
         // Let the menu return focus to the terminal before focusing the editor.
         glib::idle_add_local_once(move || {
             if let Some(app) = app.upgrade() {
-                project_files::open_file(&app, pane, target, FileMode::Edit);
+                editor_tabs::open(&app, pane, target, editor_tabs::Open::Pin, true);
             }
         });
     }
