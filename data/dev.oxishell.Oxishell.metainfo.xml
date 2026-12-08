@@ -60,6 +60,11 @@
     <category>TerminalEmulator</category>
   </categories>
   <releases>
+    <release version="1.0.0" date="2026-12-08">
+      <description>
+        <p>Redesigned workspace, editor, agent integrations and settings.</p>
+      </description>
+    </release>
     <release version="0.7.0" date="2026-11-27">
       <description>
         <p>Project Explorer with a file editor, file icons, Git letters and a diff view; terminal padding and line spacing; smoother panels; less CPU while an agent works in the background.</p>
