@@ -5399,14 +5399,14 @@ fn double_clicking_a_tab_renames_it() {
     });
 }
 
-/// Pump for `ms`, but give up on draining a busy main loop (a focus or
-/// layout loop would otherwise hang the test instead of failing it).
+/// Drain ready events, failing if they continuously reschedule themselves.
 fn pump_bounded(ms: u64) {
     let context = glib::MainContext::default();
     let until = Instant::now() + Duration::from_millis(ms);
     while Instant::now() < until {
-        let slice = Instant::now() + Duration::from_millis(20);
-        while context.pending() && Instant::now() < slice {
+        let deadline = Instant::now() + Duration::from_millis(250);
+        while context.pending() {
+            assert!(Instant::now() < deadline, "the main loop did not drain within 250 ms");
             context.iteration(false);
         }
         std::thread::sleep(Duration::from_millis(2));
@@ -5430,16 +5430,9 @@ fn switching_back_before_a_new_tab_is_shown_settles() {
         pump_bounded(1500);
         assert_eq!(ws_tabs(&h, wid).1, first, "the first tab stays shown");
         assert_eq!(h.app.focused_pane(), Some(p));
-        let context = glib::MainContext::default();
-        let mut busy = 0;
-        for _ in 0..50 {
-            if context.pending() {
-                busy += 1;
-                context.iteration(false);
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(busy < 25, "the main loop must go idle, it was busy in {busy}/50 checks");
+        pump_bounded(500);
+        assert_eq!(ws_tabs(&h, wid).1, first, "later events do not switch tabs");
+        assert_eq!(h.app.focused_pane(), Some(p), "later events do not change focus");
     });
 }
 
