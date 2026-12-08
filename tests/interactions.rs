@@ -13,6 +13,11 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 use vte4::prelude::*;
 
+#[link(name = "gtk-4")]
+unsafe extern "C" {
+    fn gdk_x11_surface_get_xid(surface: *mut gtk4::gdk::ffi::GdkSurface) -> libc::c_ulong;
+}
+
 struct Harness {
     app: AppRc,
     root: PathBuf,
@@ -83,8 +88,12 @@ impl Harness {
         application.register(gio::Cancellable::NONE).unwrap();
         let app = App::build(&application);
         pump(500);
-        let windows = xdo(&["search", "--onlyvisible", "--pid", &std::process::id().to_string()]);
-        let window = windows.lines().last().unwrap().to_string();
+        let surface = app.window.surface().expect("test window has a surface");
+        let x11_type = glib::Type::from_name("GdkX11Surface").expect("X11 surface type is registered");
+        assert!(surface.type_().is_a(x11_type), "pointer tests require an X11 surface");
+        // SAFETY: the surface belongs to the live test window and was checked
+        // above to be a GdkX11Surface.
+        let window = unsafe { gdk_x11_surface_get_xid(surface.as_ptr()) }.to_string();
         xdo(&["windowfocus", "--sync", &window]);
         Self { app, root, window }
     }
