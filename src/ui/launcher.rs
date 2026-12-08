@@ -231,7 +231,7 @@ pub(super) fn open(app: &AppRc, wid: WorkspaceId, button: &gtk4::Button) {
     let quick_actions = [
         ("utilities-terminal-symbolic", "New terminal", "new-tab", "launcher-terminal"),
         ("view-dual-symbolic", "Split right", "split-right", "launcher-split"),
-        ("folder-open-symbolic", "Open folder", "open-folder", "launcher-folder"),
+        ("folder-open-symbolic", "Open folder in new tab", "folder-in-tab", "launcher-folder"),
         ("view-list-symbolic", "Compose", "compose-files", "launcher-compose"),
     ];
     for (index, (icon, label, action, class)) in (0..).zip(quick_actions) {
@@ -245,6 +245,7 @@ pub(super) fn open(app: &AppRc, wid: WorkspaceId, button: &gtk4::Button) {
             m.borrow().popover.popdown();
             glib::idle_add_local_once(move || match action {
                 "new-tab" => a.report(a.new_tab(Some(wid), None).map(|_| ())),
+                "folder-in-tab" => super::sidebar::choose_folder_in_tab(&a, wid),
                 other => a.run_action(other),
             });
         });

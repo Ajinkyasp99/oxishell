@@ -564,7 +564,7 @@ pub fn rebuild(app: &AppRc) {
     app.sidebar_section.set_unread(i.notes.unread_total());
     // Group by project, groups in order of their first workspace, workspaces
     // in their own order within a group.
-    let keys: Vec<Option<PathBuf>> = i.state.workspaces.iter().map(|ws| project_of(&i, ws)).collect();
+    let keys: Vec<Option<PathBuf>> = i.state.workspaces.iter().map(project_of).collect();
     let mut groups: Vec<Option<PathBuf>> = Vec::new();
     for k in &keys {
         if !groups.contains(k) {
@@ -846,11 +846,9 @@ fn repo_root(dir: &Path) -> Option<PathBuf> {
     root
 }
 
-/// The project of a workspace: the repository its first terminal is in.
-fn project_of(i: &super::Inner, ws: &crate::model::Workspace) -> Option<PathBuf> {
-    let first = ws.tabs.first()?.layout.panes().into_iter().next()?;
-    let cwd = i.panes.get(&first)?.cwd.as_ref()?;
-    repo_root(cwd)
+/// The repository of the workspace's starting directory, independent of `cd`.
+fn project_of(ws: &crate::model::Workspace) -> Option<PathBuf> {
+    repo_root(ws.project_dir.as_deref()?)
 }
 
 /// The project label anchors its workspace tree and folds it on click.
@@ -1029,7 +1027,7 @@ fn project_members(app: &AppRc, root: &Path) -> Vec<WorkspaceId> {
         .state
         .workspaces
         .iter()
-        .filter(|ws| project_of(&inner, ws).as_deref() == Some(root))
+        .filter(|ws| project_of(ws).as_deref() == Some(root))
         .map(|ws| ws.id)
         .collect()
 }
@@ -1145,20 +1143,36 @@ fn edit_project(app: &AppRc, group: &GroupInfo) {
 /// one click away. The system picker: a portal on Linux, the native panel
 /// on macOS.
 pub(super) fn choose_folder(app: &AppRc) {
+    choose_folder_for(app, None);
+}
+
+pub(super) fn choose_folder_in_tab(app: &AppRc, workspace: WorkspaceId) {
+    choose_folder_for(app, Some(workspace));
+}
+
+fn choose_folder_for(app: &AppRc, workspace: Option<WorkspaceId>) {
     let start = {
         let i = app.inner.borrow();
-        let cwd = i
-            .state
-            .active_workspace()
+        let cwd = workspace
+            .or(i.state.active)
+            .and_then(|wid| i.state.workspace(wid))
             .and_then(|ws| i.panes.get(&ws.focused()))
             .and_then(|p| p.cwd.clone());
         cwd.map(|cwd| {
-            let project = repo_root(&cwd).unwrap_or(cwd);
-            project.parent().map(Path::to_path_buf).unwrap_or(project)
+            if workspace.is_some() {
+                cwd
+            } else {
+                let project = repo_root(&cwd).unwrap_or(cwd);
+                project.parent().map(Path::to_path_buf).unwrap_or(project)
+            }
         })
     };
     let dialog = gtk4::FileDialog::builder()
-        .title("Open Folder as Workspace")
+        .title(if workspace.is_some() {
+            "Open Folder in New Tab"
+        } else {
+            "Open Folder as Workspace"
+        })
         .accept_label("Open")
         .modal(true)
         .build();
@@ -1170,7 +1184,10 @@ pub(super) fn choose_folder(app: &AppRc) {
         let Some(a) = w.upgrade() else { return };
         match result {
             Ok(folder) => match folder.path() {
-                Some(dir) => a.report(a.open_folder(&dir).map(|_| ())),
+                Some(dir) => match workspace {
+                    Some(wid) => a.report(a.open_folder_in_tab(wid, &dir).map(|_| ())),
+                    None => a.report(a.open_folder(&dir).map(|_| ())),
+                },
                 None => a.toast("Only local folders can be opened"),
             },
             // Cancelled: nothing to do.

@@ -1,5 +1,9 @@
 # Release notes
 
+## 1.0.1 — 2026-12-08
+
+- Keep workspaces grouped under their original project and open folders in tabs.
+
 ## 1.0.0 — 2026-12-08
 
 - **Workspace and tab redesign:** group workspaces by repository, customize project names and icons,

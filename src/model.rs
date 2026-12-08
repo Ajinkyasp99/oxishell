@@ -327,6 +327,9 @@ pub struct Tab {
 pub struct Workspace {
     pub id: WorkspaceId,
     pub name: String,
+    /// Starting directory used to keep the workspace in its original project group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_dir: Option<std::path::PathBuf>,
     pub tabs: Vec<Tab>,
     pub active_tab: usize,
     /// Stripe colour in the sidebar, one of [`WORKSPACE_COLORS`].
@@ -342,6 +345,8 @@ pub struct Workspace {
 struct WorkspaceRepr {
     id: WorkspaceId,
     name: String,
+    #[serde(default)]
+    project_dir: Option<std::path::PathBuf>,
     #[serde(default)]
     tabs: Option<Vec<Tab>>,
     #[serde(default)]
@@ -375,6 +380,7 @@ impl TryFrom<WorkspaceRepr> for Workspace {
         Ok(Workspace {
             id: r.id,
             name: r.name,
+            project_dir: r.project_dir,
             tabs,
             active_tab: r.active_tab,
             color: r.color,
@@ -556,6 +562,7 @@ impl AppState {
         self.workspaces.push(Workspace {
             id,
             name,
+            project_dir: None,
             tabs: vec![Tab {
                 id: tab,
                 layout: Node::leaf(pane),

@@ -1007,6 +1007,97 @@ fn project_file_links_open_an_editor_tab_at_the_location() {
 }
 
 #[test]
+fn changing_directory_keeps_the_workspace_and_tab() {
+    if !have_input() {
+        return;
+    }
+    gtk4::test_synced(|| {
+        let h = Harness::new("cd-same-workspace");
+        let project = h.root.join("home/project");
+        let service = project.join("service");
+        std::fs::create_dir_all(project.join(".git")).unwrap();
+        std::fs::create_dir_all(service.join(".git")).unwrap();
+        let (created, _) = h.app.new_workspace(Some("main project"), Some(project.clone())).unwrap();
+        let (wid, tab, pane, count, term) = {
+            let i = h.app.inner.borrow();
+            let wid = i.state.active.unwrap();
+            let ws = i.state.workspace(wid).unwrap();
+            let tab = &ws.tabs[ws.active_tab];
+            (
+                wid,
+                tab.id,
+                tab.focused,
+                i.state.workspaces.len(),
+                i.panes[&tab.focused].term.clone(),
+            )
+        };
+        assert_eq!(wid, created);
+        let list: gtk4::Widget = h.app.sidebar_list.clone().upcast();
+        let headers = || {
+            widgets(&list)
+                .into_iter()
+                .filter(|w| w.widget_name() == "ws-group")
+                .flat_map(|w| label_texts(&w))
+                .collect::<Vec<_>>()
+        };
+        assert!(wait_until(&|| headers().iter().any(|name| name == "project"), 5));
+        assert!(wait_until(&|| h.app.inner.borrow().panes[&pane].pid.get().is_some(), 5));
+        term.feed_child(format!("cd '{}'\r", service.display()).as_bytes());
+        assert!(wait_until(
+            &|| h.app.inner.borrow().panes[&pane].cwd.as_deref() == Some(service.as_path()),
+            10
+        ));
+        let i = h.app.inner.borrow();
+        assert_eq!(i.state.workspaces.len(), count);
+        assert_eq!(i.state.active, Some(wid));
+        let ws = i.state.workspace(wid).unwrap();
+        assert_eq!(ws.tabs[ws.active_tab].id, tab);
+        assert_eq!(ws.tabs[ws.active_tab].focused, pane);
+        assert_eq!(ws.project_dir.as_deref(), Some(project.as_path()));
+        drop(i);
+        pump(500);
+        assert!(headers().iter().any(|name| name == "project"));
+        assert!(!headers().iter().any(|name| name == "service"));
+        let snapshot = h.app.snapshot();
+        let json = serde_json::to_string(&snapshot).unwrap();
+        let restored: oxishell::session::Snapshot = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            restored.state.workspace(wid).unwrap().project_dir.as_deref(),
+            Some(project.as_path())
+        );
+    });
+}
+
+#[test]
+fn folders_open_as_tabs_in_the_same_workspace() {
+    if !have_input() {
+        return;
+    }
+    gtk4::test_synced(|| {
+        let h = Harness::new("folders-in-tabs");
+        let wid = h.app.inner.borrow().state.active.unwrap();
+        let first = h.root.join("home/project/auth");
+        let second = h.root.join("home/project/billing");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        let count = h.app.inner.borrow().state.workspaces.len();
+        let (tab1, pane1) = h.app.open_folder_in_tab(wid, &first).unwrap();
+        let (tab2, pane2) = h.app.open_folder_in_tab(wid, &second).unwrap();
+        let i = h.app.inner.borrow();
+        assert_eq!(i.state.workspaces.len(), count);
+        assert_eq!(i.state.active, Some(wid));
+        let ws = i.state.workspace(wid).unwrap();
+        assert_eq!(ws.tabs[ws.active_tab].id, tab2);
+        assert_ne!(tab1, tab2);
+        assert_eq!(i.panes[&pane1].cwd.as_deref(), Some(first.as_path()));
+        assert_eq!(i.panes[&pane2].cwd.as_deref(), Some(second.as_path()));
+        drop(i);
+        assert!(h.app.open_folder_in_tab(wid, &h.root.join("missing")).is_err());
+        assert_eq!(h.app.inner.borrow().state.workspace(wid).unwrap().tabs.len(), 3);
+    });
+}
+
+#[test]
 fn opening_a_folder_starts_a_named_workspace_in_its_project_group() {
     if !have_input() {
         return;
