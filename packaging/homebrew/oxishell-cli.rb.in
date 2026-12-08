@@ -20,6 +20,7 @@ class OxishellCli < Formula
   depends_on "rust" => :build
   depends_on "adwaita-icon-theme"
   depends_on "gtk4"
+  depends_on "gtksourceview5"
   depends_on "libadwaita"
   depends_on "librsvg"
   depends_on "vte3"

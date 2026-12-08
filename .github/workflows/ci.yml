@@ -24,7 +24,7 @@ jobs:
         timeout-minutes: 15
         run: |
           scripts/ci-apt-install.sh \
-            build-essential pkg-config libgtk-4-dev libadwaita-1-dev libvte-2.91-gtk4-dev \
+            build-essential pkg-config libgtk-4-dev libadwaita-1-dev libvte-2.91-gtk4-dev libgtksourceview-5-dev \
             librsvg2-common xvfb xdotool git python3 dpkg-dev appstream desktop-file-utils
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -71,7 +71,7 @@ jobs:
         timeout-minutes: 20
         # vte3 stays: clippy and the tests link it, and it installs the libraries the
         # ICU-free VTE build needs. meson and ninja run that build.
-        run: brew install gtk4 libadwaita vte3 librsvg adwaita-icon-theme pkgconf dylibbundler meson ninja
+        run: brew install gtk4 libadwaita vte3 gtksourceview5 librsvg adwaita-icon-theme pkgconf dylibbundler meson ninja
       - name: Homebrew gtk4 version (VTE cache key)
         id: gtk4
         run: |

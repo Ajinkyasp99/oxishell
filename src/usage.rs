@@ -50,6 +50,11 @@ impl ClaudeReports {
         }
     }
 
+    /// When the shown limits were reported (unix seconds; 0 = never).
+    pub fn latest_at(&self) -> i64 {
+        self.latest_at
+    }
+
     pub fn retain_panes(&mut self, mut exists: impl FnMut(crate::model::PaneId) -> bool) {
         self.reports.retain(|pane, _| exists(*pane));
     }
@@ -108,6 +113,51 @@ pub fn read_claude_cache(path: &Path) -> Option<(i64, Usage)> {
     let text = std::fs::read(path).ok()?;
     let config: Value = serde_json::from_slice(&text).ok()?;
     parse_claude_cache(&config["cachedUsageUtilization"])
+}
+
+/// The Claude Code account signed in, as its config file names it. Only
+/// `oauthAccount.emailAddress`, `organizationType` and `userRateLimitTier`
+/// are read.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClaudeAccount {
+    pub email: Option<String>,
+    /// "Pro", "Max 5x", "Max 20x", "Team", "Enterprise"; `None` when unknown.
+    pub plan: Option<String>,
+}
+
+pub fn read_claude_account(path: &Path) -> ClaudeAccount {
+    let Some(config) = std::fs::read(path).ok().and_then(|t| serde_json::from_slice::<Value>(&t).ok()) else {
+        return ClaudeAccount::default();
+    };
+    parse_claude_account(&config["oauthAccount"])
+}
+
+pub fn parse_claude_account(account: &Value) -> ClaudeAccount {
+    let text = |key: &str| account.get(key).and_then(Value::as_str).filter(|s| !s.is_empty());
+    ClaudeAccount {
+        email: text("emailAddress").map(|e| e.chars().take(254).collect()),
+        plan: claude_plan(text("organizationType"), text("userRateLimitTier")),
+    }
+}
+
+/// The plan from Claude Code's organization type ("claude_max") and rate
+/// limit tier ("default_claude_max_5x"). Unknown values give `None` rather
+/// than a guess.
+fn claude_plan(org_type: Option<&str>, tier: Option<&str>) -> Option<String> {
+    let tier = tier.unwrap_or_default();
+    for (key, name) in [("max_20x", "Max 20x"), ("max_5x", "Max 5x")] {
+        if tier.contains(key) {
+            return Some(name.into());
+        }
+    }
+    let plan = match org_type? {
+        "claude_pro" => "Pro",
+        "claude_max" => "Max",
+        "claude_team" => "Team",
+        "claude_enterprise" => "Enterprise",
+        _ => return None,
+    };
+    Some(plan.into())
 }
 
 pub fn parse_claude_cache(cache: &Value) -> Option<(i64, Usage)> {
@@ -172,9 +222,51 @@ pub fn codex_home() -> PathBuf {
         .unwrap_or_else(|| crate::paths::home().join(".codex"))
 }
 
+pub(crate) fn read_rollout_tail(path: &Path) -> Option<(bool, Vec<u8>)> {
+    const LIMIT: u64 = 512 * 1024;
+    let mut file = std::fs::File::open(path).ok()?;
+    let offset = file.metadata().ok()?.len().saturating_sub(LIMIT);
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut bytes = Vec::new();
+    file.take(LIMIT).read_to_end(&mut bytes).ok()?;
+    Some((offset > 0, bytes))
+}
+
 /// Read bounded tails of the most recently modified rollouts. This also works
 /// when an old session is resumed. Never deserialize conversation content.
 pub fn read_codex(root: &Path) -> Option<Usage> {
+    read_codex_at(root).map(|(_, usage)| usage)
+}
+
+/// [`read_codex`] with when Codex reported it (unix seconds; 0 = unknown).
+pub fn read_codex_at(root: &Path) -> Option<(i64, Usage)> {
+    read_codex_report(root).usage
+}
+
+/// One Codex session as its log last reported it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodexSession {
+    /// The rollout file's name without `.jsonl`.
+    pub id: String,
+    /// When it last reported (unix seconds; 0 = unknown).
+    pub at: i64,
+    /// Tokens the session used so far.
+    pub total_tokens: u64,
+}
+
+/// What the newest Codex session logs say: the latest limits and when they
+/// were reported, each session's token total, and the plan ("plus", …).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CodexReport {
+    pub usage: Option<(i64, Usage)>,
+    pub sessions: Vec<CodexSession>,
+    pub plan: Option<String>,
+}
+
+/// Read bounded tails of the most recently modified rollouts. This also works
+/// when an old session is resumed. Only `token_count` events are parsed,
+/// never conversation content.
+pub fn read_codex_report(root: &Path) -> CodexReport {
     fn collect(dir: &Path, depth: usize, out: &mut Vec<(SystemTime, PathBuf)>) {
         let Ok(entries) = std::fs::read_dir(dir) else { return };
         for entry in entries.flatten() {
@@ -195,22 +287,17 @@ pub fn read_codex(root: &Path) -> Option<Usage> {
     let mut files = Vec::new();
     collect(&root.join("sessions"), 3, &mut files);
     files.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.0));
-    let mut latest: Option<(String, Usage)> = None;
+    let mut latest: Option<(String, Usage, Option<String>)> = None;
+    let mut sessions = Vec::new();
     for (_, path) in files.into_iter().take(12) {
-        let Ok(mut file) = std::fs::File::open(path) else { continue };
-        let Ok(len) = file.metadata().map(|m| m.len()) else { continue };
-        let offset = len.saturating_sub(512 * 1024);
-        if file.seek(SeekFrom::Start(offset)).is_err() {
+        let Some((truncated, bytes)) = read_rollout_tail(&path) else {
             continue;
-        }
-        let mut bytes = Vec::new();
-        if file.take(512 * 1024).read_to_end(&mut bytes).is_err() {
-            continue;
-        }
+        };
+        let mut session: Option<(String, u64)> = None;
         // When seeking into a record, discard its partial first line. A partial
         // final record is ignored until the CLI finishes writing it.
         for (index, line) in bytes.split_inclusive(|b| *b == b'\n').enumerate() {
-            if (offset > 0 && index == 0) || !line.ends_with(b"\n") || !line.windows(13).any(|w| w == b"\"rate_limits\"") {
+            if (truncated && index == 0) || !line.ends_with(b"\n") || !line.windows(13).any(|w| w == b"\"token_count\"") {
                 continue;
             }
             let Ok(event) = serde_json::from_slice::<Value>(line) else {
@@ -219,16 +306,33 @@ pub fn read_codex(root: &Path) -> Option<Usage> {
             if event["type"] != "event_msg" || event["payload"]["type"] != "token_count" {
                 continue;
             }
-            let Some(usage) = codex(&event["payload"]["rate_limits"]) else {
+            let Some(timestamp) = event["timestamp"].as_str() else { continue };
+            if let Some(total) = event["payload"]["info"]["total_token_usage"]["total_tokens"].as_u64() {
+                session = Some((timestamp.to_string(), total));
+            }
+            let limits = &event["payload"]["rate_limits"];
+            let Some(usage) = codex(limits) else {
                 continue;
             };
-            let Some(timestamp) = event["timestamp"].as_str() else { continue };
-            if latest.as_ref().is_none_or(|(t, _)| timestamp > t.as_str()) {
-                latest = Some((timestamp.to_string(), usage));
+            if latest.as_ref().is_none_or(|(t, _, _)| timestamp > t.as_str()) {
+                let plan = limits["plan_type"].as_str().filter(|p| !p.is_empty()).map(str::to_string);
+                latest = Some((timestamp.to_string(), usage, plan));
             }
         }
+        if let Some((at, total)) = session {
+            sessions.push(CodexSession {
+                id: path.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
+                at: parse_iso8601(&at).unwrap_or(0),
+                total_tokens: total,
+            });
+        }
     }
-    latest.map(|(_, usage)| usage)
+    let plan = latest.as_ref().and_then(|(_, _, p)| p.clone());
+    CodexReport {
+        usage: latest.map(|(at, usage, _)| (parse_iso8601(&at).unwrap_or(0), usage)),
+        sessions,
+        plan,
+    }
 }
 
 /// Length of Claude Code's and Codex's short and long limit windows, in seconds.
@@ -415,6 +519,52 @@ mod tests {
         assert_eq!(usage.five_hour.unwrap().remaining(), 60.0);
         assert_eq!(usage.weekly.unwrap().remaining(), 80.0);
         assert!(read_codex(&root.join("missing")).is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn claude_account_reads_email_and_known_plans_only() {
+        let a = parse_claude_account(&json!({"emailAddress": "dev@example.com", "organizationType": "claude_max",
+            "userRateLimitTier": "default_claude_max_5x", "accountUuid": "x"}));
+        assert_eq!(a.email.as_deref(), Some("dev@example.com"));
+        assert_eq!(a.plan.as_deref(), Some("Max 5x"));
+        assert_eq!(
+            parse_claude_account(&json!({"organizationType": "claude_pro"})).plan.as_deref(),
+            Some("Pro")
+        );
+        assert_eq!(parse_claude_account(&json!({"organizationType": "something_new"})).plan, None);
+        assert_eq!(parse_claude_account(&Value::Null), ClaudeAccount::default());
+    }
+
+    #[test]
+    fn rollout_report_has_each_session_token_total_and_the_plan() {
+        let root = std::env::temp_dir().join(format!("oxishell-usage-tokens-{}", std::process::id()));
+        let day = root.join("sessions/2026/12/07");
+        std::fs::create_dir_all(&day).unwrap();
+        let event = |timestamp: &str, total: u64, limits: bool| {
+            let rate_limits = if limits {
+                json!({"limit_id": "codex", "plan_type": "plus",
+                       "primary": {"used_percent": 30, "window_minutes": 300}})
+            } else {
+                Value::Null
+            };
+            json!({"timestamp": timestamp, "type": "event_msg", "payload": {"type": "token_count",
+                "info": {"total_token_usage": {"total_tokens": total}}, "rate_limits": rate_limits}})
+            .to_string()
+        };
+        let a = format!(
+            "{}\n{}\n",
+            event("2026-12-07T10:00:00.000Z", 1200, true),
+            event("2026-12-07T10:05:00.000Z", 3400, false)
+        );
+        std::fs::write(day.join("rollout-a.jsonl"), a).unwrap();
+        let report = read_codex_report(&root);
+        assert_eq!(report.plan.as_deref(), Some("plus"));
+        assert_eq!(report.sessions.len(), 1);
+        assert_eq!(report.sessions[0].id, "rollout-a");
+        assert_eq!(report.sessions[0].total_tokens, 3400, "the newest total, even without limits");
+        assert_eq!(report.sessions[0].at, parse_iso8601("2026-12-07T10:05:00.000Z").unwrap());
+        assert!(report.usage.is_some());
         std::fs::remove_dir_all(root).unwrap();
     }
 }

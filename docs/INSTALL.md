@@ -25,7 +25,7 @@ oxi hooks install --all
 ## From source
 
 ```bash
-sudo apt install build-essential pkg-config libgtk-4-dev libadwaita-1-dev libvte-2.91-gtk4-dev
+sudo apt install build-essential pkg-config libgtk-4-dev libadwaita-1-dev libvte-2.91-gtk4-dev libgtksourceview-5-dev
 cargo build --release
 ./target/release/oxishell
 ```
@@ -56,7 +56,7 @@ formula `oxishell`, so `brew install Ajinkyasp99/oxishell/oxishell` gave no app;
 **From source:**
 
 ```bash
-brew install gtk4 libadwaita vte3 librsvg adwaita-icon-theme pkgconf
+brew install gtk4 libadwaita vte3 gtksourceview5 librsvg adwaita-icon-theme pkgconf
 cargo build --release
 ./target/release/oxishell
 ```

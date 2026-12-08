@@ -12,9 +12,10 @@ not done until it is designed, built and checked for both.
   - OS-specific code goes behind `crate::platform` / `crate::meta` (procfs on Linux, libproc/sysctl on
     macOS) or `#[cfg(target_os = "...")]`. Never call `/proc`, X11-only or other single-OS APIs from
     shared code.
-  - New shortcuts go in **both** `DEFAULT_SHORTCUTS` tables in `src/config.rs` (the
-    `cfg(not(target_os = "macos"))` one and the `cfg(target_os = "macos")` one), must not conflict in
-    either table, and need a test for each table's values.
+  - New shortcuts go in **both** default tables in `src/config.rs` (`DEFAULT_SHORTCUTS_LINUX` and
+    `DEFAULT_SHORTCUTS_MACOS`; `DEFAULT_SHORTCUTS` is the one for the platform being built), must not
+    conflict in either table, and need a test for each table's values. Both tables are compiled on both
+    platforms, so their tests run anywhere.
   - Linux-only workarounds (e.g. `ui::vte_fix`) stay `#[cfg(target_os = "linux")]`, with the macOS
     behaviour stated next to them.
 - **Checks before calling a feature done:**

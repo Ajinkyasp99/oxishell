@@ -8,8 +8,11 @@
                                                                                   │
  ┌────────────────────────────── GTK main thread (ui/) ─────────────────────────┐ │
  │ mod.rs      App: window, actions, key handler, workspace/pane operations     │◀┘
- │ sidebar.rs  workspace rows, agent session lines, drag-reorder, context menu  │
- │ tabs.rs     workspace tab bar + stack of tab layouts, tab DnD reorder         │
+ │ sidebar.rs  project groups of workspace cards, agent lines, reorder, menu    │
+ │ tabs.rs     tab bar (terminal + file tabs) and stack of tab pages, reorder   │
+ │ editor.rs   editor tabs: GtkSourceView, save/autosave, diff, preview/pin     │
+ │ project_files.rs explorer tree, Find files (names/contents), collapse        │
+ │ usage_footer.rs  status-bar usage, popover, flyouts; activity.rs stats       │
  │ pane.rs     VTE terminal per pane (owns PTY + child), search, lifecycle      │
  │ dialogs.rs  palette, settings, notifications panel, rename/confirm           │
  │ meta_worker.rs ── jobs ─▶ worker thread (procfs, git) ── updates ─▶ back      │
@@ -24,6 +27,9 @@
  │ agents.rs  hook install/uninstall per agent, payload parsing, resume commands │
  │ agent_info.rs  session summary / model / age / tab label text                 │
  │ paths.rs   XDG paths, private dirs, atomic writes                             │
+ │ project_search.rs  project files (git ls-files or walk), name/content find    │
+ │ stats.rs   local agent activity: sessions, work time, resumes, tokens/day     │
+ │ usage.rs   Claude/Codex limits, Codex session tokens + plan, Claude account   │
  └──────────────────────────────────────────────────────────────────────────────┘
 ```
 

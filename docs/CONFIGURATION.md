@@ -1,7 +1,7 @@
 # Configuration
 
 `~/.config/oxishell/config.toml` (or `$XDG_CONFIG_HOME/oxishell/config.toml`). Every key is
-optional. The Settings dialog (Ctrl+,) edits the same file. Unknown keys and invalid values are reported
+optional. Settings (Ctrl+, on Linux, ⌘, on macOS) edits the same file. Unknown keys and invalid values are reported
 in the window and the app falls back to defaults instead of failing.
 
 ```toml
@@ -40,13 +40,20 @@ command_finished = true  # notify when a long shell command ends in a pane you a
 command_min_seconds = 10 # ... that ran at least this long
 usage_alerts = true      # notify once when Codex/Claude Code passes 80% and 95% of a 5-hour or weekly limit
 
+[usage]                  # Claude Code / Codex limits in the status bar (Settings → Stats & usage)
+status_bar = true        # show the 5-hour limit of each running agent in the status bar, with a popover
+show = "used"            # "used" or "left": what every number and bar in the status bar and popover counts
+detailed = false         # the popover lists both the 5-hour and weekly limit under each agent
+claude = true            # track Claude Code (status bar, popover and usage alerts)
+codex = true             # track Codex
+
 [editor]
 autosave = true          # Save after a pause in typing or when you leave the file editor.
 autosave_delay_ms = 1000 # Time after the last edit, limited to 250–10,000 ms.
 command = ""             # used by Open in External Editor for terminal file links.
                          # Empty = $VISUAL, then $EDITOR, then the first of code, zed, codium, subl, kate,
                          # gnome-text-editor, gedit that is installed. Terminal editors open in a new pane.
-                         # Ctrl-click (Cmd-click on macOS) opens the built-in preview.
+                         # Ctrl-click (Cmd-click on macOS) opens a built-in editor tab.
 
 [session]
 restore = true           # restore workspaces, layouts and directories on start
@@ -95,6 +102,7 @@ Environment variables: `OXISHELL_SOCKET` (socket path), `OXISHELL_GEOMETRY=WxH` 
 | `~/.config/oxishell/config.toml` | settings (mode 0600) |
 | `~/.local/state/oxishell/session.json` | workspaces, layouts, pane directories, agent session ids |
 | `~/.local/state/oxishell/scrollback/*.txt` | sanitized plain-text output per pane (only when `replay_lines > 0`) |
+| `~/.local/state/oxishell/stats.json` | Stats & usage counts (agent sessions, time worked, resumes, tokens per provider and day; last 30 days; 0600). Delete it to start over |
 | `$XDG_RUNTIME_DIR/oxishell/oxishell.sock` | control socket (0600, directory 0700) |
 
 A corrupt `session.json` is renamed to `session.json.corrupt` and the app starts fresh. Restoring never

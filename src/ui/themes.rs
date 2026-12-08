@@ -21,7 +21,7 @@ fn set(cr: &cairo::Context, c: Rgb, a: f64) {
     cr.set_source_rgba(c.0 as f64 / 255.0, c.1 as f64 / 255.0, c.2 as f64 / 255.0, a);
 }
 
-fn rounded(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
+pub(super) fn rounded(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
     use std::f64::consts::PI;
     cr.new_sub_path();
     cr.arc(x + w - r, y + r, r, -PI / 2.0, 0.0);
@@ -209,7 +209,7 @@ fn open_folder_button(app: &AppRc) -> gtk4::Button {
 /// rows (the light/dark style). Returns both groups in display order.
 pub fn settings_groups(
     app: &AppRc,
-    dialog: &adw::PreferencesDialog,
+    push: Rc<dyn Fn(&adw::NavigationPage)>,
     extra: &[&gtk4::Widget],
 ) -> (adw::PreferencesGroup, adw::PreferencesGroup) {
     let picks = adw::PreferencesGroup::builder()
@@ -261,11 +261,10 @@ pub fn settings_groups(
     browse.add_suffix(&gtk4::Image::from_icon_name("go-next-symbolic"));
     {
         let w = app.weak();
-        let d = dialog.downgrade();
         let fill = fill.clone();
         browse.connect_activated(move |_| {
-            let (Some(a), Some(d)) = (w.upgrade(), d.upgrade()) else { return };
-            d.push_subpage(&browser_page(&a, fill.clone()));
+            let Some(a) = w.upgrade() else { return };
+            push(&browser_page(&a, fill.clone()));
         });
     }
     more.add(&browse);
@@ -396,7 +395,10 @@ fn browser_page(app: &AppRc, on_pick: Rc<dyn Fn()>) -> adw::NavigationPage {
         });
     }
 
+    // Inside Settings, under the window's own header: only the back button.
     let header = adw::HeaderBar::new();
+    header.set_show_start_title_buttons(false);
+    header.set_show_end_title_buttons(false);
     header.pack_end(&open_folder_button(app));
     let view = adw::ToolbarView::new();
     view.add_top_bar(&header);

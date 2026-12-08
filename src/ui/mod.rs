@@ -1,6 +1,7 @@
 //! GTK4/libadwaita front end. The model in `crate::model` is the source of
 //! truth; widgets are (re)built from it.
 
+mod activity;
 mod blocks;
 mod chips;
 pub mod compose_ui;
@@ -8,12 +9,14 @@ mod corner_resize;
 mod desktop_notify;
 mod dialogs;
 mod edge_reveal;
+mod editor;
 mod file_icons;
 mod fonts;
 mod history_panel;
 mod icons;
 mod ipc_handler;
 mod island;
+mod launcher;
 mod links;
 mod meta_worker;
 mod motion;
@@ -24,15 +27,17 @@ mod settings;
 mod sidebar;
 mod suggest;
 mod system_status;
+mod tab_strip;
 mod tabs;
 mod themes;
+pub mod tokens;
 mod updates;
 mod usage_footer;
 #[cfg(target_os = "linux")]
 pub mod vte_fix;
 mod zoom;
 
-use crate::agents::AgentState;
+use crate::agents::{AgentState, HookEvent};
 use crate::config::Config;
 use crate::model::{AppState, Direction, Node, Orient, PaneClosed, PaneId, TabId, WorkspaceId};
 use crate::notify::{Kind, NotificationCenter};
@@ -67,6 +72,8 @@ pub struct App {
     pub window: adw::ApplicationWindow,
     pub stack: gtk4::Stack,
     pub sidebar_list: gtk4::ListBox,
+    /// The sidebar's "Workspaces" heading (fold, unread count, new workspace).
+    sidebar_section: sidebar::Section,
     sidebar_rows: RefCell<HashMap<WorkspaceId, sidebar::Row>>,
     /// Tab bar of each workspace, rebuilt with its layout.
     tab_bars: RefCell<HashMap<WorkspaceId, tabs::TabBar>>,
@@ -78,6 +85,8 @@ pub struct App {
     hidden: Cell<bool>,
     pub split: gtk4::Paned,
     pub status: gtk4::Label,
+    /// "Ln 12, Col 4 · Rust" while an editor tab is on screen.
+    pub editor_position: gtk4::Label,
     pub toasts: adw::ToastOverlay,
     /// Owns the notifications popover; it is the island's button.
     pub notif_button: gtk4::MenuButton,
@@ -93,6 +102,10 @@ pub struct App {
     pub theme_css: gtk4::CssProvider,
     /// The "new version available" toast, once shown (see `updates`).
     pub update_notice: RefCell<Option<adw::Toast>>,
+    /// Everything under the header: the app ("app") or Settings ("settings").
+    pub body: gtk4::Stack,
+    /// The Settings view while it is open.
+    settings_view: RefCell<Option<Rc<settings::View>>>,
     pub inner: RefCell<Inner>,
     pub meta_tx: std::sync::mpsc::Sender<meta_worker::Job>,
     suppress_select: Cell<bool>,
@@ -190,7 +203,7 @@ impl App {
 
         motion::follow_os();
         let css = gtk4::CssProvider::new();
-        css.load_from_string(include_str!("style.css"));
+        css.load_from_string(&tokens::stylesheet());
         gtk4::style_context_add_provider_for_display(
             &gdk::Display::default().expect("display"),
             &css,
@@ -243,6 +256,7 @@ impl App {
             .build();
 
         let menu = gio::Menu::new();
+        menu.append(Some("Open Folder…"), Some("app.open-folder"));
         menu.append(Some("Command Palette"), Some("app.command-palette"));
         menu.append(Some("Explore Project"), Some("app.explore-project"));
         menu.append(Some("Search Scrollback"), Some("app.search"));
@@ -274,8 +288,6 @@ impl App {
         // Sidebar
         let sidebar_box = gtk4::Box::new(Orientation::Vertical, 0);
         sidebar_box.add_css_class("sidebar-pane");
-        let heading = gtk4::Label::builder().label("WORKSPACES").xalign(0.0).build();
-        heading.add_css_class("sidebar-heading");
         let sidebar_list = gtk4::ListBox::new();
         sidebar_list.add_css_class("ws-list");
         sidebar_list.set_selection_mode(gtk4::SelectionMode::Single);
@@ -284,10 +296,11 @@ impl App {
             .vexpand(true)
             .child(&sidebar_list)
             .build();
-        sidebar_box.append(&heading);
-        sidebar_box.append(&sidebar_scroll);
+        let (sidebar_section, sidebar_fold) = sidebar::Section::new(&sidebar_scroll);
+        sidebar_box.append(&sidebar_section.search);
+        sidebar_box.append(&sidebar_section.root);
+        sidebar_box.append(&sidebar_fold);
         let (usage_footer, usage_rx) = usage_footer::Footer::new();
-        sidebar_box.append(&usage_footer.root);
 
         let stack = gtk4::Stack::new();
         stack.set_hexpand(true);
@@ -340,14 +353,30 @@ impl App {
         let system_status = system_status::new();
         let status_bar = gtk4::Box::new(Orientation::Horizontal, 12);
         status_bar.add_css_class("statusbar");
+        // Agent usage first, as in the reference: "Used ✳ 32% ◎ 41%".
+        status_bar.append(&usage_footer.button);
         status_bar.append(&status);
+        let editor_position = gtk4::Label::new(None);
+        editor_position.add_css_class("dim-label");
+        editor_position.add_css_class("status-position");
+        editor_position.set_widget_name("status-position");
+        editor_position.set_visible(false);
+        status_bar.append(&editor_position);
         status_bar.append(&system_status.root);
 
+        // Settings takes the place of the sidebar, terminals and status bar.
+        let app_body = gtk4::Box::new(Orientation::Vertical, 0);
+        app_body.append(&split);
+        app_body.append(&status_bar);
+        let body = gtk4::Stack::new();
+        body.set_transition_type(gtk4::StackTransitionType::Crossfade);
+        body.set_transition_duration(motion::NORMAL_MS);
+        body.set_vexpand(true);
+        body.add_named(&app_body, Some("app"));
         let root = gtk4::Box::new(Orientation::Vertical, 0);
         root.add_css_class("oxishell-root");
         root.append(&header);
-        root.append(&split);
-        root.append(&status_bar);
+        root.append(&body);
         let toasts = adw::ToastOverlay::new();
         toasts.set_child(Some(&root));
 
@@ -378,6 +407,7 @@ impl App {
             window,
             stack,
             sidebar_list,
+            sidebar_section,
             sidebar_rows: RefCell::new(HashMap::new()),
             tab_bars: RefCell::new(HashMap::new()),
             file_panels: RefCell::new(HashMap::new()),
@@ -386,6 +416,7 @@ impl App {
             hidden: Cell::new(false),
             split,
             status,
+            editor_position,
             toasts,
             notif_button,
             island,
@@ -394,6 +425,8 @@ impl App {
             desktop: desktop_notify::Desktop::new(gapp),
             theme_css,
             update_notice: RefCell::new(None),
+            body,
+            settings_view: RefCell::new(None),
             inner: RefCell::new(Inner {
                 state: AppState::default(),
                 config,
@@ -656,12 +689,29 @@ impl App {
         };
         self.stack.set_visible_child_name(&wid.to_string());
         if let Some(p) = focused {
-            self.focus_pane(p);
+            self.refocus(wid, p);
         } else {
             self.refresh();
         }
         // Forced ports: the sidebar is fresh when the user looks at it.
         self.request_meta(true, true);
+    }
+
+    /// Open `dir` as a new workspace named after the folder ("shop", then
+    /// "shop 2"…). It joins the sidebar group of its git repository.
+    pub fn open_folder(self: &Rc<Self>, dir: &std::path::Path) -> Result<WorkspaceId, String> {
+        if !dir.is_dir() {
+            return Err(format!("Not a folder: {}", dir.display()));
+        }
+        let base = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| crate::meta::display_path(dir));
+        let name = {
+            let i = self.inner.borrow();
+            crate::model::unique_name(&base, i.state.workspaces.iter().map(|w| w.name.as_str()))
+        };
+        self.new_workspace(Some(&name), Some(dir.to_path_buf())).map(|(wid, _)| wid)
     }
 
     pub fn rename_workspace(self: &Rc<Self>, wid: WorkspaceId, name: &str) -> Result<(), String> {
@@ -765,13 +815,47 @@ impl App {
         if !force && confirm && running > 0 {
             return Err("workspace has running programs; pass force to close it".into());
         }
-        let panes = self.inner.borrow_mut().state.close_workspace(wid).map_err(|e| e.to_string())?;
-        for p in panes {
-            self.destroy_pane(p, true);
-        }
-        self.remove_page(wid);
-        self.after_structure_change();
+        self.remove_workspaces(&[wid]);
         Ok(())
+    }
+
+    /// Close a confirmed group only after checking every editor in it.
+    fn close_confirmed_workspaces(self: &Rc<Self>, workspaces: &[WorkspaceId]) -> Result<(), String> {
+        let pending = {
+            let panels = self.file_panels.borrow();
+            workspaces.iter().find_map(|wid| {
+                panels
+                    .get(wid)
+                    .and_then(|panel| panel.pending_edits())
+                    .map(|message| (*wid, message))
+            })
+        };
+        if let Some((wid, message)) = pending {
+            self.select_workspace(wid);
+            return Err(message.into());
+        }
+        self.remove_workspaces(workspaces);
+        Ok(())
+    }
+
+    fn remove_workspaces(self: &Rc<Self>, workspaces: &[WorkspaceId]) {
+        let closed: Vec<_> = {
+            let mut i = self.inner.borrow_mut();
+            workspaces
+                .iter()
+                .filter_map(|&wid| i.state.close_workspace(wid).ok().map(|panes| (wid, panes)))
+                .collect()
+        };
+        if closed.is_empty() {
+            return;
+        }
+        for (wid, panes) in closed {
+            for pane in panes {
+                self.destroy_pane(pane, true);
+            }
+            self.remove_page(wid);
+        }
+        self.after_structure_change();
     }
 
     fn defer_close_for_file(
@@ -866,11 +950,35 @@ impl App {
     }
 
     /// Show the tab `delta` places from the shown one (wrapping).
+    /// Terminal tabs come first, then file tabs, as in the tab bar.
     pub fn cycle_tab(self: &Rc<Self>, delta: isize) {
         let Some(wid) = self.inner.borrow().state.active else { return };
-        let next = self.inner.borrow_mut().state.cycle_tab(wid, delta);
-        if let Ok(next) = next {
-            self.focus_pane(next);
+        let docs = self.file_panels.borrow().get(&wid).map(|p| p.docs.clone());
+        let files: Vec<editor::DocId> = docs.as_ref().map(|d| d.all().iter().map(|d| d.id).collect()).unwrap_or_default();
+        let shown = docs.as_ref().and_then(|d| d.shown()).map(|d| d.id);
+        let order: Vec<tabs::Entry> = {
+            let i = self.inner.borrow();
+            let Some(ws) = i.state.workspace(wid) else { return };
+            ws.tabs
+                .iter()
+                .map(|t| tabs::Entry::Term(t.id))
+                .chain(files.into_iter().map(tabs::Entry::File))
+                .collect()
+        };
+        let current = match shown {
+            Some(id) => tabs::Entry::File(id),
+            None => match self.inner.borrow().state.workspace(wid) {
+                Some(ws) => tabs::Entry::Term(ws.tab().id),
+                None => return,
+            },
+        };
+        let Some(at) = order.iter().position(|e| *e == current) else {
+            return;
+        };
+        let n = order.len() as isize;
+        match order[(at as isize + delta).rem_euclid(n) as usize] {
+            tabs::Entry::Term(tab) => self.report(self.select_tab(tab)),
+            tabs::Entry::File(id) => editor::show(self, wid, id, true),
         }
     }
 
@@ -1051,7 +1159,7 @@ impl App {
                 if let Some(wid) = wid {
                     self.rebuild_workspace(wid);
                     if self.inner.borrow().state.active == Some(wid) {
-                        self.focus_pane(p);
+                        self.refocus(wid, p);
                     }
                 }
                 self.refresh();
@@ -1120,6 +1228,10 @@ impl App {
         if self.stack.visible_child_name().as_deref() != Some(&wid.to_string()) {
             self.stack.set_visible_child_name(&wid.to_string());
         }
+        // A terminal takes the place of a shown file tab.
+        if let Some(panel) = self.file_panels.borrow().get(&wid) {
+            panel.docs.hide();
+        }
         // Show the pane's tab before focusing its terminal.
         if let Some(bar) = self.tab_bars.borrow().get(&wid) {
             bar.show_tab(tab);
@@ -1143,6 +1255,22 @@ impl App {
             }
         }
         self.inner.borrow_mut().notes.mark_pane_read(pane);
+        self.refresh();
+    }
+
+    /// Show workspace `wid` as it was left: its file tab if one is shown,
+    /// else its terminal `pane` with focus.
+    fn refocus(self: &Rc<Self>, wid: WorkspaceId, pane: PaneId) {
+        let doc = self.file_panels.borrow().get(&wid).and_then(|p| p.docs.shown());
+        let Some(doc) = doc else {
+            self.focus_pane(pane);
+            return;
+        };
+        let _ = self.inner.borrow_mut().state.focus(pane);
+        if let Some(bar) = self.tab_bars.borrow().get(&wid) {
+            bar.show(tabs::Entry::File(doc.id));
+        }
+        doc.focus();
         self.refresh();
     }
 
@@ -1205,18 +1333,27 @@ impl App {
         for f in frames.values() {
             pane::detach(f);
         }
-        self.tab_bars.borrow_mut().remove(&wid);
+        let before = self.tab_bars.borrow_mut().remove(&wid).and_then(|b| b.snapshot());
         while let Some(c) = page.first_child() {
             page.remove(&c);
         }
         let ids: Vec<TabId> = tabs.iter().map(|t| t.id).collect();
-        let (bar, tab_bar) = tabs::build_bar(self, wid, &ids);
+        let docs = self.file_panels.borrow().get(&wid).map(|p| p.docs.all()).unwrap_or_default();
+        let (bar, tab_bar) = tabs::build_bar(self, wid, &ids, &docs);
         for t in &tabs {
             let root = self.build_node(wid, t.id, &t.layout, &frames, &mut Vec::new());
-            tab_bar.stack().add_named(&root, Some(&t.id.to_string()));
+            tab_bar.stack().add_named(&root, Some(&tabs::Entry::Term(t.id).page()));
+        }
+        // Editors move to the new bar's stack, keeping their text and undo.
+        for doc in &docs {
+            if let Some(old) = doc.root.parent().and_downcast::<gtk4::Stack>() {
+                old.remove(&doc.root);
+            }
+            tab_bar.stack().add_named(&doc.root, Some(&tabs::Entry::File(doc.id).page()));
         }
         page.append(&bar);
         page.append(tab_bar.stack());
+        tab_bar.carry_over(before);
         self.tab_bars.borrow_mut().insert(wid, tab_bar);
         tabs::sync(self);
     }
@@ -1505,17 +1642,99 @@ impl App {
     }
 
     pub fn agent_event(self: &Rc<Self>, pane: PaneId, agent: &str, state: AgentState, info: crate::agents::HookInfo) -> Result<(), String> {
+        use pane::PendingAgentInput;
         let crate::agents::HookInfo {
             session,
             message,
             prompt,
             model,
+            event,
+            turn,
+            tool_use,
         } = info;
-        let worked = {
+        let state = event.map_or(state, HookEvent::state);
+        let (worked, announce, pending) = {
             let mut i = self.inner.borrow_mut();
             let p = i.panes.get_mut(&pane).ok_or(format!("no such pane: {pane}"))?;
+            let mut retired = None;
+            // Existing oxi versions send the session id without the event name.
+            let terminal_hook = matches!(agent, "claude" | "codex" | "agy") && (event.is_some() || session.is_some());
+            if terminal_hook {
+                let Some(group) = p.foreground_job() else { return Ok(()) };
+                let owner = crate::meta::agent_at_pid(group);
+                if owner != Some(agent) {
+                    return Ok(());
+                }
+                (_, retired) = p.reconcile_agent();
+                if p.terminal_agent.is_some()
+                    && session
+                        .as_ref()
+                        .zip(p.agent_session.as_ref())
+                        .is_some_and(|(s, (_, active))| s != active)
+                {
+                    let legacy_restart =
+                        event.is_none() && state == AgentState::Running && matches!(p.agent, Some((_, AgentState::Ended, _)));
+                    if event != Some(HookEvent::Start) && !legacy_restart {
+                        return Ok(());
+                    }
+                    p.agent = None;
+                    p.agent_since = None;
+                    p.terminal_agent = None;
+                    p.clear_agent_info();
+                    retired = p.agent_input_notice.take().or(retired);
+                }
+                let mut origin = p.terminal_agent.take().unwrap_or_else(|| pane::TerminalAgent {
+                    group,
+                    ..Default::default()
+                });
+                let previous = p.agent.as_ref().map(|(_, state, _)| *state);
+                let accepted = event.is_none_or(|event| origin.accepts(event, previous, turn.as_deref(), tool_use.as_deref()));
+                if accepted {
+                    match event {
+                        Some(HookEvent::Start) => origin.turn = None,
+                        Some(HookEvent::Prompt) => origin.turn = turn,
+                        _ if turn.is_some() => origin.turn = turn,
+                        _ => {}
+                    }
+                }
+                p.terminal_agent = Some(origin);
+                if !accepted {
+                    if let Some(id) = retired {
+                        i.notes.mark_read(id);
+                        drop(i);
+                        self.refresh();
+                    }
+                    return Ok(());
+                }
+            }
+            let previous = p.agent.as_ref().filter(|(a, _, _)| a == agent);
+            let previous_state = previous.map(|(_, state, _)| *state);
+            let repeated_input = previous.is_some_and(|(_, state, old_message)| {
+                if *state != AgentState::Waiting {
+                    return false;
+                }
+                let old_tool = p.terminal_agent.as_ref().and_then(|a| a.input_tool.as_ref());
+                match (old_tool, tool_use.as_ref()) {
+                    (Some(old), Some(new)) => old == new,
+                    (Some(_), None) => true, // e.g. Claude's delayed permission reminder
+                    _ => old_message == &message,
+                }
+            });
+            let confirms_input = event == Some(HookEvent::Input) && p.pending_agent_input.is_some();
+            if repeated_input && state == AgentState::Waiting && !confirms_input {
+                return Ok(());
+            }
+            let announce = event.map_or_else(|| state.notifies(), HookEvent::notifies)
+                && !(state == AgentState::Idle && previous_state == Some(AgentState::Idle));
+            let retired = p.agent_input_notice.take().or(retired);
+            if let Some(origin) = p.terminal_agent.as_mut() {
+                if !repeated_input || !confirms_input {
+                    origin.input_tool = (state == AgentState::Waiting).then_some(tool_use).flatten();
+                }
+            }
             if p.agent_id().is_none() && state != AgentState::Ended {
                 p.agent_started();
+                activity::agent_started(agent);
             }
             // Time the turn: from the first Running report to the next stop.
             let worked = match state {
@@ -1530,6 +1749,12 @@ impl App {
             };
             p.agent = Some((agent.to_string(), state, message.clone()));
             p.agent_activity = Some(std::time::Instant::now());
+            let pending = match event {
+                Some(HookEvent::ProvisionalInput) => p.agent_activity.map(PendingAgentInput::GracePeriod),
+                Some(HookEvent::AutoReview) => Some(PendingAgentInput::AutoReview),
+                _ => None,
+            };
+            p.pending_agent_input = pending;
             if let Some(line) = prompt.as_deref().and_then(crate::agent_info::prompt_line) {
                 if p.agent_prompt.as_ref() != Some(&line) {
                     p.agent_prompt = Some(line);
@@ -1545,26 +1770,39 @@ impl App {
             if let Some(s) = session {
                 p.agent_session = Some((agent.to_string(), s));
             }
-            worked
+            if let Some(id) = retired {
+                i.notes.mark_read(id);
+            }
+            (worked, announce, pending)
         };
+        if let Some(took) = worked {
+            activity::worked(took);
+        }
         // A finished turn usually changed files: update the explorer's git letters.
         if matches!(state, AgentState::Idle | AgentState::Ended) {
             if let Some(panel) = self.file_panel_of_pane(pane) {
                 panel.refresh_git_if_shown();
             }
         }
-        if state.notifies() {
-            let name = crate::agents::display_name(agent);
-            let (title, kind) = match state {
-                AgentState::Waiting => (format!("{name} needs input"), Kind::AgentInput),
-                _ => (format!("{name} finished"), Kind::AgentDone),
-            };
+        if let Some(pending) = pending {
+            if let PendingAgentInput::GracePeriod(_) = pending {
+                let weak = self.weak();
+                glib::timeout_add_local_once(std::time::Duration::from_secs(2), move || {
+                    if let Some(app) = weak.upgrade() {
+                        app.confirm_agent_input(pane, pending);
+                    }
+                });
+            }
+            self.refresh();
+        } else if announce && state == AgentState::Waiting {
+            self.announce_agent_input(pane, agent, message.as_deref());
+        } else if announce {
             self.notify_with(
                 Some(pane),
-                &title,
+                &format!("{} finished", crate::agents::display_name(agent)),
                 message.as_deref().unwrap_or(""),
                 &format!("agent:{agent}"),
-                kind,
+                Kind::AgentDone,
                 worked.filter(|d| d.as_secs() >= 1).map(blocks::fmt_duration),
                 None,
             );
@@ -1573,6 +1811,55 @@ impl App {
         }
         self.schedule_save();
         Ok(())
+    }
+
+    fn confirm_agent_input(self: &Rc<Self>, pane: PaneId, pending: pane::PendingAgentInput) -> bool {
+        let (agent, message) = {
+            let mut inner = self.inner.borrow_mut();
+            let Some(p) = inner.panes.get_mut(&pane) else { return false };
+            if p.pending_agent_input != Some(pending)
+                || !p
+                    .terminal_agent
+                    .as_ref()
+                    .is_some_and(|origin| p.foreground_job() == Some(origin.group))
+            {
+                return false;
+            }
+            let Some((agent, AgentState::Waiting, message)) = &p.agent else {
+                return false;
+            };
+            p.pending_agent_input = None;
+            (agent.clone(), message.clone())
+        };
+        self.announce_agent_input(pane, &agent, message.as_deref());
+        true
+    }
+
+    fn announce_agent_input(self: &Rc<Self>, pane: PaneId, agent: &str, message: Option<&str>) {
+        let id = self.notify_kind(
+            Some(pane),
+            &format!("{} needs input", crate::agents::display_name(agent)),
+            message.unwrap_or(""),
+            &format!("agent:{agent}"),
+            Kind::AgentInput,
+        );
+        if let Some(p) = self.inner.borrow_mut().panes.get_mut(&pane) {
+            p.agent_input_notice = Some(id);
+        }
+    }
+
+    fn reconcile_terminal_agents(&self) -> bool {
+        let mut i = self.inner.borrow_mut();
+        let Inner { panes, notes, .. } = &mut *i;
+        let mut changed = false;
+        for pane in panes.values_mut() {
+            let (updated, retired) = pane.reconcile_agent();
+            changed |= updated;
+            if let Some(id) = retired {
+                notes.mark_read(id);
+            }
+        }
+        changed
     }
 
     // ---- chrome -------------------------------------------------------------
@@ -1625,10 +1912,10 @@ impl App {
         };
         let mut activity = island::Activity::None;
         for p in ws.panes().iter().filter_map(|id| i.panes.get(id)) {
-            let a = match &p.agent {
-                Some((_, AgentState::Waiting, _)) => island::Activity::Waiting,
-                Some((_, AgentState::Running, _)) => island::Activity::Working,
-                Some((_, AgentState::Idle, _)) => island::Activity::Present,
+            let a = match p.agent_state() {
+                Some(AgentState::Waiting) => island::Activity::Waiting,
+                Some(AgentState::Running) => island::Activity::Working,
+                Some(AgentState::Idle) => island::Activity::Present,
                 _ if p.fg_agent.is_some() => island::Activity::Present,
                 _ => island::Activity::None,
             };
@@ -1853,7 +2140,21 @@ impl App {
         ctl.connect_key_pressed(move |_, key, _, state| {
             let Some(a) = w.upgrade() else { return glib::Propagation::Proceed };
             let mods = state & gtk4::accelerator_get_default_mod_mask();
-            if mods == primary_mask() && key.to_lower() == gdk::Key::s && project_files::save_focused(&a) {
+            // Settings has the window: its own keys, then only the Settings
+            // shortcut (which closes it); everything else goes to its widgets.
+            if settings::is_open(&a) {
+                if settings::handle_key(&a, key, mods) {
+                    return glib::Propagation::Stop;
+                }
+                let key = if key == gdk::Key::ISO_Left_Tab { gdk::Key::Tab } else { key };
+                let action = a.inner.borrow().keymap.get(&(key.to_lower().into_glib(), mods)).cloned();
+                if action.as_deref() == Some("settings") {
+                    settings::close(&a);
+                    return glib::Propagation::Stop;
+                }
+                return glib::Propagation::Proceed;
+            }
+            if mods == primary_mask() && key.to_lower() == gdk::Key::s && editor::save_focused(&a) {
                 return glib::Propagation::Stop;
             }
             // Shift+Tab arrives as ISO_Left_Tab; shortcuts name it Tab.
@@ -2024,6 +2325,7 @@ impl App {
                 if let Some(p) = self.inner.borrow().panes.get(&pane) {
                     p.send_input(cmd.as_bytes());
                 }
+                activity::resumed();
                 self.focus_pane(pane);
             }
             None => self.toast("No resumable agent session recorded for this pane"),
@@ -2072,6 +2374,7 @@ impl App {
                 let cwd = focused.and_then(|p| self.inner.borrow().panes.get(&p).and_then(|p| p.cwd.clone()));
                 self.report(self.new_workspace(None, cwd).map(|_| ()));
             }
+            "open-folder" => sidebar::choose_folder(self),
             "close-workspace" => {
                 if let Some(w) = self.inner.borrow().state.active {
                     let _ = self.close_workspace(w, false, true);
@@ -2098,6 +2401,11 @@ impl App {
             "new-tab" => self.report(self.new_tab(None, None).map(|_| ())),
             "next-tab" => self.cycle_tab(1),
             "prev-tab" => self.cycle_tab(-1),
+            "close-pane" if editor::shown(self).is_some() => {
+                if let Some((wid, doc)) = editor::shown(self) {
+                    editor::close(self, wid, doc.id);
+                }
+            }
             "close-pane" => {
                 if let Some(p) = focused {
                     self.report(self.close_pane(p, false, true));
@@ -2108,15 +2416,15 @@ impl App {
             "focus-up" => self.focus_direction(Direction::Up),
             "focus-down" => self.focus_direction(Direction::Down),
             "copy" => {
-                if !project_files::copy_text(self) {
+                if !editor::copy_text(self) {
                     if let Some((t, _)) = term {
                         t.copy_clipboard_format(vte4::Format::Text);
                     }
                 }
             }
             "paste" => {
-                if project_files::has_focus(self) {
-                    project_files::paste_text(self);
+                // In an editor tab, paste there; in the explorer, nowhere.
+                if editor::paste_text(self) || editor::has_focus(self) || project_files::has_focus(self) {
                 } else {
                     if let Some((t, _)) = term {
                         t.paste_clipboard();
@@ -2160,6 +2468,7 @@ impl App {
                 }
                 self.apply_terminal_style();
             }
+            "settings" if settings::is_open(self) => settings::close(self),
             "settings" => settings::show(self, None),
             "command-history" => dialogs::command_history(self),
             "show-shortcuts" => dialogs::shortcuts_help(self),

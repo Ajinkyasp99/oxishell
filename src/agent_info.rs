@@ -73,6 +73,7 @@ pub fn short_agent(agent: &str) -> String {
         "claude" => "Claude",
         "codex" => "Codex",
         "gemini" => "Gemini",
+        "agy" => "Antigravity",
         "qoder" => "Qoder",
         "opencode" => "OpenCode",
         "cursor" => "Cursor",
@@ -196,6 +197,7 @@ mod tests {
         assert_eq!(short_agent("claude"), "Claude");
         assert_eq!(short_agent("codex"), "Codex");
         assert_eq!(short_agent("gemini"), "Gemini");
+        assert_eq!(short_agent("agy"), "Antigravity");
         assert_eq!(short_agent("qoder"), "Qoder");
         assert_eq!(short_agent("opencode"), "OpenCode");
         assert_eq!(short_agent("cursor"), "Cursor");

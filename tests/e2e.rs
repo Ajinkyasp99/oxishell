@@ -95,6 +95,64 @@ impl Env {
         )
     }
 
+    fn start_agent_fixture(&self, pane: u64, agent: &str) {
+        let bin = self.root.join(agent);
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let ready = format!("fixture started {nonce}");
+        std::fs::write(
+            &bin,
+            format!("#!/bin/bash\nprintf '%s\\n' '{ready}'\nwhile read -r line && [[ $line == bell ]]; do printf '\\a'; done\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        self.ok("pane.send", json!({"pane": pane, "text": format!("{}\r", bin.display())}));
+        self.wait_text(pane, &format!("\n{ready}"));
+    }
+
+    fn hook_stdout(&self, command: &str, pane: Option<u64>, payload: Value) -> String {
+        use std::io::Write;
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", command])
+            .env("OXISHELL_SOCKET", &self.socket)
+            .env("CODEX_HOME", self.root.join("home/custom-codex"))
+            .env_remove("OXISHELL_PANE_ID")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(pane) = pane {
+            cmd.env("OXISHELL_PANE_ID", pane.to_string());
+        }
+        let mut child = cmd.spawn().unwrap();
+        // Outside oxishell the hook can exit before reading stdin.
+        let _ = child.stdin.take().unwrap().write_all(payload.to_string().as_bytes());
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    fn hook(&self, command: &str, pane: Option<u64>, payload: Value) {
+        let stdout = self.hook_stdout(command, pane, payload);
+        assert!(stdout.is_empty(), "unexpected stdout: {stdout:?}");
+    }
+
+    fn wait_notifications(&self, count: usize) -> Value {
+        let start = Instant::now();
+        loop {
+            let notes = self.ok("notification.list", json!({}));
+            if notes.as_array().unwrap().len() >= count {
+                return notes;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(8),
+                "waiting for {count} notifications: {notes}"
+            );
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
+
     fn read(&self, pane: u64) -> String {
         self.ok("pane.read", json!({"pane": pane, "lines": 500}))["text"]
             .as_str()
@@ -277,28 +335,13 @@ fn terminal_workspaces_splits_notifications_and_restore() {
     // --- Phases 7/8: notifications and agent events via the real CLI.
     let (ok, out) = e.cli(&["notify", "-t", "Build done", "-b", "all green"], Some(p4));
     assert!(ok, "{out}");
-    let mut sh = Command::new(env!("CARGO_BIN_EXE_oxi"))
-        .args(["agent-event", "--agent", "claude", "--state", "waiting", "--stdin-json"])
-        .env("OXISHELL_SOCKET", &e.socket)
-        .env("OXISHELL_PANE_ID", p4.to_string())
-        .stdin(Stdio::piped())
-        .spawn()
-        .unwrap();
-    use std::io::Write;
-    sh.stdin
-        .take()
-        .unwrap()
-        .write_all(br#"{"session_id":"sess-42","message":"Claude needs your permission"}"#)
-        .unwrap();
-    assert!(sh.wait().unwrap().success());
+    let (ok, out) = e.cli(
+        &["agent-event", "--agent", "claude", "--state", "waiting", "--message", "Permission"],
+        Some(p4),
+    );
+    assert!(ok, "{out}");
     let (ok, _) = e.cli(
-        &[
-            "agent-event",
-            "--agent",
-            "codex",
-            "--codex-json",
-            r#"{"type":"agent-turn-complete","last-assistant-message":"done"}"#,
-        ],
+        &["agent-event", "--agent", "codex", "--state", "idle", "--message", "done"],
         Some(p1),
     );
     assert!(ok);
@@ -497,27 +540,13 @@ fn codex_hooks_install_lifecycle_and_uninstall() {
 
     let app = e.start();
     let pane = first_pane(&e);
+    e.start_agent_fixture(pane, "codex");
+    e.ok("workspace.create", json!({"name": "Other workspace"}));
     let send = |event: &str, extra: Value, inside: bool| {
         let command = doc["hooks"][event][0]["hooks"][0]["command"].as_str().unwrap();
-        let mut payload = json!({"session_id": "codex-session-42", "hook_event_name": event});
+        let mut payload = json!({"session_id": "codex-session-42", "hook_event_name": event, "turn_id": "turn-1"});
         payload.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
-        let mut cmd = Command::new("/bin/sh");
-        cmd.args(["-c", command])
-            .env("OXISHELL_SOCKET", &e.socket)
-            .env_remove("OXISHELL_PANE_ID")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        if inside {
-            cmd.env("OXISHELL_PANE_ID", pane.to_string());
-        }
-        let mut child = cmd.spawn().unwrap();
-        use std::io::Write;
-        // Outside oxishell the hook can exit before reading stdin.
-        let _ = child.stdin.take().unwrap().write_all(payload.to_string().as_bytes());
-        let out = child.wait_with_output().unwrap();
-        assert!(out.status.success(), "{out:?}");
-        assert!(out.stdout.is_empty() && out.stderr.is_empty(), "{out:?}");
+        e.hook(command, inside.then_some(pane), payload);
     };
     let assert_state = |state: &str| {
         let info = e.panes().into_iter().find(|p| p["id"] == pane).unwrap();
@@ -525,30 +554,46 @@ fn codex_hooks_install_lifecycle_and_uninstall() {
         assert_eq!(info["agent"]["state"], state);
     };
 
+    send("SessionStart", json!({"source": "startup"}), true);
+    assert_state("idle");
     send("UserPromptSubmit", json!({}), true);
     assert_state("running");
     assert!(e.ok("notification.list", json!({})).as_array().unwrap().is_empty());
     send(
         "PermissionRequest",
-        json!({"tool_name": "Bash", "tool_input": {"description": "Allow this command?"}}),
+        json!({"tool_name": "Bash", "tool_use_id": "bash-1", "tool_input": {"description": "Allow this command?"}}),
         true,
     );
+    assert_state("running");
+    assert_eq!(e.ok("notification.list", json!({})), json!([]));
+    let notes = e.wait_notifications(1);
     assert_state("waiting");
-    let notes = e.ok("notification.list", json!({}));
     assert_eq!(notes[0]["title"], "Codex needs input");
     assert_eq!(notes[0]["body"], "Allow this command?");
-    send("PostToolUse", json!({"tool_name": "Bash"}), true);
+    assert_eq!(notes[0]["read"], false);
+    send("PermissionRequest", json!({"tool_name": "Bash", "tool_use_id": "bash-1"}), true);
+    send("PostToolUse", json!({"tool_name": "Bash", "tool_use_id": "other-tool"}), true);
+    send("PreModelRequest", json!({"agent_id": "subagent-1"}), true);
+    assert_state("waiting");
+    assert_eq!(e.ok("notification.list", json!({})).as_array().unwrap().len(), 1);
+    send("PostToolUse", json!({"tool_name": "Bash", "tool_use_id": "bash-1"}), true);
+    assert_state("running");
+    assert_eq!(e.ok("notification.list", json!({}))[0]["read"], true);
+    send("PreToolUse", json!({"tool_name": "Bash"}), true);
     assert_state("running");
     send(
         "PreToolUse",
         json!({"tool_name": "request_user_input", "tool_input": {"questions": [{"question": "Which option?"}]}}),
         true,
     );
+    assert_eq!(e.wait_notifications(2)[1]["body"], "Which option?");
     assert_state("waiting");
-    assert_eq!(e.ok("notification.list", json!({}))[1]["body"], "Which option?");
     send("PreModelRequest", json!({}), true);
     assert_state("running");
     send("Stop", json!({"last_assistant_message": "Implemented the change"}), true);
+    send("PostToolUse", json!({"tool_name": "Bash"}), true);
+    send("PreModelRequest", json!({}), true);
+    send("Stop", json!({"last_assistant_message": "Duplicate completion"}), true);
     assert_state("idle");
     let notes = e.ok("notification.list", json!({}));
     assert_eq!(notes.as_array().unwrap().len(), 3);
@@ -562,6 +607,41 @@ fn codex_hooks_install_lifecycle_and_uninstall() {
     send("SessionEnd", json!({}), true);
     assert_state("ended");
     assert_eq!(e.ok("notification.list", json!({})).as_array().unwrap().len(), 3);
+
+    // Codex can disconnect without SessionEnd. The shell regains the PTY even
+    // though the detached thread can still emit hooks with the old pane id.
+    send("UserPromptSubmit", json!({"turn_id": "turn-2"}), true);
+    send("PermissionRequest", json!({"turn_id": "turn-2", "tool_name": "Bash"}), true);
+    e.wait_notifications(4);
+    assert_state("waiting");
+    e.ok("pane.send", json!({"pane": pane, "text": "\r"}));
+    wait_field(&e, pane, "agent", &Value::Null);
+    wait_field(&e, pane, "detected_agent", &Value::Null);
+    send("PermissionRequest", json!({"turn_id": "turn-2"}), true);
+    send("Stop", json!({"turn_id": "turn-2"}), true);
+    e.ok(
+        "agent.event",
+        json!({"pane": pane, "agent": "codex", "session": "codex-session-42", "state": "waiting"}),
+    );
+    assert_eq!(e.panes().into_iter().find(|p| p["id"] == pane).unwrap()["agent"], Value::Null);
+    let notes = e.ok("notification.list", json!({}));
+    assert_eq!(notes.as_array().unwrap().len(), 4);
+    assert_eq!(notes[3]["read"], true);
+
+    e.start_agent_fixture(pane, "codex");
+    let (ok, out) = e.cli(
+        &[
+            "agent-event",
+            "--agent",
+            "codex",
+            "--codex-json",
+            r#"{"type":"agent-turn-complete","thread-id":"codex-session-42","last-assistant-message":"Legacy completion"}"#,
+        ],
+        Some(pane),
+    );
+    assert!(ok && out.is_empty());
+    assert_state("idle");
+    assert_eq!(e.ok("notification.list", json!({}))[4]["body"], "Legacy completion");
     e.stop(app);
     let saved: Value = serde_json::from_str(&std::fs::read_to_string(e.root.join("state/oxishell/session.json")).unwrap()).unwrap();
     assert_eq!(saved["panes"][pane.to_string()]["agent_session"], "codex-session-42");
@@ -574,6 +654,263 @@ fn codex_hooks_install_lifecycle_and_uninstall() {
     std::fs::write(&config, "{broken").unwrap();
     assert!(!manage("install").status.success());
     assert_eq!(std::fs::read_to_string(&config).unwrap(), "{broken");
+}
+
+#[test]
+fn codex_automatic_review_waits_for_a_terminal_prompt() {
+    if !have_display() {
+        return;
+    }
+    let e = Env::new("codexreview");
+    let codex = e.root.join("home/custom-codex");
+    let sessions = codex.join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let transcript = sessions.join("rollout-fixture.jsonl");
+    // A per-turn override wins over the configured default reviewer.
+    std::fs::write(codex.join("config.toml"), "approvals_reviewer = 'user'\n").unwrap();
+    std::fs::write(
+        &transcript,
+        concat!(
+            "{\"type\":\"turn_context\",\"payload\":{\"turn_id\":\"review-turn\",\"approvals_reviewer\":\"auto_review\"}}\n",
+            "{\"type\":\"turn_context\",\"payload\":{\"turn_id\":\"other-turn\",\"approvals_reviewer\":\"user\"}}\n"
+        ),
+    )
+    .unwrap();
+    let app = e.start();
+    let pane = first_pane(&e);
+    e.start_agent_fixture(pane, "codex");
+    e.ok("workspace.create", json!({"name": "Other workspace"}));
+    let command = format!(
+        "{} agent-event --agent codex --stdin-json",
+        oxishell::agents::shell_quote(env!("CARGO_BIN_EXE_oxi"))
+    );
+    let send = |event, tool| {
+        e.hook(
+            &command,
+            Some(pane),
+            json!({
+                "hook_event_name": event, "session_id": "test-session", "turn_id": "review-turn",
+                "transcript_path": transcript, "tool_name": "Bash", "tool_use_id": tool,
+                "tool_input": {"description": "Permission for the operation"}
+            }),
+        );
+    };
+
+    send("UserPromptSubmit", "");
+    send("PermissionRequest", "automatic");
+    // An automatic review can take longer than the grace period for a prompt.
+    std::thread::sleep(Duration::from_millis(2250));
+    assert_eq!(e.ok("notification.list", json!({})), json!([]));
+    assert_eq!(e.panes().iter().find(|p| p["id"] == pane).unwrap()["agent"]["state"], "running");
+    send("PostToolUse", "automatic");
+
+    // Codex's terminal bell marks a prompt routed to the user during auto-review.
+    send("PermissionRequest", "human-checkpoint");
+    e.ok("pane.send", json!({"pane": pane, "text": "bell\r"}));
+    let notes = e.wait_notifications(1);
+    assert_eq!(notes[0]["title"], "Codex needs input");
+    assert_eq!(notes[0]["body"], "Permission for the operation");
+    send("PostToolUse", "human-checkpoint");
+    assert_eq!(e.ok("notification.list", json!({}))[0]["read"], true);
+    e.stop(app);
+}
+
+#[test]
+fn claude_hooks_only_alert_for_input_and_completion() {
+    if !have_display() {
+        return;
+    }
+    let e = Env::new("claudeevents");
+    let app = e.start();
+    let pane = first_pane(&e);
+    e.start_agent_fixture(pane, "claude");
+    e.ok("workspace.create", json!({"name": "Other workspace"}));
+    let mut settings = json!({});
+    oxishell::agents::install_nested(&mut settings, "claude", env!("CARGO_BIN_EXE_oxi")).unwrap();
+    let send = |event: &str, extra: Value| {
+        let command = settings["hooks"][event][0]["hooks"][0]["command"].as_str().unwrap();
+        let mut payload = json!({"session_id": "claude-session-1", "hook_event_name": event});
+        payload.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        e.hook(command, Some(pane), payload);
+    };
+    let notes = || e.ok("notification.list", json!({})).as_array().unwrap().clone();
+    let state = || e.panes().into_iter().find(|p| p["id"] == pane).unwrap()["agent"]["state"].clone();
+
+    send("UserPromptSubmit", json!({}));
+    for kind in ["idle_prompt", "auth_success", "agent_completed", "plugin_notification"] {
+        send(
+            "Notification",
+            json!({"notification_type": kind, "message": "Skipped notification"}),
+        );
+    }
+    assert_eq!(state(), "running");
+    assert!(notes().is_empty());
+    send(
+        "Notification",
+        json!({"notification_type": "permission_prompt", "message": "Permission needed"}),
+    );
+    send(
+        "Notification",
+        json!({"notification_type": "permission_prompt", "message": "Permission needed"}),
+    );
+    assert_eq!(state(), "waiting");
+    assert_eq!(notes().len(), 1);
+    assert_eq!(notes()[0]["read"], false);
+    send("PostToolUseFailure", json!({"tool_name": "Bash"}));
+    assert_eq!(state(), "running");
+    assert_eq!(notes()[0]["read"], true);
+
+    send(
+        "PreToolUse",
+        json!({"tool_name": "AskUserQuestion", "tool_use_id": "blocked-question"}),
+    );
+    send("PostToolUseFailure", json!({"tool_use_id": "blocked-question"}));
+    assert_eq!(state(), "running");
+    assert_eq!(notes().len(), 1);
+
+    send(
+        "PreToolUse",
+        json!({"tool_name": "AskUserQuestion", "tool_use_id": "question-1",
+        "tool_input": {"questions": [{"question": "Which branch?"}]}}),
+    );
+    assert_eq!(e.wait_notifications(2)[1]["body"], "Which branch?");
+    assert_eq!(state(), "waiting");
+    send(
+        "Stop",
+        json!({"session_id": "another-session", "last_assistant_message": "Wrong session"}),
+    );
+    assert_eq!(state(), "waiting");
+    send("PostToolUse", json!({"tool_use_id": "question-1"}));
+    send("Stop", json!({"last_assistant_message": "Completed the task"}));
+    send("Notification", json!({"notification_type": "idle_prompt"}));
+    assert_eq!(state(), "idle");
+    assert_eq!(notes().len(), 3);
+    assert_eq!(notes()[2]["title"], "Claude Code finished");
+    assert_eq!(notes()[2]["body"], "Completed the task");
+
+    send("UserPromptSubmit", json!({}));
+    send("StopFailure", json!({"error": "rate_limit"}));
+    assert_eq!(notes().len(), 3);
+    e.stop(app);
+}
+
+#[test]
+fn agy_hooks_install_lifecycle_and_uninstall() {
+    if !have_display() {
+        return;
+    }
+    let e = Env::new("agy");
+    let config_dir = e.root.join("home/.gemini/config");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    let hooks_path = config_dir.join("hooks.json");
+    let original = json!({
+        "lint-checker": {
+            "PostToolUse": [{"matcher": "run_command", "hooks": [{"type": "command", "command": "./lint.sh"}]}]
+        }
+    });
+    std::fs::write(&hooks_path, serde_json::to_string_pretty(&original).unwrap()).unwrap();
+    let manage = |action: &str| {
+        Command::new(env!("CARGO_BIN_EXE_oxi"))
+            .args(["hooks", action, "agy"])
+            .env("HOME", e.root.join("home"))
+            .output()
+            .unwrap()
+    };
+    let installed = manage("install");
+    assert!(installed.status.success(), "{:?}", installed);
+    let report: Value = serde_json::from_slice(&installed.stdout).unwrap();
+    assert_eq!(report["installed"][0]["file"], hooks_path.to_string_lossy().as_ref());
+    assert!(hooks_path.with_extension("json.oxishell.bak").exists());
+    let text = std::fs::read_to_string(&hooks_path).unwrap();
+    assert!(manage("install").status.success());
+    assert_eq!(std::fs::read_to_string(&hooks_path).unwrap(), text);
+    let doc: Value = serde_json::from_str(&text).unwrap();
+
+    let app = e.start();
+    let pane = first_pane(&e);
+    e.start_agent_fixture(pane, "agy");
+    e.ok("workspace.create", json!({"name": "Other workspace"}));
+    let send = |event: &str, extra: Value, inside: bool| -> String {
+        let command = match event {
+            "PreToolUse" | "PostToolUse" => doc["oxishell"][event][0]["hooks"][0]["command"].as_str().unwrap(),
+            _ => doc["oxishell"][event][0]["command"].as_str().unwrap(),
+        };
+        let mut payload = json!({"conversationId": "agy-conv-1", "hookEventName": event, "executionId": "exec-1"});
+        payload.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        e.hook_stdout(command, inside.then_some(pane), payload)
+    };
+    let assert_state = |state: &str| {
+        let info = e.panes().into_iter().find(|p| p["id"] == pane).unwrap();
+        assert_eq!(info["agent"]["agent"], "agy");
+        assert_eq!(info["agent"]["state"], state);
+    };
+
+    assert_eq!(
+        send("SessionStart", json!({"modelName": "gemini-4-hydrogen-high"}), true).trim(),
+        "{}"
+    );
+    assert_state("idle");
+    assert_eq!(
+        send("PreInvocation", json!({"invocationNum": 0, "lastUserInput": "Fix tests"}), true).trim(),
+        "{}"
+    );
+    assert_state("running");
+    assert_eq!(
+        send(
+            "PreToolUse",
+            json!({"toolCall": {"id": "call-1", "name": "ask_question", "args": {"questions": [{"question": "Which option?"}]}}}),
+            true,
+        ),
+        ""
+    );
+    let notes = e.wait_notifications(1);
+    assert_state("waiting");
+    assert_eq!(notes[0]["title"], "Antigravity needs input");
+    assert_eq!(notes[0]["body"], "Which option?");
+    assert_eq!(
+        send("PostToolUse", json!({"toolCall": {"id": "call-1", "name": "ask_question"}}), true).trim(),
+        "{}"
+    );
+    assert_state("running");
+    assert_eq!(e.ok("notification.list", json!({}))[0]["read"], true);
+    // Subagent stop is ignored; parent stop notifies and emits {"decision":""}.
+    assert_eq!(
+        send(
+            "Stop",
+            json!({"parentConversationId": "agy-conv-1", "terminationReason": "NO_TOOL_CALL"}),
+            true
+        )
+        .trim(),
+        "{\"decision\":\"\"}"
+    );
+    assert_state("running");
+    assert_eq!(
+        send("Stop", json!({"terminationReason": "NO_TOOL_CALL"}), true).trim(),
+        "{\"decision\":\"\"}"
+    );
+    assert_state("idle");
+    let notes = e.ok("notification.list", json!({}));
+    assert_eq!(notes.as_array().unwrap().len(), 2);
+    assert_eq!(notes[1]["title"], "Antigravity finished");
+    // Outside oxishell: still emits valid JSON reply and skips IPC.
+    assert_eq!(send("PreInvocation", json!({"invocationNum": 0}), false).trim(), "{}");
+    assert_eq!(
+        send("Stop", json!({"terminationReason": "NO_TOOL_CALL"}), false).trim(),
+        "{\"decision\":\"\"}"
+    );
+    assert_state("idle");
+
+    e.stop(app);
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(e.root.join("state/oxishell/session.json")).unwrap()).unwrap();
+    assert_eq!(saved["panes"][pane.to_string()]["agent"], "agy");
+    assert_eq!(saved["panes"][pane.to_string()]["agent_session"], "agy-conv-1");
+
+    assert!(manage("uninstall").status.success());
+    let after: Value = serde_json::from_str(&std::fs::read_to_string(&hooks_path).unwrap()).unwrap();
+    assert_eq!(after, original);
+    std::fs::write(&hooks_path, "{broken").unwrap();
+    assert!(!manage("install").status.success());
+    assert_eq!(std::fs::read_to_string(&hooks_path).unwrap(), "{broken");
 }
 
 #[test]

@@ -7,8 +7,9 @@
 //!
 //! | Agent       | File                              | Events used                                       |
 //! |-------------|-----------------------------------|---------------------------------------------------|
-//! | Claude Code | ~/.claude/settings.json           | UserPromptSubmit, Notification, Stop, SessionEnd |
+//! | Claude Code | ~/.claude/settings.json           | UserPromptSubmit, Notification, tool hooks, Stop, ... |
 //! | Gemini CLI  | ~/.gemini/settings.json           | BeforeAgent, AfterAgent, SessionEnd               |
+//! | Antigravity | ~/.gemini/config/hooks.json       | SessionStart, PreInvocation, ask_question, Stop   |
 //! | Qoder CLI   | ~/.qoder/settings.json            | Stop, SessionEnd                                  |
 //! | Codex CLI   | ~/.codex/config.toml (`hooks`)    | UserPromptSubmit, PermissionRequest, Stop, ...     |
 //! | OpenCode    | ~/.config/opencode/plugins/*.js   | session.idle, session.status, permission.*        |
@@ -59,12 +60,13 @@ impl AgentState {
     }
 }
 
-pub const SUPPORTED: &[&str] = &["claude", "gemini", "qoder", "codex", "opencode"];
+pub const SUPPORTED: &[&str] = &["claude", "gemini", "agy", "qoder", "codex", "opencode"];
 
 fn display(agent: &str) -> &str {
     match agent {
         "claude" => "Claude Code",
         "gemini" => "Gemini CLI",
+        "agy" => "Antigravity",
         "qoder" => "Qoder CLI",
         "codex" => "Codex",
         "opencode" => "OpenCode",
@@ -80,14 +82,22 @@ pub fn display_name(agent: &str) -> String {
 fn nested_events(agent: &str) -> &'static [(&'static str, &'static str)] {
     match agent {
         "claude" => &[
+            ("SessionStart", "idle"),
             ("UserPromptSubmit", "running"),
             ("Notification", "waiting"),
+            ("PreToolUse", "waiting"),
+            ("PostToolUse", "running"),
+            ("PostToolUseFailure", "running"),
+            ("PermissionDenied", "running"),
+            ("ElicitationResult", "running"),
             ("Stop", "idle"),
+            ("StopFailure", "idle"),
             ("SessionEnd", "ended"),
         ],
         "gemini" => &[("BeforeAgent", "running"), ("AfterAgent", "idle"), ("SessionEnd", "ended")],
         "qoder" => &[("Stop", "idle"), ("SessionEnd", "ended")],
         "codex" => &[
+            ("SessionStart", "idle"),
             ("UserPromptSubmit", "running"),
             ("PreModelRequest", "running"),
             ("PermissionRequest", "waiting"),
@@ -108,6 +118,7 @@ fn settings_path(home: &Path, agent: &str) -> Option<PathBuf> {
             .unwrap_or_else(|| home.join(".claude"))
             .join("settings.json"),
         "gemini" => home.join(".gemini/settings.json"),
+        "agy" => home.join(".gemini/config/hooks.json"),
         "qoder" => std::env::var_os("QODER_CONFIG_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(".qoder"))
@@ -176,9 +187,15 @@ pub fn install_nested(settings: &mut Value, agent: &str, cli: &str) -> Result<()
             10
         };
         let mut group = json!({"hooks": [{"type": "command", "command": hook_command(cli, agent, state), "timeout": timeout}]});
-        if agent == "codex" && *event == "PreToolUse" {
-            // Only an explicit question means waiting; other tools are still work.
-            group["matcher"] = json!("^request_user_input$");
+        let matcher = match (agent, *event) {
+            ("claude" | "codex", "SessionStart") => Some("^(startup|resume|clear|fork)$"),
+            ("claude", "Notification") => Some("^(permission_prompt|elicitation_dialog|elicitation_url_dialog)$"),
+            ("claude", "PreToolUse") => Some("^AskUserQuestion$"),
+            ("codex", "PreToolUse") => Some("^request_user_input$"),
+            _ => None,
+        };
+        if let Some(matcher) = matcher {
+            group["matcher"] = json!(matcher);
         }
         groups.push(group);
     }
@@ -314,6 +331,71 @@ export const Oxishell = async ({{ $ }}) => {{
     )
 }
 
+fn agy_handler(cli: &str, state: &str) -> Value {
+    json!({"type": "command", "command": hook_command(cli, "agy", state), "timeout": 10})
+}
+
+/// Add our named hook (`"oxishell"`) to Antigravity's `hooks.json`,
+/// preserving any other named hooks.
+pub fn install_agy(hooks: &mut Value, cli: &str) -> Result<(), String> {
+    uninstall_agy(hooks);
+    let obj = hooks.as_object_mut().ok_or("hooks.json is not a JSON object")?;
+    if obj.contains_key("oxishell") {
+        return Err("hooks.json already defines an \"oxishell\" hook not created by oxishell".into());
+    }
+    obj.insert(
+        "oxishell".into(),
+        json!({
+            "SessionStart": [agy_handler(cli, "idle")],
+            "PreInvocation": [agy_handler(cli, "running")],
+            "PreToolUse": [{"matcher": "^ask_question$", "hooks": [agy_handler(cli, "waiting")]}],
+            "PostToolUse": [{"matcher": "^ask_question$", "hooks": [agy_handler(cli, "running")]}],
+            "Stop": [agy_handler(cli, "idle")],
+        }),
+    );
+    Ok(())
+}
+
+/// Remove every oxishell-tagged hook entry from Antigravity's `hooks.json`.
+pub fn uninstall_agy(hooks: &mut Value) {
+    let Some(obj) = hooks.as_object_mut() else {
+        return;
+    };
+    let is_ours = |h: &Value| h.get("command").and_then(Value::as_str).is_some_and(|c| c.contains(MARKER));
+    for named in obj.values_mut() {
+        let Some(events) = named.as_object_mut() else {
+            continue;
+        };
+        for (event, list) in events.iter_mut() {
+            let Some(items) = list.as_array_mut() else {
+                continue;
+            };
+            if matches!(event.as_str(), "PreToolUse" | "PostToolUse") {
+                for group in items.iter_mut() {
+                    if let Some(handlers) = group.get_mut("hooks").and_then(Value::as_array_mut) {
+                        handlers.retain(|h| !is_ours(h));
+                    }
+                }
+                items.retain(|g| g.get("hooks").and_then(Value::as_array).is_none_or(|l| !l.is_empty()));
+            } else {
+                items.retain(|h| !is_ours(h));
+            }
+        }
+        events.retain(|_, v| v.as_array().is_none_or(|a| !a.is_empty()));
+    }
+    obj.retain(|_, v| v.as_object().is_none_or(|m| !m.is_empty()));
+}
+
+/// Stdout JSON expected by Antigravity hooks (`hooks.json`).
+/// `PreToolUse` omits stdout so user permission prompts are never overridden.
+pub fn agy_hook_reply(v: Option<&Value>) -> Option<&'static str> {
+    match v.and_then(|v| v.get("hookEventName")).and_then(Value::as_str)? {
+        "Stop" => Some("{\"decision\":\"\"}"),
+        "SessionStart" | "PreInvocation" | "PostInvocation" | "PostToolUse" => Some("{}"),
+        _ => None,
+    }
+}
+
 /// Install hooks for `agent`. Returns the file written.
 pub fn install(agent: &str, home: &Path, cli: &str) -> Result<PathBuf, String> {
     let path = settings_path(home, agent).ok_or_else(|| format!("unsupported agent {agent:?}; supported: {}", SUPPORTED.join(", ")))?;
@@ -324,6 +406,14 @@ pub fn install(agent: &str, home: &Path, cli: &str) -> Result<PathBuf, String> {
     };
     let text = match agent {
         "codex" => install_codex(existing.as_deref().unwrap_or(""), cli)?,
+        "agy" => {
+            let mut v: Value = match &existing {
+                Some(t) if !t.trim().is_empty() => serde_json::from_str(t).map_err(|e| format!("{}: {e}", path.display()))?,
+                _ => json!({}),
+            };
+            install_agy(&mut v, cli)?;
+            serde_json::to_string_pretty(&v).unwrap() + "\n"
+        }
         // The whole file is ours: replace it only when it is (marker), never a
         // user's own plugin of the same name. No backup is needed either way.
         "opencode" => match &existing {
@@ -374,6 +464,12 @@ pub fn uninstall(agent: &str, home: &Path) -> Result<PathBuf, String> {
             }
         }
         "codex" => crate::paths::write_atomic(&path, uninstall_codex(&text)?.as_bytes(), 0o600).map_err(|e| e.to_string())?,
+        "agy" => {
+            let mut v: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+            uninstall_agy(&mut v);
+            crate::paths::write_atomic(&path, (serde_json::to_string_pretty(&v).unwrap() + "\n").as_bytes(), 0o600)
+                .map_err(|e| e.to_string())?;
+        }
         _ => {
             let mut v: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
             uninstall_nested(&mut v);
@@ -394,32 +490,171 @@ pub struct HookInfo {
     pub prompt: Option<String>,
     /// Model id or display name, when the agent reports one.
     pub model: Option<String>,
+    pub event: Option<HookEvent>,
+    pub turn: Option<String>,
+    pub tool_use: Option<String>,
+}
+
+/// Lifecycle meaning of a Codex or Claude hook, distinct from the state shown
+/// in the pane. Starting and interrupting a session are silent transitions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HookEvent {
+    Start,
+    Prompt,
+    ModelRequest,
+    ToolResult,
+    Input,
+    /// A hook ran before the agent displayed a permission or question prompt.
+    ProvisionalInput,
+    /// Codex is routing a permission request through automatic review.
+    AutoReview,
+    Complete,
+    Interrupt,
+    End,
+}
+
+impl HookEvent {
+    pub fn from_payload(agent: &str, v: &Value) -> Option<Self> {
+        if !matches!(agent, "codex" | "claude" | "agy") {
+            return None;
+        }
+        let field = |name| v.get(name).and_then(Value::as_str);
+        // Codex and Antigravity can run hooks on behalf of a subagent in the parent session.
+        if agent == "codex" && (v.get("subagent").is_some_and(|s| !s.is_null()) || field("agent_id").is_some_and(|s| !s.is_empty())) {
+            return None;
+        }
+        if agent == "agy" && field("parentConversationId").is_some_and(|s| !s.is_empty()) {
+            return None;
+        }
+        let event = field("hook_event_name").or_else(|| field("hookEventName"))?;
+        Some(match (agent, event) {
+            ("agy", "SessionStart") => Self::Start,
+            ("agy", "PreInvocation") => {
+                if v.get("invocationNum").and_then(Value::as_u64).unwrap_or(0) == 0 {
+                    Self::Prompt
+                } else {
+                    Self::ModelRequest
+                }
+            }
+            ("agy", "PreToolUse") if v.pointer("/toolCall/name").and_then(Value::as_str) == Some("ask_question") => Self::ProvisionalInput,
+            ("agy", "PostToolUse") if v.pointer("/toolCall/name").and_then(Value::as_str) == Some("ask_question") => Self::ToolResult,
+            ("agy", "Stop") => {
+                if field("terminationReason") == Some("USER_CANCELED") {
+                    Self::Interrupt
+                } else {
+                    Self::Complete
+                }
+            }
+            ("agy", _) => return None,
+            (_, "SessionStart") if field("source") != Some("compact") => Self::Start,
+            (_, "UserPromptSubmit") => Self::Prompt,
+            ("codex", "PreModelRequest") => Self::ModelRequest,
+            ("codex", "PermissionRequest") => Self::ProvisionalInput,
+            ("codex", "PreToolUse") if field("tool_name") == Some("request_user_input") => Self::ProvisionalInput,
+            ("claude", "PreToolUse") if field("tool_name") == Some("AskUserQuestion") => Self::ProvisionalInput,
+            ("claude", "Notification")
+                if matches!(
+                    field("notification_type"),
+                    Some("permission_prompt" | "elicitation_dialog" | "elicitation_url_dialog")
+                ) =>
+            {
+                Self::Input
+            }
+            (_, "PostToolUse") | ("claude", "PostToolUseFailure" | "PermissionDenied" | "ElicitationResult") => Self::ToolResult,
+            (_, "Stop") => Self::Complete,
+            ("claude", "StopFailure") | ("codex", "Interrupt") => Self::Interrupt,
+            (_, "SessionEnd") => Self::End,
+            _ => return None,
+        })
+    }
+
+    pub fn state(self) -> AgentState {
+        match self {
+            Self::Start | Self::Complete => AgentState::Idle,
+            Self::Prompt | Self::ModelRequest | Self::ToolResult => AgentState::Running,
+            Self::Input | Self::ProvisionalInput | Self::AutoReview => AgentState::Waiting,
+            Self::Interrupt | Self::End => AgentState::Ended,
+        }
+    }
+
+    pub fn notifies(self) -> bool {
+        matches!(self, Self::Input | Self::ProvisionalInput | Self::AutoReview | Self::Complete)
+    }
+}
+
+/// A resumed or overridden turn can use a different reviewer than config.toml.
+/// Look only at the matching turn's metadata in a bounded local rollout tail.
+pub fn codex_uses_auto_review(hook: &Value, root: &Path) -> bool {
+    let auto_review = |reviewer: &str| matches!(reviewer, "auto_review" | "guardian_subagent");
+    let turn_review = || {
+        let turn = hook["turn_id"].as_str()?;
+        let sessions = root.join("sessions").canonicalize().ok()?;
+        let path = Path::new(hook["transcript_path"].as_str()?).canonicalize().ok()?;
+        if !path.starts_with(sessions) || !path.is_file() || path.extension().is_none_or(|ext| ext != "jsonl") {
+            return None;
+        }
+        let (truncated, bytes) = crate::usage::read_rollout_tail(&path)?;
+        const CONTEXT: &[u8] = b"\"turn_context\"";
+        bytes
+            .split_inclusive(|b| *b == b'\n')
+            .skip(usize::from(truncated))
+            .filter_map(|line| {
+                if !line.ends_with(b"\n") || !line.windows(CONTEXT.len()).any(|w| w == CONTEXT) {
+                    return None;
+                }
+                let entry: Value = serde_json::from_slice(line).ok()?;
+                let payload = &entry["payload"];
+                if entry["type"] != "turn_context" || payload["turn_id"].as_str() != Some(turn) {
+                    return None;
+                }
+                payload["approvals_reviewer"].as_str().map(auto_review)
+            })
+            .last()
+    };
+    turn_review().unwrap_or_else(|| {
+        std::fs::read_to_string(root.join("config.toml"))
+            .ok()
+            .and_then(|text| toml::from_str::<toml::Table>(&text).ok())
+            .and_then(|config| config.get("approvals_reviewer").and_then(toml::Value::as_str).map(auto_review))
+            .unwrap_or(false)
+    })
 }
 
 /// Extract session id, message, prompt and model from a hook's stdin payload.
 pub fn parse_hook_payload(agent: &str, v: &Value) -> HookInfo {
     let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
-    let session = s("session_id").or_else(|| s("sessionId")).or_else(|| s("thread-id"));
+    let session = s("session_id")
+        .or_else(|| s("sessionId"))
+        .or_else(|| s("thread-id"))
+        .or_else(|| s("conversationId"));
+    let question = || {
+        v.pointer("/tool_input/questions/0/question")
+            .or_else(|| v.pointer("/toolCall/args/questions/0/question"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    };
     let message = match agent {
-        "codex" => s("last_assistant_message")
+        "codex" | "claude" => s("last_assistant_message")
             .or_else(|| s("last-assistant-message"))
             .or_else(|| s("message"))
             .or_else(|| v.pointer("/tool_input/description").and_then(Value::as_str).map(str::to_string))
-            .or_else(|| {
-                v.pointer("/tool_input/questions/0/question")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            }),
+            .or_else(question),
+        "agy" => question().or_else(|| s("error").filter(|e| !e.is_empty())).or_else(|| s("message")),
         _ => s("message"),
     };
     let model = s("model")
+        .or_else(|| s("modelName"))
         .or_else(|| v.pointer("/model/display_name").and_then(Value::as_str).map(str::to_string))
         .or_else(|| v.pointer("/model/id").and_then(Value::as_str).map(str::to_string));
     HookInfo {
         session,
         message,
-        prompt: s("prompt"),
+        prompt: s("prompt").or_else(|| s("lastUserInput")),
         model,
+        event: HookEvent::from_payload(agent, v),
+        turn: s("turn_id").or_else(|| s("turn-id")).or_else(|| s("executionId")),
+        tool_use: s("tool_use_id").or_else(|| v.pointer("/toolCall/id").and_then(Value::as_str).map(str::to_string)),
     }
 }
 
@@ -432,6 +667,7 @@ pub fn resume_command(agent: &str, session: &str) -> Option<String> {
         "claude" => format!("claude --resume {session}"),
         "codex" => format!("codex resume {session}"),
         "gemini" => format!("gemini --resume {session}"),
+        "agy" => format!("agy --resume {session}"),
         "qoder" => format!("qodercli --resume {session}"),
         "opencode" => format!("opencode --session {session}"),
         _ => return None,
@@ -448,7 +684,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(home.join(".gemini")).unwrap();
         std::fs::create_dir_all(home.join(".config/opencode/plugins")).unwrap();
-        for agent in ["gemini", "opencode"] {
+        for agent in ["gemini", "agy", "opencode"] {
             assert!(!hooks_installed(&home, agent), "{agent}");
             install(agent, &home, "/usr/bin/oxi").unwrap();
             assert!(hooks_installed(&home, agent), "{agent}");
@@ -662,9 +898,110 @@ timeout = 20
         assert_eq!(h.session.as_deref(), Some("abc-1"));
         assert_eq!(h.message.as_deref(), Some("Claude needs your permission"));
         assert_eq!(resume_command("claude", "abc-1").unwrap(), "claude --resume abc-1");
+        assert_eq!(resume_command("agy", "abc-1").unwrap(), "agy --resume abc-1");
         assert_eq!(resume_command("claude", "x; rm -rf ~"), None);
         assert_eq!(resume_command("unknown", "abc"), None);
         assert_eq!(shell_quote("/usr/bin/oxi"), "/usr/bin/oxi");
         assert_eq!(shell_quote("/my dir/it's"), "'/my dir/it'\\''s'");
+    }
+
+    #[test]
+    fn agy_install_preserves_other_named_hooks_and_uninstalls_cleanly() {
+        let home = std::env::temp_dir().join(format!("oxishell-agy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let dir = home.join(".gemini/config");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("hooks.json");
+        let existing = json!({
+            "lint-checker": {
+                "PostToolUse": [{"matcher": "run_command", "hooks": [{"type": "command", "command": "./lint.sh"}]}]
+            }
+        });
+        std::fs::write(&path, serde_json::to_string_pretty(&existing).unwrap()).unwrap();
+
+        install("agy", &home, "/usr/bin/oxi").unwrap();
+        install("agy", &home, "/usr/bin/oxi").unwrap();
+        assert!(hooks_installed(&home, "agy"));
+        assert!(dir.join("hooks.json.oxishell.bak").exists());
+        let installed: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(installed["lint-checker"], existing["lint-checker"]);
+        assert!(installed["oxishell"]["SessionStart"][0]["command"]
+            .as_str()
+            .unwrap()
+            .contains("--agent agy"));
+        assert_eq!(installed["oxishell"]["PreToolUse"][0]["matcher"], "^ask_question$");
+
+        uninstall("agy", &home).unwrap();
+        assert!(!hooks_installed(&home, "agy"));
+        let after: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(after, existing);
+
+        // User's own "oxishell" entry without our marker is never overwritten.
+        std::fs::write(&path, r#"{"oxishell":{"Stop":[{"type":"command","command":"custom"}]}}"#).unwrap();
+        assert!(install("agy", &home, "/usr/bin/oxi").is_err());
+
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn agy_payloads_and_replies_cover_lifecycle_and_subagents() {
+        let start = json!({"hookEventName": "SessionStart", "conversationId": "conv-1", "modelName": "gemini-4-hydrogen-high"});
+        let h = parse_hook_payload("agy", &start);
+        assert_eq!(h.event, Some(HookEvent::Start));
+        assert_eq!(h.session.as_deref(), Some("conv-1"));
+        assert_eq!(h.model.as_deref(), Some("gemini-4-hydrogen-high"));
+        assert_eq!(agy_hook_reply(Some(&start)), Some("{}"));
+
+        let prompt = json!({
+            "hookEventName": "PreInvocation",
+            "invocationNum": 0,
+            "executionId": "exec-1",
+            "conversationId": "conv-1",
+            "lastUserInput": "fix tests\nmore"
+        });
+        let h = parse_hook_payload("agy", &prompt);
+        assert_eq!(h.event, Some(HookEvent::Prompt));
+        assert_eq!(h.turn.as_deref(), Some("exec-1"));
+        assert_eq!(h.prompt.as_deref(), Some("fix tests\nmore"));
+        assert_eq!(agy_hook_reply(Some(&prompt)), Some("{}"));
+
+        let followup = json!({"hookEventName": "PreInvocation", "invocationNum": 1, "executionId": "exec-1"});
+        assert_eq!(parse_hook_payload("agy", &followup).event, Some(HookEvent::ModelRequest));
+
+        let ask = json!({
+            "hookEventName": "PreToolUse",
+            "conversationId": "conv-1",
+            "executionId": "exec-1",
+            "toolCall": {"id": "call-1", "name": "ask_question", "args": {"questions": [{"question": "Which branch?"}]}}
+        });
+        let h = parse_hook_payload("agy", &ask);
+        assert_eq!(h.event, Some(HookEvent::ProvisionalInput));
+        assert_eq!(h.tool_use.as_deref(), Some("call-1"));
+        assert_eq!(h.message.as_deref(), Some("Which branch?"));
+        assert_eq!(agy_hook_reply(Some(&ask)), None);
+
+        let other_tool = json!({"hookEventName": "PreToolUse", "toolCall": {"id": "call-2", "name": "run_command"}});
+        assert_eq!(parse_hook_payload("agy", &other_tool).event, None);
+
+        let answered = json!({
+            "hookEventName": "PostToolUse",
+            "conversationId": "conv-1",
+            "executionId": "exec-1",
+            "toolCall": {"id": "call-1", "name": "ask_question"}
+        });
+        assert_eq!(parse_hook_payload("agy", &answered).event, Some(HookEvent::ToolResult));
+        assert_eq!(agy_hook_reply(Some(&answered)), Some("{}"));
+
+        let stop =
+            json!({"hookEventName": "Stop", "conversationId": "conv-1", "executionId": "exec-1", "terminationReason": "NO_TOOL_CALL"});
+        assert_eq!(parse_hook_payload("agy", &stop).event, Some(HookEvent::Complete));
+        assert_eq!(agy_hook_reply(Some(&stop)), Some("{\"decision\":\"\"}"));
+
+        let canceled =
+            json!({"hookEventName": "Stop", "conversationId": "conv-1", "executionId": "exec-1", "terminationReason": "USER_CANCELED"});
+        assert_eq!(parse_hook_payload("agy", &canceled).event, Some(HookEvent::Interrupt));
+
+        let subagent = json!({"hookEventName": "Stop", "conversationId": "sub-1", "parentConversationId": "conv-1"});
+        assert_eq!(parse_hook_payload("agy", &subagent).event, None);
     }
 }

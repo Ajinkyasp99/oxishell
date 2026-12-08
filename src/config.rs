@@ -19,6 +19,7 @@ pub struct Config {
     pub editor: Editor,
     pub updates: Updates,
     pub compose: Compose,
+    pub usage: UsageView,
     /// Action name -> GTK accelerator string (e.g. "<Ctrl><Shift>e").
     pub shortcuts: BTreeMap<String, String>,
     /// Custom project commands shown in the command palette.
@@ -122,6 +123,33 @@ pub struct Notifications {
     pub command_min_seconds: u64,
     /// Notify once when an agent's 5-hour or weekly limit passes 80% and 95%.
     pub usage_alerts: bool,
+}
+
+/// Agent usage in the status bar and its popover (Settings → Stats & usage).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct UsageView {
+    /// Show "Used 32% 41%" in the status bar while Claude Code or Codex runs.
+    pub status_bar: bool,
+    /// What the numbers count: "used" or "left" of each limit.
+    pub show: String,
+    /// The popover shows both limits under each agent, not just the 5-hour one.
+    pub detailed: bool,
+    /// Track each agent's limits (status bar, popover and limit alerts).
+    pub claude: bool,
+    pub codex: bool,
+}
+
+impl Default for UsageView {
+    fn default() -> Self {
+        Self {
+            status_bar: true,
+            show: "used".into(),
+            detailed: false,
+            claude: true,
+            codex: true,
+        }
+    }
 }
 
 /// Optional check for a newer release (the only network request oxishell can make).
@@ -262,9 +290,15 @@ impl Default for Notifications {
     }
 }
 
-/// Every bindable action with its default accelerator (Linux: Ctrl-based).
+/// Every bindable action with its default accelerator on this platform.
+/// Both tables exist on both platforms, so Settings can show either.
 #[cfg(not(target_os = "macos"))]
-pub const DEFAULT_SHORTCUTS: &[(&str, &str, &str)] = &[
+pub const DEFAULT_SHORTCUTS: &[(&str, &str, &str)] = DEFAULT_SHORTCUTS_LINUX;
+#[cfg(target_os = "macos")]
+pub const DEFAULT_SHORTCUTS: &[(&str, &str, &str)] = DEFAULT_SHORTCUTS_MACOS;
+
+/// Every bindable action with its default accelerator (Linux: Ctrl-based).
+pub const DEFAULT_SHORTCUTS_LINUX: &[(&str, &str, &str)] = &[
     ("new-workspace", "<Ctrl><Shift>n", "New workspace"),
     ("close-workspace", "<Ctrl><Shift>q", "Close workspace"),
     ("rename-workspace", "<Ctrl><Shift>r", "Rename workspace"),
@@ -296,12 +330,13 @@ pub const DEFAULT_SHORTCUTS: &[(&str, &str, &str)] = &[
     ("new-tab", "<Ctrl><Shift>t", "New tab"),
     ("next-tab", "<Ctrl>Tab", "Next tab"),
     ("prev-tab", "<Ctrl><Shift>Tab", "Previous tab"),
+    // Unbound: Ctrl+Shift+O, the usual key, is Split down.
+    ("open-folder", "", "Open folder as workspace"),
 ];
 
 /// Every bindable action with its default accelerator (macOS: Command-based,
 /// `<Meta>` in GTK, so Ctrl keys stay with the shell).
-#[cfg(target_os = "macos")]
-pub const DEFAULT_SHORTCUTS: &[(&str, &str, &str)] = &[
+pub const DEFAULT_SHORTCUTS_MACOS: &[(&str, &str, &str)] = &[
     ("new-workspace", "<Meta>t", "New workspace"),
     ("close-workspace", "<Meta><Shift>w", "Close workspace"),
     ("rename-workspace", "<Meta><Shift>r", "Rename workspace"),
@@ -333,6 +368,7 @@ pub const DEFAULT_SHORTCUTS: &[(&str, &str, &str)] = &[
     ("new-tab", "<Meta><Shift>t", "New tab"),
     ("next-tab", "<Ctrl>Tab", "Next tab"),
     ("prev-tab", "<Ctrl><Shift>Tab", "Previous tab"),
+    ("open-folder", "<Meta>o", "Open folder as workspace"),
 ];
 
 /// The primary modifier as shown in help texts: Ctrl, or ⌘ on macOS.
@@ -345,7 +381,10 @@ pub fn default_shortcut(action: &str) -> &'static str {
 
 /// `text (shortcut)` with the default shortcut of `action`, for tooltips.
 pub fn with_shortcut(text: &str, action: &str) -> String {
-    format!("{text} ({})", accel_label(default_shortcut(action)))
+    match default_shortcut(action) {
+        "" => text.to_string(),
+        accel => format!("{text} ({})", accel_label(accel)),
+    }
 }
 
 /// A GTK accelerator such as `<Ctrl><Shift>b` as people write it: `Ctrl+Shift+B`
@@ -354,7 +393,8 @@ pub fn accel_label(accel: &str) -> String {
     accel_label_for(accel, cfg!(target_os = "macos"))
 }
 
-fn accel_label_for(accel: &str, mac: bool) -> String {
+/// [`accel_label`] in Linux (`mac` false) or macOS style, on either platform.
+pub fn accel_label_for(accel: &str, mac: bool) -> String {
     let mut mods = Vec::new();
     let mut rest = accel;
     while let Some(after) = rest.strip_prefix('<') {
@@ -455,6 +495,9 @@ impl Config {
         }
         if !(0..=32).contains(&self.terminal.padding) {
             return Err("terminal.padding must be between 0 and 32".into());
+        }
+        if !["used", "left"].contains(&self.usage.show.as_str()) {
+            return Err(format!("usage.show must be used or left (got {:?})", self.usage.show));
         }
         if !COMPOSE_ACTIONS.contains(&self.compose.default_action.as_str()) {
             return Err(format!(
@@ -564,11 +607,55 @@ mod tests {
                 assert!(accel.is_empty(), "Project Explorer is unbound by default");
                 continue;
             }
+            if *action == "open-folder" && cfg!(not(target_os = "macos")) {
+                assert!(accel.is_empty(), "Ctrl+Shift+O is Split down, so Open folder is unbound");
+                continue;
+            }
             assert!(!accel.is_empty(), "{action}");
             assert!(seen.insert(accel.to_lowercase()), "{accel} bound twice");
         }
         assert_eq!(default_shortcut("command-palette"), DEFAULT_SHORTCUTS[17].1);
         assert!(with_shortcut("Split right", "split-right").starts_with("Split right ("));
+        assert_eq!(
+            with_shortcut("Explore Project", "explore-project"),
+            "Explore Project",
+            "no empty ()"
+        );
+    }
+
+    #[test]
+    fn linux_and_macos_tables_list_the_same_actions_without_clashes() {
+        let actions = |t: &[(&str, &str, &str)]| t.iter().map(|(a, _, l)| (a.to_string(), l.to_string())).collect::<Vec<_>>();
+        assert_eq!(actions(DEFAULT_SHORTCUTS_LINUX), actions(DEFAULT_SHORTCUTS_MACOS));
+        for table in [DEFAULT_SHORTCUTS_LINUX, DEFAULT_SHORTCUTS_MACOS] {
+            let mut seen = std::collections::HashSet::new();
+            for (action, accel, _) in table {
+                assert!(
+                    accel.is_empty() || seen.insert(accel.to_lowercase()),
+                    "{action}: {accel} bound twice"
+                );
+            }
+        }
+        assert_eq!(accel_label_for("<Meta><Shift>t", true), "⇧⌘T");
+        assert_eq!(accel_label_for("<Ctrl><Shift>t", false), "Ctrl+Shift+T");
+        let this = if cfg!(target_os = "macos") {
+            DEFAULT_SHORTCUTS_MACOS
+        } else {
+            DEFAULT_SHORTCUTS_LINUX
+        };
+        assert_eq!(DEFAULT_SHORTCUTS, this);
+    }
+
+    #[test]
+    fn open_folder_is_command_o_on_macos_and_unbound_on_linux() {
+        #[cfg(target_os = "macos")]
+        assert_eq!(default_shortcut("open-folder"), "<Meta>o");
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(default_shortcut("open-folder"), "");
+        assert!(DEFAULT_SHORTCUTS
+            .iter()
+            .any(|(a, _, l)| *a == "open-folder" && *l == "Open folder as workspace"));
+        assert!(Config::default().shortcut_conflicts().is_empty());
     }
 
     #[test]
@@ -782,5 +869,18 @@ mod tests {
             let text = format!("[appearance]\nfont = '{font}'");
             assert_eq!(Config::parse(&text).unwrap().appearance.font, font);
         }
+    }
+
+    #[test]
+    fn usage_view_defaults_and_rejects_an_unknown_count() {
+        let c = Config::default();
+        assert!(c.usage.status_bar && c.usage.claude && c.usage.codex && !c.usage.detailed);
+        assert_eq!(c.usage.show, "used");
+        let left = Config::parse("[usage]\nshow = \"left\"\ndetailed = true\ncodex = false").unwrap();
+        assert_eq!(left.usage.show, "left");
+        assert!(left.usage.detailed && !left.usage.codex);
+        let mut bad = Config::default();
+        bad.usage.show = "both".into();
+        assert!(bad.validate().is_err());
     }
 }

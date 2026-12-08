@@ -1,4 +1,17 @@
-# Hack font attribution
+# Bundled font attribution
+
+## Inter (app interface)
+
+Unmodified `InterVariable.ttf` and `LICENSE.txt` (saved as `LICENSE-Inter.txt`) from the Inter 4.1 release:
+https://github.com/rsms/inter/releases/tag/v4.1
+
+License: SIL Open Font License 1.1; see LICENSE-Inter.txt.
+
+SHA-256:
+
+4989b125924991b90d05b2d16e0e388c48f7d5bb8b30539bbf9c755278d0ccaf  InterVariable.ttf
+
+## Hack (terminals and editor)
 
 Unmodified Hack font files and license from Warp:
 https://github.com/warpdotdev/warp/tree/abb3fe33e004f7b1de540fecd6e3eec20dbc1883/app/assets/bundled/fonts/hack

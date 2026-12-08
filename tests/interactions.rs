@@ -13,6 +13,11 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 use vte4::prelude::*;
 
+#[link(name = "gtk-4")]
+unsafe extern "C" {
+    fn gdk_x11_surface_get_xid(surface: *mut gtk4::gdk::ffi::GdkSurface) -> libc::c_ulong;
+}
+
 struct Harness {
     app: AppRc,
     root: PathBuf,
@@ -83,8 +88,12 @@ impl Harness {
         application.register(gio::Cancellable::NONE).unwrap();
         let app = App::build(&application);
         pump(500);
-        let windows = xdo(&["search", "--onlyvisible", "--pid", &std::process::id().to_string()]);
-        let window = windows.lines().last().unwrap().to_string();
+        let surface = app.window.surface().expect("test window has a surface");
+        let x11_type = glib::Type::from_name("GdkX11Surface").expect("X11 surface type is registered");
+        assert!(surface.type_().is_a(x11_type), "pointer tests require an X11 surface");
+        // SAFETY: the surface belongs to the live test window and was checked
+        // above to be a GdkX11Surface.
+        let window = unsafe { gdk_x11_surface_get_xid(surface.as_ptr()) }.to_string();
         xdo(&["windowfocus", "--sync", &window]);
         Self { app, root, window }
     }
@@ -121,7 +130,10 @@ fn workspace_switches_on_each_single_click_during_refresh() {
     gtk4::test_synced(|| {
         let h = Harness::new("workspace");
         let first = h.app.inner.borrow().state.active.unwrap();
-        let (second, _) = h.app.new_workspace(Some("Second"), Some(h.root.join("home"))).unwrap();
+        // All in the first workspace's folder, so one project group holds them
+        // and the sidebar lists them in their own order.
+        let here = std::env::current_dir().unwrap();
+        let (second, _) = h.app.new_workspace(Some("Second"), Some(here.clone())).unwrap();
         pump(300);
         for (index, expected) in [(0, first), (1, second), (0, first), (1, second)] {
             let row = h.app.sidebar_list.row_at_index(index).unwrap();
@@ -143,7 +155,7 @@ fn workspace_switches_on_each_single_click_during_refresh() {
         }
 
         // Holding and dragging a workspace must work through live refreshes.
-        let (third, _) = h.app.new_workspace(Some("Third"), Some(h.root.join("home"))).unwrap();
+        let (third, _) = h.app.new_workspace(Some("Third"), Some(here)).unwrap();
         pump(300);
         let row = h.app.sidebar_list.row_at_index(2).unwrap();
         h.point(&row);
@@ -853,7 +865,7 @@ fn cell(term: &vte4::Terminal, col: usize, row: usize) -> (f64, f64) {
 }
 
 #[test]
-fn project_file_links_preview_at_the_location_beside_the_terminal() {
+fn project_file_links_open_an_editor_tab_at_the_location() {
     if !have_input() {
         return;
     }
@@ -902,48 +914,65 @@ fn project_file_links_preview_at_the_location_beside_the_terminal() {
         assert_eq!(at(19, 4).as_deref(), Some("`src/log file`"));
 
         let page = h.app.stack.visible_child().unwrap();
-        let view = named_widget(&page, "file-preview-text").downcast::<gtk4::TextView>().unwrap();
         move_to_cell(&h, &term, 7, 0);
         xdo(&["mousedown", "1"]);
         move_to_cell(&h, &term, 19, 0);
         xdo(&["mouseup", "1"]);
         pump(150);
         assert!(term.has_selection());
-        assert!(!view.is_mapped(), "dragging across a file link selects terminal text");
+        assert!(shown_editor(&page).is_none(), "dragging across a file link selects terminal text");
         term.unselect_all();
 
+        // Ctrl+click opens the file in a preview tab, shown in the terminal's place.
         click_cell(&h, &term, 10, 0, 1, true);
-        assert!(wait_until(&|| view.is_mapped(), 3));
-        assert!(!view.is_editable());
-        assert!(preview_text(&view).contains("println!"));
+        assert!(wait_until(
+            &|| shown_editor(&page).is_some_and(|v| preview_text(&v).contains("println!")),
+            3
+        ));
+        let view = shown_editor(&page).unwrap();
+        assert!(view.is_editable());
         let buffer = view.buffer();
         let cursor = buffer.iter_at_mark(&buffer.get_insert());
         assert_eq!((cursor.line(), cursor.line_offset()), (1, 2));
+        assert!(wait_until(&|| view.has_focus(), 2));
+        assert_eq!(file_tabs(&page), [("model.rs".to_string(), true)]);
         assert_eq!(h.app.inner.borrow().state.workspace(wid).unwrap().panes(), [pane]);
-        assert!(term.is_mapped());
-        assert!(term.has_focus());
+        assert!(!term.is_mapped(), "the file tab is shown instead of the terminal tab");
 
-        // Resizing the VTE grid can reflow the scrollback, so locate the remaining
-        // references on the resized grid before clicking them.
+        // Back on the terminal, the next link replaces the preview tab.
+        let back_to_terminal = || {
+            h.app.focus_pane(pane);
+            assert!(wait_until(&|| term.is_mapped() && term.has_focus(), 3));
+        };
+        back_to_terminal();
         let find_match = |ref_text| {
             (0..term.row_count() as usize)
                 .flat_map(|row| (0..term.column_count() as usize).map(move |col| (col, row)))
                 .find(|&(col, row)| at(col, row).as_deref() == Some(ref_text))
-                .unwrap_or_else(|| panic!("{ref_text:?} missing on resized terminal ({} columns)", term.column_count()))
+                .unwrap_or_else(|| panic!("{ref_text:?} missing ({} columns)", term.column_count()))
         };
         let (col, row) = find_match("README");
         click_cell(&h, &term, col + 1, row, 1, true);
-        assert!(wait_until(&|| preview_text(&view) == "readme\n", 3), "{}", preview_text(&view));
+        assert!(wait_until(
+            &|| shown_editor(&page).is_some_and(|v| preview_text(&v) == "readme\n"),
+            3
+        ));
+        assert_eq!(file_tabs(&page), [("README".to_string(), true)]);
+        back_to_terminal();
         let (col, row) = find_match("`src/log file`");
         click_cell(&h, &term, col + 1, row, 1, true);
-        assert!(wait_until(&|| preview_text(&view) == "first\nsecond\n", 3));
+        assert!(wait_until(
+            &|| shown_editor(&page).is_some_and(|v| preview_text(&v) == "first\nsecond\n"),
+            3
+        ));
+        back_to_terminal();
         let (col, row) = (0..term.row_count() as usize)
             .flat_map(|row| (0..term.column_count() as usize).map(move |col| (col, row)))
             .find(|&(col, row)| {
                 let (x, y) = cell(&term, col, row);
                 term.check_hyperlink_at(x, y).is_some_and(|uri| uri.starts_with(file_uri.as_str()))
             })
-            .expect("OSC 8 file target on resized terminal");
+            .expect("OSC 8 file target");
         let (x, y) = cell(&term, col + 4, row);
         assert_eq!(term.check_hyperlink_at(x, y).as_deref(), Some(format!("{file_uri}#L2C2").as_str()));
         let pop = open_link_popover(&h, &term, col + 4, row);
@@ -958,25 +987,292 @@ fn project_file_links_preview_at_the_location_beside_the_terminal() {
             .find(|b| b.action_name().as_deref() == Some("link.open"))
             .unwrap();
         preview.emit_clicked();
+        // The file is open already: its tab comes back, at the new location.
+        let cursor_at = || {
+            shown_editor(&page).map(|v| {
+                let b = v.buffer();
+                let c = b.iter_at_mark(&b.get_insert());
+                (c.line(), c.line_offset())
+            })
+        };
+        assert!(wait_until(&|| cursor_at() == Some((1, 1)), 3), "cursor at {:?}", cursor_at());
+        assert_eq!(file_tabs(&page).len(), 1);
+
+        // Close (the close-pane shortcut) closes the file tab, not the terminal.
+        h.app.run_action("close-pane");
+        assert!(wait_until(&|| term.has_focus() && shown_editor(&page).is_none(), 3));
+        assert!(file_tabs(&page).is_empty());
+        assert_eq!(h.app.inner.borrow().state.workspace(wid).unwrap().panes(), [pane]);
+    });
+}
+
+#[test]
+fn opening_a_folder_starts_a_named_workspace_in_its_project_group() {
+    if !have_input() {
+        return;
+    }
+    gtk4::test_synced(|| {
+        let h = Harness::new("ws-open-folder");
+        let repo = h.root.join("home/billing");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let list: gtk4::Widget = h.app.sidebar_list.clone().upcast();
+        let names = || {
+            h.app
+                .inner
+                .borrow()
+                .state
+                .workspaces
+                .iter()
+                .map(|w| w.name.clone())
+                .collect::<Vec<_>>()
+        };
+        let group = |name: &str| {
+            widgets(&list)
+                .into_iter()
+                .find(|w| w.has_css_class("ws-group-row") && label_texts(w).contains(&name.to_string()))
+        };
+
+        // The sidebar and the main menu offer it; the picker hands the folder over.
+        let open = named_widget(&h.app.window, "ws-open-folder").downcast::<gtk4::Button>().unwrap();
+        assert_eq!(open.action_name().as_deref(), Some("app.open-folder"));
+        let first = h.app.open_folder(&repo).unwrap();
+        assert_eq!(h.app.inner.borrow().state.active, Some(first));
+        assert_eq!(names().last().unwrap(), "billing", "named after the folder");
+        assert!(wait_until(&|| group("billing").is_some(), 8), "a group for the new repository");
+
+        // The group's + starts another workspace in the same repository.
+        let add = named_widget(&group("billing").unwrap(), "ws-group-add");
+        h.point(&add);
+        pump(250);
+        click_widget(&h, &add);
+        assert!(wait_until(&|| names().iter().filter(|n| n.starts_with("billing")).count() == 2, 3));
+        assert_eq!(names().last().unwrap(), "billing 2");
+        assert!(wait_until(
+            &|| group("billing").is_some_and(|g| label_texts(&g).iter().any(|label| label == "2 workspaces")),
+            8
+        ));
+
+        assert!(h.app.open_folder(&h.root.join("home/missing")).is_err());
+        assert!(h.app.open_folder(&repo.join(".git/HEAD")).is_err(), "only folders");
+    });
+}
+
+#[test]
+fn sidebar_groups_workspaces_by_project_and_folds_a_group() {
+    if !have_input() {
+        return;
+    }
+    gtk4::test_synced(|| {
+        let h = Harness::new("ws-groups");
+        let repo = h.root.join("home/shop");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let elsewhere = h.root.join("home/notes");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let (a, _) = h.app.new_workspace(Some("api"), Some(repo.clone())).unwrap();
+        let (b, _) = h.app.new_workspace(Some("loose"), Some(elsewhere)).unwrap();
+        let (c, _) = h.app.new_workspace(Some("web"), Some(repo.join("."))).unwrap();
+        let list: gtk4::Widget = h.app.sidebar_list.clone().upcast();
+        let headers = || {
+            widgets(&list)
+                .into_iter()
+                .filter(|w| w.widget_name() == "ws-group")
+                .map(|w| label_texts(&w))
+                .collect::<Vec<_>>()
+        };
+        // The terminals report their folders; the shop workspaces then share a group.
         assert!(
             wait_until(
-                &|| {
-                    let cursor = buffer.iter_at_mark(&buffer.get_insert());
-                    (cursor.line(), cursor.line_offset()) == (1, 1)
-                },
-                3
+                &|| headers()
+                    .iter()
+                    .any(|l| l.iter().any(|s| s == "shop") && l.iter().any(|s| s == "2 workspaces")),
+                8
             ),
-            "cursor at {}, {}",
-            buffer.iter_at_mark(&buffer.get_insert()).line(),
-            buffer.iter_at_mark(&buffer.get_insert()).line_offset()
+            "{:?}",
+            headers()
         );
+        let order = |h: &Harness| {
+            (0..4)
+                .filter_map(|n| h.app.sidebar_list.row_at_index(n))
+                .map(|r| r.widget_name().to_string())
+                .collect::<Vec<_>>()
+        };
+        let pos = |id: u64| order(&h).iter().position(|n| *n == id.to_string()).unwrap();
+        assert_eq!(pos(c), pos(a) + 1, "a project's workspaces sit together: {:?}", order(&h));
+        assert!(pos(b) != pos(a) + 1);
 
-        let edit = named_widget(&page, "project-editor").downcast::<gtk4::Button>().unwrap();
-        assert_eq!(edit.label().as_deref(), Some("Edit"));
+        // Folding the group slides its cards away; the chevron turns.
+        let header = widgets(&list)
+            .into_iter()
+            .find(|w| w.widget_name() == "ws-group" && label_texts(w).contains(&"shop".to_string()))
+            .and_then(|w| w.downcast::<gtk4::Button>().ok())
+            .unwrap();
+        let reveal_of = |id: u64| {
+            let row = h.app.sidebar_list.row_at_index(pos(id) as i32).unwrap();
+            row.child().and_downcast::<gtk4::Revealer>().unwrap()
+        };
+        h.app.select_workspace(b);
+        pump(100);
+        click_widget(&h, &header);
+        assert!(header.has_css_class("collapsed"));
+        assert!(!reveal_of(a).reveals_child() && !reveal_of(c).reveals_child());
+        assert!(reveal_of(b).reveals_child(), "other groups stay open");
+        assert!(wait_until(&|| !reveal_of(a).is_child_revealed(), 2));
+
+        // Switching to a workspace of a folded group unfolds it.
+        h.app.select_workspace(a);
+        pump(100);
+        assert!(reveal_of(a).reveals_child() && reveal_of(c).reveals_child());
+
+        // The section chevron folds the whole list.
+        let toggle = named_widget(&h.app.window, "ws-section-toggle");
+        click_widget(&h, &toggle);
+        assert!(wait_until(&|| !h.app.sidebar_list.is_mapped(), 2));
+        click_widget(&h, &toggle);
+        assert!(wait_until(&|| h.app.sidebar_list.is_mapped(), 2));
+    });
+}
+
+#[test]
+fn project_header_edit_saves_the_name_and_icon_and_child_cards_can_rename() {
+    if !have_input() {
+        return;
+    }
+    gtk4::test_synced(|| {
+        let h = Harness::new("ws-project-edit");
+        let repo = h.root.join("home/catalog");
+        let sub = repo.join("api");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&sub).unwrap();
+        h.app.new_workspace(Some("Catalog root"), Some(repo.clone())).unwrap();
+        let (child, pane) = h.app.new_workspace(Some("Catalog API"), Some(sub.clone())).unwrap();
+        let list: gtk4::Widget = h.app.sidebar_list.clone().upcast();
+        let header = |name: &str| {
+            widgets(&list)
+                .into_iter()
+                .find(|w| w.has_css_class("ws-group-row") && label_texts(w).iter().any(|label| label == name))
+        };
+        assert!(wait_until(&|| header("catalog").is_some(), 8));
+        let menu = named_widget(&header("catalog").unwrap(), "ws-project-menu")
+            .downcast::<gtk4::MenuButton>()
+            .unwrap();
+        menu.popup();
+        let popover = menu.popover().unwrap();
+        let edit = named_widget(&popover, "ws-group-edit");
+        assert!(wait_until(&|| edit.is_mapped() && edit.width() > 0, 3));
         click_widget(&h, &edit);
-        assert!(view.is_editable() && view.has_focus());
-        click_widget(&h, &named_widget(&page, "project-close"));
-        assert!(wait_until(&|| term.has_focus() && !view.is_mapped(), 3));
+        assert!(wait_until(&|| h.app.window.visible_dialog().is_some(), 3));
+        let dialog = h.app.window.visible_dialog().unwrap();
+        let entry = named_widget(&dialog, "ws-project-name").downcast::<gtk4::Entry>().unwrap();
+        assert_eq!(entry.text(), "catalog");
+        entry.set_text("  Product Catalog  ");
+        let icon = named_widget(&dialog, "ws-project-icon-choice")
+            .downcast::<gtk4::DropDown>()
+            .unwrap();
+        let database = oxishell::model::WORKSPACE_ICONS
+            .iter()
+            .position(|(key, _)| *key == "database")
+            .unwrap();
+        icon.set_selected(database as u32 + 1);
+        dialog.emit_by_name::<()>("response", &[&"save"]);
+        dialog.force_close();
+        assert!(wait_until(
+            &|| h.app.window.visible_dialog().is_none() && header("Product Catalog").is_some(),
+            3
+        ));
+
+        let project = header("Product Catalog").unwrap();
+        let emblem = named_widget(&project, "ws-group-icon").downcast::<gtk4::Image>().unwrap();
+        assert_eq!(emblem.icon_name().as_deref(), oxishell::model::icon_name("database"));
+        assert!(label_texts(&project).iter().any(|label| label == "2 workspaces"));
+        let data = std::fs::read(h.root.join("state/oxishell/sidebar-projects.json")).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&data).unwrap();
+        assert_eq!(saved[0]["name"], "Product Catalog");
+        assert_eq!(saved[0]["icon"], "database");
+        assert!(repo.join(".git").is_dir());
+
+        let row = named_widget(&list, &child.to_string());
+        assert!(!widgets(&row).into_iter().any(|w| {
+            w.downcast::<gtk4::Button>()
+                .is_ok_and(|button| button.action_name().as_deref() == Some("app.ws-rename"))
+        }));
+        right_click_row(&h, row.clone().downcast::<gtk4::ListBoxRow>().unwrap().index());
+        choose_menu_item(&h, "Rename…");
+        let dialog = h.app.window.visible_dialog().unwrap();
+        let entry = find_descendant::<gtk4::Entry>(dialog.upcast_ref()).unwrap();
+        assert_eq!(entry.text(), "Catalog API");
+        entry.set_text("Public API");
+        dialog.emit_by_name::<()>("response", &[&"ok"]);
+        dialog.force_close();
+        assert!(wait_until(&|| label_texts(&row).iter().any(|label| label == "Public API"), 3));
+        assert_eq!(h.app.inner.borrow().panes[&pane].cwd.as_deref(), Some(sub.as_path()));
+        assert!(header("Product Catalog").is_some());
+    });
+}
+
+#[test]
+fn closing_a_project_confirms_and_preserves_every_workspace_if_a_file_is_unsaved() {
+    if !have_input() {
+        return;
+    }
+    gtk4::test_synced(|| {
+        let h = Harness::new("ws-project-close");
+        let outside = h.app.inner.borrow().state.active.unwrap();
+        let repo = h.root.join("home/service");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("web")).unwrap();
+        let file = repo.join("notes.txt");
+        std::fs::write(&file, "original\n").unwrap();
+        h.app.inner.borrow_mut().config.editor.autosave = false;
+        let (first, _) = h.app.new_workspace(Some("Service"), Some(repo.join("web"))).unwrap();
+        let (second, _) = h.app.new_workspace(Some("Service Notes"), Some(repo.clone())).unwrap();
+        let page = h.app.stack.visible_child().unwrap();
+        h.app.run_action("explore-project");
+        let tree = named_widget(&page, "project-tree");
+        assert!(wait_until(&|| label_texts(&tree).iter().any(|s| s == "notes.txt"), 5));
+        let note = widgets(&tree)
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk4::Label>().ok())
+            .find(|l| l.label() == "notes.txt")
+            .unwrap();
+        click_widget(&h, &note);
+        assert!(wait_until(&|| shown_editor(&page).is_some_and(|text| text.is_editable()), 3));
+        let editor = shown_editor(&page).unwrap();
+        editor.buffer().insert_at_cursor("draft ");
+
+        let respond = |response: &str| {
+            let header = widgets(&h.app.sidebar_list)
+                .into_iter()
+                .find(|w| w.has_css_class("ws-group-row") && label_texts(w).iter().any(|s| s == "service"))
+                .unwrap();
+            let menu = named_widget(&header, "ws-project-menu").downcast::<gtk4::MenuButton>().unwrap();
+            menu.popup();
+            let close = named_widget(&menu.popover().unwrap(), "ws-group-close");
+            assert!(wait_until(&|| close.is_mapped() && close.width() > 0, 3));
+            click_widget(&h, &close);
+            assert!(wait_until(&|| h.app.window.visible_dialog().is_some(), 3));
+            let dialog = h.app.window.visible_dialog().unwrap().downcast::<adw::AlertDialog>().unwrap();
+            assert_eq!(dialog.heading().as_deref(), Some("Close project “service”?"));
+            assert!(dialog.body().contains("all 2 workspaces"));
+            dialog.emit_by_name::<()>("response", &[&response]);
+            dialog.force_close();
+            assert!(wait_until(&|| h.app.window.visible_dialog().is_none(), 3));
+        };
+        let exists = |wid| h.app.inner.borrow().state.workspace(wid).is_some();
+        respond("cancel");
+        assert!(exists(first) && exists(second));
+        respond("yes");
+        assert!(
+            exists(first) && exists(second),
+            "a draft must prevent closing any member of the project"
+        );
+        assert!(editor.buffer().is_modified());
+
+        click_widget(&h, &named_widget(&shown_doc(&page), "project-save"));
+        assert!(wait_until(&|| !editor.buffer().is_modified(), 3));
+        respond("yes");
+        assert!(!exists(first) && !exists(second));
+        assert!(exists(outside), "closing a project keeps other workspaces open");
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "draft original\n");
     });
 }
 
@@ -1108,7 +1404,8 @@ fn bundled_and_theme_css_parse_without_errors() {
         assert_eq!(errors.borrow().len(), 1, "parse errors are caught");
         errors.borrow_mut().clear();
 
-        check("style.css", include_str!("../src/ui/style.css"));
+        // As the app loads it: with the design tokens filled in.
+        check("style.css", &oxishell::ui::tokens::stylesheet());
         for theme in oxishell::theme::all(true).into_iter().chain(oxishell::theme::all(false)) {
             check(&theme.id, &theme.css());
             check(&format!("{} at 80% opacity", theme.id), &theme.opacity_css(80));
@@ -1255,6 +1552,38 @@ fn named_widget(root: &impl IsA<gtk4::Widget>, name: &str) -> gtk4::Widget {
         .unwrap_or_else(|| panic!("missing {name}"))
 }
 
+/// The editor of the file tab on screen under `page`, if one is shown.
+fn shown_editor(page: &gtk4::Widget) -> Option<gtk4::TextView> {
+    widgets(page)
+        .into_iter()
+        .filter(|w| w.widget_name() == "editor-text" && w.is_mapped())
+        .find_map(|w| w.downcast().ok())
+}
+
+/// The file tab on screen under `page` (path bar and editor).
+fn shown_doc(page: &gtk4::Widget) -> gtk4::Widget {
+    widgets(page)
+        .into_iter()
+        .find(|w| w.has_css_class("editor") && w.is_mapped())
+        .expect("a file tab is shown")
+}
+
+/// Title and preview (italic) state of each file tab in the bar of `page`.
+fn file_tabs(page: &gtk4::Widget) -> Vec<(String, bool)> {
+    widgets(page)
+        .into_iter()
+        .filter(|w| w.has_css_class("file-tab"))
+        .map(|t| {
+            let label = widgets(&t)
+                .into_iter()
+                .find(|w| w.has_css_class("tab-label"))
+                .and_then(|w| w.downcast::<gtk4::Label>().ok())
+                .unwrap();
+            (label.label().to_string(), t.has_css_class("preview"))
+        })
+        .collect()
+}
+
 fn preview_text(view: &gtk4::TextView) -> glib::GString {
     let buffer = view.buffer();
     buffer.text(&buffer.start_iter(), &buffer.end_iter(), false)
@@ -1362,11 +1691,12 @@ fn project_editor_autosaves_and_preserves_external_edits() {
         let (_, pane) = h.app.new_workspace(Some("autosave"), Some(repo)).unwrap();
         let page = h.app.stack.visible_child().unwrap();
         let tree = named_widget(&page, "project-tree").downcast::<gtk4::ListView>().unwrap();
-        let text = named_widget(&page, "file-preview-text").downcast::<gtk4::TextView>().unwrap();
         h.app.run_action("explore-project");
         assert!(wait_until(&|| label_texts(&tree).iter().any(|l| l == "main.rs"), 3));
         tree.emit_by_name::<()>("activate", &[&0u32]);
-        assert!(wait_until(&|| text.is_editable() && text.has_focus(), 3));
+        assert!(wait_until(&|| shown_editor(&page).is_some_and(|t| t.is_editable()), 3));
+        let text = shown_editor(&page).unwrap();
+        text.grab_focus();
         let buffer = text.buffer();
         buffer.insert_at_cursor("first ");
         pump(400);
@@ -1379,6 +1709,7 @@ fn project_editor_autosaves_and_preserves_external_edits() {
         ));
 
         buffer.insert_at_cursor("blur ");
+        // Showing the terminal tab takes the focus away.
         h.app.focus_pane(pane);
         pump(400);
         assert_eq!(
@@ -1389,10 +1720,15 @@ fn project_editor_autosaves_and_preserves_external_edits() {
 
         std::fs::write(&file, "agent edit\n").unwrap();
         assert!(wait_until(&|| preview_text(&text) == "agent edit\n", 3));
+        // Opening it again shows its tab.
+        tree.emit_by_name::<()>("activate", &[&0u32]);
+        assert!(wait_until(&|| text.is_mapped(), 3));
+        assert_eq!(file_tabs(&page).len(), 1);
         text.grab_focus();
         buffer.insert_at_cursor("draft");
         std::fs::write(&file, "newer agent edit\n").unwrap();
-        let status = named_widget(&page, "project-edit-status").downcast::<gtk4::Label>().unwrap();
+        let doc = shown_doc(&page);
+        let status = named_widget(&doc, "project-edit-status").downcast::<gtk4::Label>().unwrap();
         assert!(wait_until(&|| status.label().contains("changed on disk"), 3));
         pump(1100);
         assert!(buffer.is_modified() && preview_text(&text).contains("draft"));
@@ -1400,7 +1736,12 @@ fn project_editor_autosaves_and_preserves_external_edits() {
         h.app.run_action("explore-project");
         assert!(text.is_mapped(), "a conflict keeps the draft open");
 
-        click_widget(&h, &named_widget(&page, "project-reload"));
+        // Hover first: the path bar has just been laid out again.
+        let reload = named_widget(&doc, "project-reload");
+        let (x, y) = window_point(&h, &reload);
+        xdo(&["mousemove", "--window", &h.window, &x.to_string(), &y.to_string()]);
+        pump(300);
+        click_widget(&h, &reload);
         let dialog = h.app.window.visible_dialog().unwrap();
         let discard = widgets(&dialog)
             .into_iter()
@@ -1414,20 +1755,23 @@ fn project_editor_autosaves_and_preserves_external_edits() {
         ));
 
         buffer.insert_at_cursor("before ");
-        named_widget(&page, "project-save")
+        named_widget(&doc, "project-save")
             .downcast::<gtk4::Button>()
             .unwrap()
             .emit_clicked();
-        // This edit lands after the first snapshot was taken.
+        // This edit lands after the first snapshot was taken; autosave writes it next.
         buffer.insert_at_cursor("back ");
-        h.app.run_action("explore-project");
-        assert!(wait_until(&|| tree.is_mapped(), 3));
-        assert!(std::fs::read_to_string(&file).unwrap().contains("before back "));
+        assert!(wait_until(&|| std::fs::read_to_string(&file).unwrap().contains("before back "), 3));
         assert_eq!(std::fs::read_to_string(&second).unwrap(), "notes\n");
 
         tree.emit_by_name::<()>("activate", &[&1u32]);
-        assert!(wait_until(&|| text.is_editable() && preview_text(&text) == "notes\n", 3));
-        buffer.insert_at_cursor("before close ");
+        assert!(wait_until(
+            &|| shown_editor(&page).is_some_and(|t| t.is_editable() && preview_text(&t) == "notes\n"),
+            3
+        ));
+        let notes = shown_editor(&page).unwrap();
+        assert_eq!(file_tabs(&page).len(), 2, "an edited file keeps its tab");
+        notes.buffer().insert_at_cursor("before close ");
         h.app.window.close();
         assert!(wait_until(&|| !h.app.window.is_mapped(), 3));
         assert_eq!(std::fs::read_to_string(&second).unwrap(), "before close notes\n");
@@ -1435,7 +1779,7 @@ fn project_editor_autosaves_and_preserves_external_edits() {
 }
 
 #[test]
-fn project_explorer_edits_and_saves_beside_the_running_terminal() {
+fn project_explorer_opens_files_in_editor_tabs_that_edit_and_save() {
     if !have_input() {
         return;
     }
@@ -1456,7 +1800,6 @@ fn project_explorer_edits_and_saves_beside_the_running_terminal() {
         let page = h.app.stack.visible_child().unwrap();
         let term = h.app.inner.borrow().panes[&pane].term.clone();
         let tree = named_widget(&page, "project-tree").downcast::<gtk4::ListView>().unwrap();
-        let text = named_widget(&page, "file-preview-text").downcast::<gtk4::TextView>().unwrap();
         h.app.run_action("explore-project");
         assert!(wait_until(&|| label_texts(&tree).iter().any(|t| t == "main.rs"), 3));
         let file_row = widgets(&tree)
@@ -1464,44 +1807,63 @@ fn project_explorer_edits_and_saves_beside_the_running_terminal() {
             .filter_map(|w| w.downcast::<gtk4::Label>().ok())
             .find(|label| label.label() == "main.rs")
             .unwrap();
+        // A single click opens a preview tab and leaves the focus in the tree.
         click_widget(&h, &file_row);
-        assert!(wait_until(&|| text.is_mapped() && preview_text(&text) == "fn main() {}\n", 3));
+        assert!(wait_until(
+            &|| shown_editor(&page).is_some_and(|t| preview_text(&t) == "fn main() {}\n"),
+            3
+        ));
+        let text = shown_editor(&page).unwrap();
+        assert_eq!(file_tabs(&page), [("main.rs".to_string(), true)]);
+        // A double click (well after that click) keeps the tab and moves the
+        // cursor into the editor.
+        pump(600);
+        let (x, y) = window_point(&h, file_row.upcast_ref());
+        xdo(&["mousemove", "--window", &h.window, &x.to_string(), &y.to_string()]);
+        pump(80);
+        xdo(&["click", "--repeat", "2", "--delay", "60", "1"]);
         assert!(
             wait_until(&|| text.is_editable() && text.has_focus(), 2),
-            "opening a file from Explorer must focus the in-app editor"
+            "a double click in Explorer must focus the in-app editor"
         );
+        assert_eq!(file_tabs(&page), [("main.rs".to_string(), false)]);
         assert!(!external_log.exists(), "the configured external editor must stay closed");
         xdo(&["key", "ctrl+End"]);
         xdo(&["type", "// edited here"]);
         pump(1200);
         assert!(text.buffer().is_modified());
+        assert!(
+            widgets(&page)
+                .iter()
+                .any(|w| w.has_css_class("file-tab") && w.has_css_class("tab-dirty")),
+            "the tab marks unsaved edits"
+        );
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "fn main() {}\n");
         xdo(&["key", "ctrl+s"]);
         assert!(wait_until(
             &|| { !text.buffer().is_modified() && std::fs::read_to_string(&file).unwrap().ends_with("// edited here") },
             3
         ));
-        assert!(term.is_mapped());
         assert_eq!(h.app.inner.borrow().state.workspace(wid).unwrap().panes(), [pane]);
 
         // Simulate a coding agent writing the file while the editor has it open.
         xdo(&["type", " and a draft"]);
         pump(100);
         std::fs::write(&file, "// agent edit\n").unwrap();
-        click_widget(&h, &named_widget(&page, "project-save"));
-        let status = named_widget(&page, "project-edit-status").downcast::<gtk4::Label>().unwrap();
+        let doc = shown_doc(&page);
+        click_widget(&h, &named_widget(&doc, "project-save"));
+        let status = named_widget(&doc, "project-edit-status").downcast::<gtk4::Label>().unwrap();
         assert!(wait_until(&|| status.label().contains("changed on disk"), 3));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "// agent edit\n");
         assert!(preview_text(&text).ends_with(" and a draft"));
 
-        click_widget(&h, &named_widget(&page, "project-back"));
         assert!(text.is_mapped() && text.buffer().is_modified());
         assert!(h.app.close_pane(pane, true, false).is_err());
         assert!(h.app.close_workspace(wid, true, false).is_err());
         h.app.window.close();
         assert!(h.app.window.is_mapped());
 
-        let reload = named_widget(&page, "project-reload");
+        let reload = named_widget(&doc, "project-reload");
         click_widget(&h, &reload);
         let dialog = h.app.window.visible_dialog().unwrap().downcast::<adw::AlertDialog>().unwrap();
         let discard = widgets(&dialog)
@@ -1517,8 +1879,10 @@ fn project_explorer_edits_and_saves_beside_the_running_terminal() {
         ));
         assert!(text.is_editable());
 
-        click_widget(&h, &named_widget(&page, "project-close"));
+        // Closing the file tab goes back to the terminal.
+        h.app.run_action("close-pane");
         assert!(wait_until(&|| term.has_focus(), 3));
+        assert!(file_tabs(&page).is_empty());
         term.feed(b"\x1b[2J\x1b[H  --> main.rs:1:4\r\n");
         pump(300);
         let pop = open_link_popover(&h, &term, 9, 0);
@@ -1528,7 +1892,12 @@ fn project_explorer_edits_and_saves_beside_the_running_terminal() {
             .find(|b| b.action_name().as_deref() == Some("link.edit"))
             .unwrap();
         edit.emit_clicked();
-        assert!(wait_until(&|| text.is_mapped() && text.is_editable() && text.has_focus(), 3));
+        assert!(wait_until(
+            &|| shown_editor(&page).is_some_and(|t| t.is_editable() && t.has_focus()),
+            3
+        ));
+        assert_eq!(file_tabs(&page), [("main.rs".to_string(), false)], "Open in Editor keeps the tab");
+        let text = shown_editor(&page).unwrap();
         let buffer = text.buffer();
         assert_eq!(buffer.iter_at_mark(&buffer.get_insert()).line_offset(), 3);
         xdo(&["type", "accepted "]);
@@ -1542,7 +1911,61 @@ fn project_explorer_edits_and_saves_beside_the_running_terminal() {
 }
 
 #[test]
-fn project_explorer_browses_and_previews_with_workspace_local_state() {
+fn project_editor_shows_the_first_line_and_scrolls_with_the_mouse() {
+    if !have_input() {
+        return;
+    }
+    gtk4::test_synced(|| {
+        let h = Harness::new("project-scroll");
+        let repo = h.root.join("home/project");
+        std::fs::create_dir(&repo).unwrap();
+        std::fs::write(repo.join("short.txt"), "first line\nsecond line\nthird line\n").unwrap();
+        let long = (1..=200).map(|n| format!("line {n}\n")).collect::<String>();
+        std::fs::write(repo.join("long.txt"), &long).unwrap();
+
+        h.app.new_workspace(Some("scroll"), Some(repo)).unwrap();
+        let page = h.app.stack.visible_child().unwrap();
+        h.app.run_action("explore-project");
+        let tree = named_widget(&page, "project-tree");
+        assert!(wait_until(&|| label_texts(&tree).iter().any(|label| label == "short.txt"), 3));
+        let open = |name: &str| {
+            let row = widgets(&tree)
+                .into_iter()
+                .filter_map(|w| w.downcast::<gtk4::Label>().ok())
+                .find(|label| label.label() == name)
+                .unwrap();
+            click_widget(&h, &row);
+            assert!(wait_until(&|| shown_editor(&page).is_some_and(|view| view.is_editable()), 3));
+            pump(350);
+            shown_editor(&page).unwrap()
+        };
+        let assert_first_line_visible = |view: &gtk4::TextView| {
+            let (y, height) = view.line_yrange(&view.buffer().start_iter());
+            let visible = view.visible_rect();
+            assert!(
+                y >= visible.y() && y + height <= visible.y() + visible.height(),
+                "first line at {y} with height {height}, viewport {visible:?}"
+            );
+        };
+        assert_first_line_visible(&open("short.txt"));
+        let view = open("long.txt");
+        assert_first_line_visible(&view);
+        let top = view.visible_rect().y();
+        let (x, y) = window_point(&h, view.upcast_ref());
+        xdo(&["mousemove", "--window", &h.window, &x.to_string(), &y.to_string()]);
+        xdo(&["click", "--repeat", "6", "--delay", "30", "5"]);
+        assert!(
+            wait_until(&|| view.visible_rect().y() > top, 3),
+            "the wheel scrolls down over the editor"
+        );
+        xdo(&["click", "--repeat", "12", "--delay", "30", "4"]);
+        assert!(wait_until(&|| view.visible_rect().y() <= top, 3), "the wheel returns to the top");
+        assert_first_line_visible(&view);
+    });
+}
+
+#[test]
+fn project_explorer_browses_and_previews_in_one_tab_with_workspace_local_state() {
     if !have_input() {
         return;
     }
@@ -1571,10 +1994,12 @@ fn project_explorer_browses_and_previews_with_workspace_local_state() {
         let list = named_widget(&page, "project-tree").downcast::<gtk4::ListView>().unwrap();
         let selection = list.model().and_downcast::<gtk4::SingleSelection>().unwrap();
         let tree = selection.model().and_downcast::<gtk4::TreeListModel>().unwrap();
-        let view = named_widget(&page, "file-preview-text").downcast::<gtk4::TextView>().unwrap();
-        let status = named_widget(&page, "file-preview-status").downcast::<gtk4::Label>().unwrap();
-        let back = named_widget(&page, "project-back");
-        let editor = named_widget(&page, "project-editor");
+        let status = || {
+            named_widget(&shown_doc(&page), "file-preview-status")
+                .downcast::<gtk4::Label>()
+                .unwrap()
+        };
+        let default_app = || named_widget(&shown_doc(&page), "project-default-app");
         let header_button = widgets(&h.app.window)
             .into_iter()
             .filter_map(|w| w.downcast::<gtk4::Button>().ok())
@@ -1596,27 +2021,32 @@ fn project_explorer_browses_and_previews_with_workspace_local_state() {
         assert!(wait_until(&|| tree.n_items() == 47, 4));
         assert!(tree.row(2).unwrap().is_expanded());
         enter(44);
-        assert!(wait_until(&|| view.is_mapped() && preview_text(&view) == "file 39\n", 3));
+        assert!(wait_until(
+            &|| shown_editor(&page).is_some_and(|v| preview_text(&v) == "file 39\n"),
+            3
+        ));
         let scroll = list.parent().and_downcast::<gtk4::ScrolledWindow>().unwrap().vadjustment();
         let previous_scroll = scroll.value();
         assert!(previous_scroll > 0.0);
-        click_widget(&h, &back);
+        // The tree stays beside the file, where it was.
         assert!(list.is_mapped() && tree.row(2).unwrap().is_expanded());
         assert_eq!(selection.selected(), 44);
         assert!((scroll.value() - previous_scroll).abs() < 2.0);
 
         enter(3);
-        assert!(wait_until(&|| status.is_mapped() && status.label().contains("binary"), 3));
-        assert!(!editor.is_sensitive());
-        assert!(named_widget(&page, "project-default-app").is_sensitive());
-        click_widget(&h, &back);
+        assert!(wait_until(&|| status().is_mapped() && status().label().contains("binary"), 3));
+        assert!(default_app().is_sensitive());
+        assert_eq!(file_tabs(&page).len(), 1, "each preview replaces the last one");
         enter(4);
-        assert!(wait_until(&|| status.is_mapped() && status.label().contains("1 MiB"), 3));
-        click_widget(&h, &back);
+        assert!(wait_until(&|| status().is_mapped() && status().label().contains("1 MiB"), 3));
         std::fs::remove_file(src.join("row-00")).unwrap();
         enter(5);
-        assert!(wait_until(&|| status.is_mapped() && status.label().contains("no longer exists"), 3));
-        assert!(!editor.is_sensitive());
+        assert!(wait_until(
+            &|| status().is_mapped() && status().label().contains("no longer exists"),
+            3
+        ));
+        assert!(!default_app().is_sensitive());
+        assert_eq!(file_tabs(&page), [("row-00".to_string(), true)]);
 
         let elsewhere = h.root.join("home/elsewhere");
         std::fs::create_dir(&elsewhere).unwrap();
@@ -1629,16 +2059,19 @@ fn project_explorer_browses_and_previews_with_workspace_local_state() {
         h.app.run_action("explore-project");
         assert!(wait_until(&|| label_texts(&other_tree).iter().any(|l| l == "different"), 4));
         h.app.select_workspace(workspace);
-        assert!(status.is_mapped() && status.label().contains("no longer exists"));
+        assert!(
+            status().is_mapped() && status().label().contains("no longer exists"),
+            "switching back shows the same file tab"
+        );
 
         h.app.window.set_default_size(480, 400);
         pump(350);
-        let term = h.app.inner.borrow().panes[&pane].term.clone();
-        assert!(term.is_mapped() && term.width() >= page.width() / 2);
-        assert!(status.is_mapped() && status.width() > 0);
+        assert!(status().is_mapped() && status().width() > 0);
         assert!(h.app.window.width() <= 480);
         screenshot(&h.app.window, "project-preview-narrow");
-        click_widget(&h, &back);
+        h.app.focus_pane(pane);
+        let term = h.app.inner.borrow().panes[&pane].term.clone();
+        assert!(wait_until(&|| term.is_mapped() && term.width() >= page.width() / 2, 3));
         screenshot(&h.app.window, "project-tree-narrow");
     });
 }
@@ -1702,12 +2135,16 @@ fn project_explorer_shows_file_kinds_git_letters_and_a_diff_of_the_open_file() {
         list.scroll_to(1, gtk4::ListScrollFlags::FOCUS | gtk4::ListScrollFlags::SELECT, None);
         pump(150);
         xdo(&["key", "Return"]);
-        let view = named_widget(&page, "file-preview-text").downcast::<gtk4::TextView>().unwrap();
-        assert!(wait_until(&|| view.is_mapped() && preview_text(&view) == "one\nTWO\nfour\n", 3));
-        let diff_button = named_widget(&page, "project-diff").downcast::<gtk4::ToggleButton>().unwrap();
+        assert!(wait_until(
+            &|| shown_editor(&page).is_some_and(|v| preview_text(&v) == "one\nTWO\nfour\n"),
+            3
+        ));
+        let view = shown_editor(&page).unwrap();
+        let doc = shown_doc(&page);
+        let diff_button = named_widget(&doc, "project-diff").downcast::<gtk4::ToggleButton>().unwrap();
         assert!(wait_until(&|| diff_button.is_mapped(), 3), "a changed file offers its diff");
         click_widget(&h, &diff_button);
-        let diff = named_widget(&page, "file-diff-text").downcast::<gtk4::TextView>().unwrap();
+        let diff = named_widget(&doc, "file-diff-text").downcast::<gtk4::TextView>().unwrap();
         assert!(wait_until(&|| diff.is_mapped(), 3));
         let text = preview_text(&diff);
         assert!(text.contains("-two\n") && text.contains("+TWO\n"), "{text}");
@@ -1730,7 +2167,7 @@ fn project_explorer_shows_file_kinds_git_letters_and_a_diff_of_the_open_file() {
         assert!(line_with("-two").has_tag(&removed));
         assert!(!line_with(" one").has_tag(&added) && !line_with(" one").has_tag(&removed));
         assert!(
-            !named_widget(&page, "project-editor").is_mapped(),
+            !named_widget(&doc, "project-save").is_mapped() && !view.is_editable(),
             "no editing while the diff shows"
         );
         screenshot(&h.app.window, "project-diff");
@@ -1738,11 +2175,17 @@ fn project_explorer_shows_file_kinds_git_letters_and_a_diff_of_the_open_file() {
         click_widget(&h, &diff_button);
         assert!(wait_until(&|| view.is_mapped() && !diff.is_mapped(), 3));
 
-        // Closing fades the panel out; afterwards the terminal has the whole width.
-        let term = h.app.inner.borrow().panes[&pane].term.clone();
-        let narrow = term.width();
+        assert!(view.is_editable());
+
+        // Closing fades the explorer out; the file tab stays and takes the whole width.
+        let narrow = view.width();
         click_widget(&h, &named_widget(&page, "project-close"));
-        assert!(wait_until(&|| !list.is_mapped() && !view.is_mapped() && term.width() > narrow, 3));
+        assert!(wait_until(&|| !list.is_mapped() && view.is_mapped() && view.width() > narrow, 3));
+        assert!(view.has_focus());
+        // Its terminal is one tab away.
+        let term = h.app.inner.borrow().panes[&pane].term.clone();
+        h.app.run_action("prev-tab");
+        assert!(wait_until(&|| term.is_mapped() && term.has_focus() && !view.is_mapped(), 3));
     });
 }
 
@@ -2040,12 +2483,202 @@ fn deep_w4_colour_and_icon_from_the_real_menu_survive_reordering() {
 }
 
 /// The settings row titled `title`, on whatever page it is.
-fn settings_row<T: IsA<gtk4::Widget>>(dialog: &adw::PreferencesDialog, title: &str) -> T {
-    widgets(dialog)
+fn settings_row<T: IsA<gtk4::Widget>>(view: &gtk4::Widget, title: &str) -> T {
+    // While searching, titles carry markup that marks the match.
+    let plain = |t: &str| {
+        gtk4::pango::parse_markup(t, '\0')
+            .map(|(_, text, _)| text.to_string())
+            .unwrap_or_else(|_| t.to_string())
+    };
+    widgets(view)
         .into_iter()
-        .filter(|w| w.downcast_ref::<adw::PreferencesRow>().is_some_and(|r| r.title() == title))
+        .filter(|w| w.downcast_ref::<adw::PreferencesRow>().is_some_and(|r| plain(&r.title()) == title))
         .find_map(|w| w.downcast::<T>().ok())
         .unwrap_or_else(|| panic!("no settings row {title:?}"))
+}
+
+#[test]
+fn settings_is_a_full_window_view_with_categories_search_and_back() {
+    if !have_input() {
+        return;
+    }
+    gtk4::test_synced(|| {
+        let h = Harness::new("settings-view");
+        let p = h.app.focused_pane().unwrap();
+        let term = h.app.inner.borrow().panes[&p].term.clone();
+        let sidebar = h.app.sidebar_list.clone();
+        h.app.run_action("settings");
+        let view = named_widget(&h.app.window, "settings-view");
+        assert!(wait_until(&|| view.is_mapped() && !sidebar.is_mapped() && !term.is_mapped(), 3));
+        let search = named_widget(&view, "settings-search").downcast::<gtk4::SearchEntry>().unwrap();
+        assert!(
+            wait_until(&|| search.has_focus() || search.focus_child().is_some(), 2),
+            "search has the focus"
+        );
+        let crumb = || {
+            widgets(&view)
+                .into_iter()
+                .filter(|w| w.has_css_class("settings-crumb"))
+                .find_map(|w| w.downcast::<gtk4::Label>().ok())
+                .unwrap()
+                .label()
+                .to_string()
+        };
+        assert_eq!(crumb(), "Appearance");
+
+        // A category shows its page and the breadcrumb follows.
+        click_widget(&h, &named_widget(&view, "settings-nav-shortcuts"));
+        pump(250);
+        assert_eq!(crumb(), "Shortcuts");
+        let row = |title: &str| settings_row::<gtk4::Widget>(&view, title);
+        assert!(row("Open folder as workspace").is_mapped());
+
+        // Search lists the matching rows of every category on one page,
+        // grouped "Category › Section", the match marked.
+        search.set_text("autosave");
+        pump(300);
+        assert_eq!(crumb(), "Search", "one list of results");
+        let autosave = settings_row::<adw::PreferencesRow>(&view, "Autosave files");
+        assert!(autosave.is_mapped());
+        assert!(autosave.title().contains("<span"), "the match is marked: {}", autosave.title());
+        let results = named_widget(&view, "settings-pages")
+            .downcast::<gtk4::Stack>()
+            .unwrap()
+            .child_by_name("search")
+            .unwrap();
+        assert!(
+            label_texts(&results).iter().any(|l| l.starts_with("Editor ›")),
+            "{:?}",
+            label_texts(&results)
+        );
+        assert!(!row("Editor command").is_mapped(), "rows that do not match are hidden");
+        let nav_visible = |id: &str| named_widget(&view, &format!("settings-nav-{id}")).is_visible();
+        assert!(nav_visible("editor") && !nav_visible("shortcuts") && !nav_visible("appearance"));
+        search.set_text("no such setting at all");
+        pump(300);
+        assert_eq!(crumb(), "Search");
+        assert!(label_texts(&view).iter().any(|l| l == "No settings match"));
+
+        // Esc clears the search first, then goes back to the app.
+        search.grab_focus();
+        xdo(&["key", "Escape"]);
+        pump(200);
+        assert_eq!(search.text(), "");
+        assert!(nav_visible("shortcuts") && row("Editor command").is_visible());
+        assert_eq!(autosave.title(), "Autosave files", "titles are unmarked again");
+        assert_ne!(crumb(), "Search", "back on a category page");
+        xdo(&["key", "Escape"]);
+        assert!(wait_until(&|| !view.is_mapped() && term.is_mapped() && term.has_focus(), 3));
+
+        // Opened again: fresh, on its first page; Back to app returns too.
+        h.app.run_action("settings");
+        let view = named_widget(&h.app.window, "settings-view");
+        let back = named_widget(&view, "settings-back");
+        // Mapped comes before laid out: wait for a size before aiming at it.
+        assert!(wait_until(&|| view.is_mapped() && back.width() > 0, 3));
+        click_widget(&h, &back);
+        assert!(wait_until(&|| !view.is_mapped() && sidebar.is_mapped(), 3));
+    });
+}
+
+#[test]
+fn usage_status_bar_popover_switches_counts_details_and_opens_its_settings() {
+    if !have_input() {
+        return;
+    }
+    gtk4::test_synced(|| {
+        let h = Harness::new("usage-popover");
+        let config_file = || std::fs::read_to_string(h.root.join("config/oxishell/config.toml")).unwrap_or_default();
+        let status = named_widget(&h.app.window, "usage-status").downcast::<gtk4::MenuButton>().unwrap();
+        pump(200);
+        assert!(!status.is_visible(), "no agent session: nothing in the status bar");
+
+        // Keep a mock Claude process in the foreground so the metadata worker
+        // still sees an active provider while the popover is exercised.
+        let p = h.app.focused_pane().unwrap();
+        let claude = h.root.join("claude");
+        std::fs::copy("/bin/sleep", &claude).unwrap();
+        h.app.inner.borrow().panes[&p].send_input(format!("{} 120\n", claude.display()).as_bytes());
+        assert!(wait_until(&|| h.app.inner.borrow().panes[&p].fg_agent == Some("claude"), 8));
+        let now = glib::DateTime::now_local().unwrap().to_unix();
+        let window = |used: f64, secs: i64| {
+            Some(oxishell::usage::Window {
+                used_percent: used,
+                resets_at: Some(now + secs),
+            })
+        };
+        h.app.usage_footer.claude.borrow_mut().update(
+            p,
+            oxishell::usage::Usage {
+                five_hour: window(32.0, 2 * 3600 + 600),
+                weekly: window(86.0, 4 * 86400),
+            },
+        );
+        h.app.refresh();
+        assert!(wait_until(&|| status.is_mapped() && status.width() > 0, 3));
+        assert!(
+            wait_until(&|| label_texts(&status).iter().any(|l| l == "32"), 2),
+            "{:?}",
+            label_texts(&status)
+        );
+
+        // The popover: one row per agent with a session, compact by default.
+        click_widget(&h, &status);
+        let pop = status.popover().unwrap();
+        assert!(wait_until(&|| pop.is_mapped(), 2));
+        let row = named_widget(&pop, "usage-row-claude");
+        assert!(wait_until(&|| row.width() > 0, 2));
+        assert!(!named_widget(&pop, "usage-row-codex").is_visible());
+        let details = row.parent().unwrap().last_child().unwrap().downcast::<gtk4::Revealer>().unwrap();
+        assert!(!details.reveals_child());
+        assert!(
+            wait_until(&|| label_texts(&row).iter().any(|l| l == "32"), 2),
+            "the number counts up to 32"
+        );
+
+        // Each card opens in place and can be collapsed independently.
+        click_widget(&h, &row);
+        assert!(wait_until(&|| details.reveals_child(), 2));
+        assert!(named_widget(&details, "usage-add-account-claude").is_mapped());
+        assert!(wait_until(&|| details.is_child_revealed(), 2));
+        click_widget(&h, &row);
+        assert!(wait_until(&|| !details.reveals_child() && !details.is_child_revealed(), 2));
+
+        // Show all limits expands every card and remembers the preference.
+        click_widget(&h, &named_widget(&pop, "usage-detailed"));
+        assert!(wait_until(&|| details.is_child_revealed(), 2));
+        assert!(config_file().contains("detailed = true"), "{}", config_file());
+
+        // Used ⇅ Left flips every number.
+        named_widget(&pop, "usage-count").downcast::<gtk4::Button>().unwrap().emit_clicked();
+        assert!(
+            wait_until(&|| label_texts(&row).iter().any(|l| l == "68"), 2),
+            "{:?}",
+            label_texts(&row)
+        );
+        assert!(wait_until(&|| label_texts(&status).iter().any(|l| l == "68"), 2));
+        assert!(config_file().contains("show = \"left\""), "{}", config_file());
+
+        // The weekly number and data freshness are shown inside the same card.
+        assert!(
+            wait_until(&|| label_texts(&details).iter().any(|l| l == "14"), 2),
+            "{:?}",
+            label_texts(&details)
+        );
+        assert!(label_texts(&details).iter().any(|text| text.starts_with("Updated ")));
+
+        // The link opens Settings on Stats & usage.
+        click_widget(&h, &named_widget(&pop, "usage-details-link"));
+        let view = named_widget(&h.app.window, "settings-view");
+        assert!(wait_until(&|| view.is_mapped() && !pop.is_visible(), 3));
+        let crumb = widgets(&view)
+            .into_iter()
+            .filter(|w| w.has_css_class("settings-crumb"))
+            .find_map(|w| w.downcast::<gtk4::Label>().ok())
+            .unwrap();
+        assert_eq!(crumb.label(), "Stats & usage");
+        assert!(named_widget(&view, "usage-track-claude").is_mapped(), "the provider card's switch");
+    });
 }
 
 #[test]
@@ -2060,13 +2693,19 @@ fn deep_settings_rows_for_the_new_options_work_with_the_keyboard() {
         let h = Harness::new("settings-deep");
         let config_file = || std::fs::read_to_string(h.root.join("config/oxishell/config.toml")).unwrap();
 
-        // Open Settings with its real shortcut.
+        // Open Settings with its real shortcut: it takes the whole window.
         xdo(&["key", "ctrl+comma"]);
-        assert!(wait_until(
-            &|| find_descendant::<adw::PreferencesDialog>(h.app.window.upcast_ref()).is_some(),
-            3
-        ));
-        let dialog: adw::PreferencesDialog = find_descendant(h.app.window.upcast_ref()).unwrap();
+        let settings_view = || {
+            widgets(&h.app.window)
+                .into_iter()
+                .find(|w| w.widget_name() == "settings-view" && w.is_mapped())
+        };
+        assert!(wait_until(&|| settings_view().is_some(), 3));
+        let dialog = settings_view().unwrap();
+        let open_page = |id: &str| {
+            click_widget(&h, &named_widget(&dialog, &format!("settings-nav-{id}")));
+            pump(250);
+        };
 
         // Every new option has its row, with the documented defaults.
         let editor: adw::EntryRow = settings_row(&dialog, "Editor command");
@@ -2087,8 +2726,8 @@ fn deep_settings_rows_for_the_new_options_work_with_the_keyboard() {
         screenshot(&dialog, "settings-1-appearance-opacity");
 
         // Editor command: type it and press Enter (the apply button).
-        dialog.set_visible_page_name("terminal");
-        pump(200);
+        open_page("editor");
+        assert!(editor.is_mapped());
         editor.grab_focus();
         pump(100);
         xdo(&["type", "--delay", "20", "nano"]);
@@ -2105,8 +2744,8 @@ fn deep_settings_rows_for_the_new_options_work_with_the_keyboard() {
         screenshot(&dialog, "settings-2-terminal-editor");
 
         // Usage limit alerts: Space toggles it off and it is saved.
-        dialog.set_visible_page_name("notifications");
-        pump(200);
+        open_page("notifications");
+        assert!(alerts.is_mapped());
         alerts.grab_focus();
         pump(100);
         xdo(&["key", "space"]);
@@ -2132,8 +2771,9 @@ fn deep_settings_rows_for_the_new_options_work_with_the_keyboard() {
         pump(300);
         assert_eq!(h.app.inner.borrow().config.appearance.opacity, 80);
         assert!(h.app.theme_css.to_str().contains(".oxishell-window"));
-        dialog.close();
-        pump(200);
+        // Settings shortcut again: back to the app.
+        xdo(&["key", "ctrl+comma"]);
+        assert!(wait_until(&|| settings_view().is_none(), 3));
         std::env::remove_var("OXISHELL_UPDATE_URL");
     });
 }
@@ -4226,11 +4866,16 @@ fn tab_bar_new_switch_and_close() {
         };
         assert_eq!(by_class(&h, "tab-bar").len(), 1, "one tab bar for the workspace");
         assert_eq!(by_class(&h, "tab").len(), 1);
+        // "+" opens the launcher; its first quick action is a terminal.
         h.point(&by_class(&h, "tab-new")[0]);
         xdo(&["click", "1"]);
         pump(400);
+        assert_eq!(ws_tabs(&h, wid).0.len(), 1, "the launcher opens no tab by itself");
+        click_widget(&h, &by_class(&h, "launcher-terminal")[0]);
+        pump(250);
         let (tabs, shown) = ws_tabs(&h, wid);
         assert_eq!(tabs.len(), 2);
+        assert!(by_class(&h, "launcher-terminal").is_empty(), "the launcher closes");
         assert_eq!(shown, tabs[1], "the new tab is shown");
         let q = h.app.focused_pane().unwrap();
         assert_ne!(q, p);
@@ -4255,6 +4900,61 @@ fn tab_bar_new_switch_and_close() {
         pump(400);
         assert_eq!(ws_tabs(&h, wid).0, vec![tabs[0]]);
         assert!(!h.app.inner.borrow().panes.contains_key(&q));
+    });
+}
+
+#[test]
+fn launcher_search_and_enter_start_an_agent_in_a_new_tab() {
+    if !have_input() {
+        return;
+    }
+    gtk4::test_synced(|| {
+        let h = Harness::new("wslauncher");
+        let wid = h.app.inner.borrow().state.active.unwrap();
+        pump(300);
+        h.point(&by_class(&h, "tab-new")[0]);
+        xdo(&["click", "1"]);
+        pump(400);
+        // Selecting an agent reveals its options inside the launcher.
+        let fly_shown = |h: &Harness| {
+            by_class(h, "launcher-options")
+                .first()
+                .and_then(|f| f.parent())
+                .and_downcast::<gtk4::Revealer>()
+                .is_some_and(|r| r.reveals_child())
+        };
+        assert!(!fly_shown(&h), "no options before an agent is picked");
+        let search = by_class(&h, "launcher-search")[0].clone().downcast::<gtk4::SearchEntry>().unwrap();
+        click_widget(&h, &by_class(&h, "launcher-agent-claude")[0]);
+        pump(400);
+        assert!(fly_shown(&h), "choosing Claude Code shows its options");
+        let options = &by_class(&h, "launcher-options")[0];
+        assert!(label_texts(options).iter().any(|t| t == "Claude Code"));
+        assert!(label_texts(options).iter().any(|t| t == "Effort"));
+        assert_eq!(ws_tabs(&h, wid).0.len(), 1, "choosing a provider does not launch it");
+        // The search field has focus: filter to Codex and run it.
+        search.grab_focus();
+        xdo(&["type", "--delay", "40", "codex"]);
+        pump(400);
+        assert_eq!(search.text(), "codex", "the search field has the keyboard");
+        assert!(!by_class(&h, "launcher-agent-codex").is_empty(), "Codex is listed");
+        assert!(by_class(&h, "launcher-agent-claude").is_empty(), "others are filtered out");
+        assert!(fly_shown(&h), "the only match shows its options");
+        xdo(&["key", "Return"]);
+        // Too soon for the new shell to be idle at its prompt, so the command
+        // still waits in the new pane's input queue (pane.rs delivers it then).
+        pump(120);
+        let (tabs, shown) = ws_tabs(&h, wid);
+        assert_eq!(tabs.len(), 2, "a new tab");
+        assert_eq!(shown, tabs[1]);
+        let p = h.app.focused_pane().unwrap();
+        let queued = {
+            let i = h.app.inner.borrow();
+            let q = i.panes[&p].pending_input.borrow().clone();
+            q.map(|q| String::from_utf8_lossy(&q).into_owned())
+        };
+        assert_eq!(queued.as_deref(), Some("codex\n"), "the agent command is typed into the new tab");
+        assert!(by_class(&h, "launcher-search").is_empty(), "the launcher closes");
     });
 }
 
@@ -4503,6 +5203,53 @@ fn dragging_a_tab_reorders_it() {
 }
 
 #[test]
+fn a_dragged_tab_lifts_and_esc_puts_it_back() {
+    if !have_input() {
+        return;
+    }
+    gtk4::test_synced(|| {
+        let h = Harness::new("wstabdragesc");
+        let wid = h.app.inner.borrow().state.active.unwrap();
+        let first = ws_tabs(&h, wid).0[0];
+        let (t1, _) = h.app.new_tab(Some(wid), None).unwrap();
+        let (t2, _) = h.app.new_tab(Some(wid), None).unwrap();
+        pump(400);
+        // Every tab is the same height as the bar, whatever its title.
+        let heights: Vec<i32> = [first, t1, t2].iter().map(|t| tab_of(&h, *t).height()).collect();
+        assert!(heights.iter().all(|v| *v == heights[0]), "{heights:?}");
+        h.app.rename_tab(t1, Some("a much longer tab title than fits in one tab")).unwrap();
+        pump(200);
+        assert_eq!(
+            tab_of(&h, t1).width(),
+            tab_of(&h, t2).width(),
+            "a long title does not widen its tab"
+        );
+
+        let (x, y) = at(&h, &tab_of(&h, first), 0.5);
+        xdo(&["mousemove", "--window", &h.window, &x.to_string(), &y.to_string()]);
+        pump(60);
+        xdo(&["mousedown", "1"]);
+        pump(60);
+        // Under the threshold nothing lifts.
+        xdo(&["mousemove_relative", "--", "3", "0"]);
+        pump(60);
+        assert!(!tab_of(&h, first).has_css_class("lifted"));
+        for _ in 0..12 {
+            xdo(&["mousemove_relative", "--", "25", "0"]);
+            pump(25);
+        }
+        pump(100);
+        assert!(tab_of(&h, first).has_css_class("lifted"), "past the threshold the tab lifts");
+        xdo(&["key", "Escape"]);
+        pump(100);
+        xdo(&["mouseup", "1"]);
+        pump(400);
+        assert_eq!(ws_tabs(&h, wid).0, vec![first, t1, t2], "Esc cancels the move");
+        assert!(!tab_of(&h, first).has_css_class("lifted"));
+    });
+}
+
+#[test]
 fn ctrl_tab_cycles_tabs_and_ctrl_shift_t_opens_one() {
     if !have_input() {
         return;
@@ -4652,14 +5399,18 @@ fn double_clicking_a_tab_renames_it() {
     });
 }
 
-/// Pump for `ms`, but give up on draining a busy main loop (a focus or
-/// layout loop would otherwise hang the test instead of failing it).
+/// Drain ready events, failing if they continuously reschedule themselves.
+#[track_caller]
 fn pump_bounded(ms: u64) {
     let context = glib::MainContext::default();
     let until = Instant::now() + Duration::from_millis(ms);
     while Instant::now() < until {
-        let slice = Instant::now() + Duration::from_millis(20);
-        while context.pending() && Instant::now() < slice {
+        // Tab creation runs a 180 ms enter animation plus initial layout and
+        // shell startup; allow up to 1 s for a single burst to drain under
+        // software rendering while still catching an infinite main-loop spin.
+        let deadline = Instant::now() + Duration::from_millis(1000);
+        while context.pending() {
+            assert!(Instant::now() < deadline, "the main loop did not drain within 1000 ms");
             context.iteration(false);
         }
         std::thread::sleep(Duration::from_millis(2));
@@ -4683,45 +5434,250 @@ fn switching_back_before_a_new_tab_is_shown_settles() {
         pump_bounded(1500);
         assert_eq!(ws_tabs(&h, wid).1, first, "the first tab stays shown");
         assert_eq!(h.app.focused_pane(), Some(p));
-        let context = glib::MainContext::default();
-        let mut busy = 0;
-        for _ in 0..50 {
-            if context.pending() {
-                busy += 1;
-                context.iteration(false);
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(busy < 25, "the main loop must go idle, it was busy in {busy}/50 checks");
+        pump_bounded(500);
+        assert_eq!(ws_tabs(&h, wid).1, first, "later events do not switch tabs");
+        assert_eq!(h.app.focused_pane(), Some(p), "later events do not change focus");
     });
 }
 
 #[test]
-fn workspace_rows_show_no_ports_git_branch_or_folder() {
+fn workspace_rows_show_the_branch_and_folder_but_no_ports() {
     if !have_input() {
         return;
     }
     gtk4::test_synced(|| {
         let h = Harness::new("wsrowclean");
-        let p = h.app.focused_pane().unwrap();
-        pump(300);
+        let repo = h.root.join("home/shop");
+        std::fs::create_dir_all(repo.join("api")).unwrap();
+        assert!(Command::new("git")
+            .args(["init", "-q", "-b", "feature/auth"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+        let (storefront, root_pane) = h.app.new_workspace(Some("storefront"), Some(repo.clone())).unwrap();
+        let (_, p) = h.app.new_workspace(Some("payments"), Some(repo.join("api"))).unwrap();
+        let card = |name: &str| {
+            let mut i = 0;
+            while let Some(row) = h.app.sidebar_list.row_at_index(i) {
+                let row: gtk4::Widget = row.upcast();
+                if widget_text(&row).contains(name) {
+                    return row;
+                }
+                i += 1;
+            }
+            panic!("no card {name}")
+        };
+        assert!(wait_until(
+            &|| {
+                let i = h.app.inner.borrow();
+                [root_pane, p].iter().all(|x| i.panes[x].cwd.is_some())
+            },
+            8
+        ));
+        // A listening port is never shown on the card.
+        h.app.inner.borrow_mut().panes.get_mut(&p).unwrap().ports = vec![8020];
+        h.app.refresh();
+        // Under its project the card names the folder relative to it, and
+        // nothing more at the project's root (the header names that).
+        assert!(
+            wait_until(&|| widget_text(&card("payments")).contains("feature/auth · api"), 8),
+            "branch and folder: {}",
+            widget_text(&card("payments"))
+        );
+        let sub = widget_text(&card("payments"));
+        assert!(sub.contains("feature/auth · api"), "branch and folder: {sub}");
+        assert!(!sub.contains("8020") && !sub.contains("ports"), "no ports: {sub}");
+        // Inactive workspaces are polled every 15 s; the active one every 3 s.
+        h.app.select_workspace(storefront);
+        assert!(
+            wait_until(&|| widget_text(&card("storefront")).contains("feature/auth"), 8),
+            "{}",
+            widget_text(&card("storefront"))
+        );
+        assert!(!widget_text(&card("storefront")).contains(" · "), "no folder at the project root");
+        // The cards hang under the group's header; the last one ends the guide.
+        let (first, last) = (card("storefront"), card("payments"));
+        assert!(first.has_css_class("ws-in-group") && !first.has_css_class("ws-last-in-group"));
+        assert!(last.has_css_class("ws-last-in-group"));
+    });
+}
+
+#[test]
+fn explorer_find_searches_names_and_contents_and_opens_a_hit_at_its_line() {
+    if !have_input() {
+        return;
+    }
+    gtk4::test_synced(|| {
+        let h = Harness::new("project-find");
+        let repo = h.root.join("home/finder");
+        let src = repo.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(repo.join("target")).unwrap();
+        assert!(Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+        std::fs::write(repo.join(".gitignore"), "target/\n").unwrap();
+        std::fs::write(src.join("main.rs"), "fn main() {\n    start();\n    needle_here();\n}\n").unwrap();
+        std::fs::write(src.join("lib.rs"), "pub fn start() {}\n").unwrap();
+        std::fs::write(repo.join("target/built.rs"), "needle_here\n").unwrap();
+
+        let (_, _) = h.app.new_workspace(Some("finder"), Some(repo.clone())).unwrap();
+        let page = h.app.stack.visible_child().unwrap();
+        h.app.run_action("explore-project");
+        let tree = named_widget(&page, "project-tree").downcast::<gtk4::ListView>().unwrap();
+        assert!(wait_until(&|| tree.is_mapped() && label_texts(&tree).iter().any(|l| l == "src"), 6));
+        let find = named_widget(&page, "project-find").downcast::<gtk4::SearchEntry>().unwrap();
+        let results = named_widget(&page, "project-results");
+        // Result labels mark the match; compare their plain text.
+        let shown = || {
+            if !results.is_mapped() {
+                return Vec::new();
+            }
+            label_texts(&results)
+                .into_iter()
+                .map(|t| gtk4::pango::parse_markup(&t, '\0').map_or(t.clone(), |(_, plain, _)| plain.to_string()))
+                .collect::<Vec<_>>()
+        };
+
+        // Names: files whose name matches, with their folder.
+        find.set_text("main");
+        assert!(wait_until(&|| shown().iter().any(|l| l == "main.rs"), 6), "{:?}", shown());
+        assert!(!shown().iter().any(|l| l == "lib.rs"), "{:?}", shown());
+
+        // Contents: lines that match, ignored folders left out.
+        named_widget(&page, "project-find-contents")
+            .downcast::<gtk4::ToggleButton>()
+            .unwrap()
+            .set_active(true);
+        find.set_text("needle_here");
+        assert!(
+            wait_until(&|| shown().iter().any(|l| l.contains("needle_here();")), 6),
+            "{:?}",
+            shown()
+        );
+        assert!(shown().iter().any(|l| l.contains("main.rs")), "{:?}", shown());
+        assert!(!shown().iter().any(|l| l.contains("built.rs")), "target/ is ignored: {:?}", shown());
+
+        // Enter opens the first hit as a preview at its line.
+        find.emit_by_name::<()>("activate", &[]);
+        assert!(wait_until(&|| shown_editor(&page).is_some(), 4));
+        assert_eq!(file_tabs(&page), [("main.rs".to_string(), true)]);
+        let buffer = shown_editor(&page).unwrap().buffer();
+        let line = || buffer.iter_at_mark(&buffer.get_insert()).line();
+        assert!(wait_until(&|| line() == 2, 4), "on the matching line, not {}", line());
+        let position = named_widget(&h.app.window, "status-position").downcast::<gtk4::Label>().unwrap();
+        assert!(
+            wait_until(&|| position.is_visible() && position.label().starts_with("Ln 3, Col 1"), 3),
+            "{}",
+            position.label()
+        );
+
+        // Clearing the search brings the tree back; Collapse All closes it.
+        find.set_text("");
+        assert!(wait_until(&|| tree.is_mapped(), 3));
+        let model = tree.model().and_downcast::<gtk4::SingleSelection>().unwrap();
+        let rows = model.model().and_downcast::<gtk4::TreeListModel>().unwrap();
+        let top = rows.n_items();
+        let folder = (0..top).find(|&i| rows.row(i).unwrap().is_expandable()).expect("a folder");
+        rows.row(folder).unwrap().set_expanded(true);
+        assert!(wait_until(&|| rows.n_items() > top, 3));
+        named_widget(&page, "project-collapse")
+            .downcast::<gtk4::Button>()
+            .unwrap()
+            .emit_clicked();
+        assert!(wait_until(&|| rows.n_items() == top, 3), "{} rows, {top} before", rows.n_items());
+    });
+}
+
+#[test]
+fn sidebar_search_and_filter_narrow_the_workspace_list() {
+    if !have_input() {
+        return;
+    }
+    gtk4::test_synced(|| {
+        let h = Harness::new("ws-search");
+        let (_, agent_pane) = h.app.new_workspace(Some("billing-api"), None).unwrap();
+        h.app.new_workspace(Some("docs"), None).unwrap();
         {
             let mut i = h.app.inner.borrow_mut();
-            let pane = i.panes.get_mut(&p).unwrap();
-            pane.git = Some(oxishell::meta::GitInfo {
-                branch: "feature/auth".into(),
-                changes: 2,
-                ..Default::default()
-            });
-            pane.ports = vec![8020];
+            i.panes.get_mut(&agent_pane).unwrap().fg_agent = Some("claude");
         }
         h.app.refresh();
-        pump(100);
-        let row: gtk4::Widget = h.app.sidebar_list.row_at_index(0).unwrap().upcast();
-        let text = widget_text(&row);
-        assert!(!text.contains("feature/auth") && !text.contains('⎇'), "no git branch: {text}");
-        assert!(!text.contains("8020") && !text.contains("ports"), "no ports: {text}");
-        let cwd = h.app.inner.borrow().panes[&p].cwd.clone().unwrap();
-        assert!(!text.contains(&oxishell::meta::display_path(&cwd)), "no folder path: {text}");
+        pump(300);
+        let list = h.app.sidebar_list.clone();
+        let visible = || {
+            let mut names = Vec::new();
+            let mut i = 0;
+            while let Some(row) = list.row_at_index(i) {
+                if row.is_visible() {
+                    names.push(widget_text(row.upcast_ref()));
+                }
+                i += 1;
+            }
+            names
+        };
+        let shows = |name: &str| visible().iter().any(|t| t.contains(name));
+        assert!(shows("billing-api") && shows("docs") && shows("Workspace 1"));
+
+        let search = named_widget(&h.app.window, "ws-search").downcast::<gtk4::SearchEntry>().unwrap();
+        search.set_text("bill");
+        assert!(
+            wait_until(&|| shows("billing-api") && !shows("docs") && !shows("Workspace 1"), 3),
+            "{:?}",
+            visible()
+        );
+        search.set_text("");
+        assert!(wait_until(&|| shows("docs") && shows("Workspace 1"), 3));
+
+        // Filter: only the workspaces running an agent.
+        let filter = named_widget(&h.app.window, "ws-filter").downcast::<gtk4::MenuButton>().unwrap();
+        let popover = filter.popover().unwrap();
+        let option = |label: &str| {
+            widgets(&popover)
+                .into_iter()
+                .filter_map(|w| w.downcast::<gtk4::CheckButton>().ok())
+                .find(|c| c.label().as_deref() == Some(label))
+                .unwrap()
+        };
+        option("With agents").set_active(true);
+        assert!(wait_until(&|| shows("billing-api") && !shows("docs"), 3), "{:?}", visible());
+        option("All workspaces").set_active(true);
+        assert!(wait_until(&|| shows("docs") && shows("billing-api"), 3));
+    });
+}
+
+#[test]
+fn the_command_palette_is_available_from_the_shortcut_without_a_tab_bar_button() {
+    if !have_input() {
+        return;
+    }
+    gtk4::test_synced(|| {
+        let h = Harness::new("tab-command");
+        pump(300);
+        let bar = by_class(&h, "tab-bar").into_iter().find(|w| w.is_mapped()).unwrap();
+        assert!(!widgets(&bar).into_iter().any(|widget| {
+            widget
+                .downcast::<gtk4::Button>()
+                .is_ok_and(|button| button.action_name().as_deref() == Some("app.command-palette"))
+        }));
+        xdo(&["key", "ctrl+shift+p"]);
+        let palette = || {
+            gtk4::Window::list_toplevels()
+                .into_iter()
+                .flat_map(|w| widgets(&w))
+                .any(|w| w.has_css_class("palette-list") && w.is_mapped())
+        };
+        assert!(wait_until(&palette, 3), "the palette opens");
+        xdo(&["key", "Escape"]);
+        assert!(wait_until(&|| !palette(), 3));
+        // Leave the pointer outside where the next test's window opens: one
+        // that maps under a resting pointer misses its first click.
+        pump(300);
+        xdo(&["mousemove", "4000", "4000"]);
+        pump(200);
     });
 }

@@ -1,4 +1,6 @@
-//! App-local Hack fonts, also used by Warp. No system font installation.
+//! App-local fonts: Inter for the interface (tabs, sidebar, settings) and Hack
+//! for terminals and the editor. Registered for this process only, the same on
+//! Linux (fontconfig) and macOS (CoreText); nothing is installed system-wide.
 
 use std::ffi::c_void;
 use std::os::unix::ffi::OsStrExt;
@@ -85,7 +87,9 @@ fn register_fonts() -> Result<(), String> {
             "Hack-BoldItalic.ttf",
             include_bytes!("../../data/fonts/Hack-BoldItalic.ttf").as_slice(),
         ),
+        ("InterVariable.ttf", include_bytes!("../../data/fonts/InterVariable.ttf").as_slice()),
         ("LICENSE.md", include_bytes!("../../data/fonts/LICENSE.md").as_slice()),
+        ("LICENSE-Inter.txt", include_bytes!("../../data/fonts/LICENSE-Inter.txt").as_slice()),
         ("NOTICE.md", include_bytes!("../../data/fonts/NOTICE.md").as_slice()),
     ] {
         let path = dir.join(name);

@@ -56,6 +56,7 @@ pub const AGENTS: &[(&str, &[&str])] = &[
     ("codex", &["codex"]),
     ("opencode", &["opencode"]),
     ("gemini", &["gemini"]),
+    ("agy", &["agy"]),
     ("qoder", &["qodercli"]),
     ("cursor", &["cursor-agent"]),
     ("amp", &["amp"]),
@@ -77,6 +78,12 @@ pub fn agent_for_process(comm: &str, argv: &[String]) -> Option<&'static str> {
         .iter()
         .find(|(_, bins)| names.iter().any(|n| bins.contains(&n.as_str())))
         .map(|(id, _)| *id)
+}
+
+/// Identify the agent leading a foreground process group.
+pub fn agent_at_pid(pid: i32) -> Option<&'static str> {
+    let name = comm(pid)?;
+    agent_for_process(&name, &[]).or_else(|| agent_for_process(&name, &cmdline(pid)))
 }
 
 /// Map pid -> parent pid for every process.
@@ -332,6 +339,7 @@ mod tests {
     #[test]
     fn agent_identification() {
         assert_eq!(agent_for_process("claude", &[]), Some("claude"));
+        assert_eq!(agent_for_process("agy", &[]), Some("agy"));
         assert_eq!(
             agent_for_process("node", &["node".into(), "/usr/lib/node_modules/.bin/codex".into()]),
             Some("codex")

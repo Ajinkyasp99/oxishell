@@ -61,6 +61,7 @@ pub struct Update {
     git: Option<Option<GitInfo>>,
     ports: Option<Vec<u16>>,
     fg_agent: Option<&'static str>,
+    fg_agent_group: Option<i32>,
     fg_program: Option<String>,
     python_env: Option<String>,
     /// Commands the shell ran since the last update (from its history log).
@@ -393,7 +394,7 @@ pub fn spawn() -> (std::sync::mpsc::Sender<Job>, async_channel::Receiver<Update>
                 for (job, signal) in jobs.into_iter().zip(signals) {
                     let fg = meta::foreground_pgrp(job.pty_fd).filter(|p| *p > 0);
                     let cwd = fg.and_then(meta::cwd_of).or_else(|| meta::cwd_of(job.shell_pid));
-                    let fg_agent = fg.and_then(|p| meta::comm(p).and_then(|c| meta::agent_for_process(&c, &meta::cmdline(p))));
+                    let fg_agent = fg.filter(|p| *p != job.shell_pid).and_then(meta::agent_at_pid);
                     let git = signal.map(|(integrated, prompted)| {
                         cwd.as_ref()
                             .and_then(|c| git_backoff.get(c, !integrated, prompted, now, || meta::git_info(c)))
@@ -423,6 +424,7 @@ pub fn spawn() -> (std::sync::mpsc::Sender<Job>, async_channel::Receiver<Update>
                             git,
                             ports,
                             fg_agent,
+                            fg_agent_group: fg.filter(|_| fg_agent.is_some()),
                             fg_program,
                             python_env: crate::shellint::read_env(&job.env_file),
                             commands,
@@ -488,11 +490,19 @@ pub fn attach(app: &AppRc, rx: async_channel::Receiver<Update>) {
                         changed = true;
                     }
                 }
-                if p.fg_agent != u.fg_agent {
+                if (p.fg_agent != u.fg_agent || p.fg_agent_group != u.fg_agent_group)
+                    && u.fg_agent_group.is_none_or(|group| p.foreground_job() == Some(group))
+                {
                     let had_agent = p.agent_id().is_some();
                     p.fg_agent = u.fg_agent;
+                    p.fg_agent_group = u.fg_agent_group;
                     match (had_agent, p.agent_id().is_some()) {
-                        (false, true) => p.agent_started(),
+                        (false, true) => {
+                            p.agent_started();
+                            if let Some(agent) = p.agent_id() {
+                                super::activity::agent_started(agent);
+                            }
+                        }
                         (true, false) => p.clear_agent_info(),
                         _ => {}
                     }

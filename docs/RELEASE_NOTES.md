@@ -1,5 +1,19 @@
 # Release notes
 
+## 1.0.0 — 2026-12-08
+
+- **Workspace and tab redesign:** group workspaces by repository, customize project names and icons,
+  search and filter workspaces, and reorder tabs. The new tab launcher opens terminals, splits, folders,
+  Compose files and agent sessions.
+- **Editor tabs and project search:** open files in preview or permanent tabs with syntax highlighting,
+  line numbers, autosave and a diff view. Search project files by name or contents from the explorer.
+- **Antigravity CLI support:** detect `agy` sessions and install hooks for agent state and notifications
+  with `oxi hooks install agy`.
+- **Agent limits and local statistics:** view Claude Code and Codex usage limits in the status bar and
+  see locally recorded session and token statistics in Settings → Stats & usage.
+- **Redesigned settings:** browse categories, search settings across categories, and compare Linux and
+  macOS shortcut defaults.
+
 ## 0.7.0 — 2026-11-27
 
 - **Project Explorer and file editor:** open the explorer from the folder button in the header, the main menu

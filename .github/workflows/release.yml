@@ -53,7 +53,7 @@ jobs:
         timeout-minutes: 15
         run: |
           scripts/ci-apt-install.sh \
-            build-essential pkg-config libgtk-4-dev libadwaita-1-dev libvte-2.91-gtk4-dev dpkg-dev
+            build-essential pkg-config libgtk-4-dev libadwaita-1-dev libvte-2.91-gtk4-dev libgtksourceview-5-dev dpkg-dev
       - uses: dtolnay/rust-toolchain@stable
       - name: Build .deb
         run: |
@@ -88,7 +88,7 @@ jobs:
         timeout-minutes: 20
         # vte3 stays: it installs the libraries the ICU-free VTE build needs.
         # meson and ninja run that build.
-        run: brew install gtk4 libadwaita vte3 librsvg adwaita-icon-theme pkgconf dylibbundler meson ninja
+        run: brew install gtk4 libadwaita vte3 gtksourceview5 librsvg adwaita-icon-theme pkgconf dylibbundler meson ninja
       - name: Homebrew gtk4 version (VTE cache key)
         id: gtk4
         run: |

@@ -1,10 +1,34 @@
-/* oxishell styling. Uses libadwaita named colors so light/dark both work. */
+/* oxishell styling. Uses libadwaita named colors so light/dark both work.
+
+   Design tokens: sizes, radii, type and motion are written as var() references and
+   expanded by tokens.rs before this file loads (GTK 4.14 has no CSS
+   variables). Spacing is a 4/8 scale (--s1..--s6 = 4..32px), radii --r1..--r4
+   (4, 6, 8, 12px), type --fs1..--fs5 (11..20px), fixed heights --tab-h 36px,
+   --row-h and --bar-h 24px, motion --t-fast 120ms, --t-norm 180ms, --t-slow
+   250ms with one --ease curve. Long attention effects (focus flash, landing,
+   pulses) keep their own lengths on purpose.
+
+   Colours below are mixed from the theme's own named colours, so every theme
+   and both light and dark keep working. */
+@define-color oxi_fg_2 alpha(@window_fg_color, 0.72);
+@define-color oxi_fg_3 alpha(@window_fg_color, 0.5);
+@define-color oxi_hover alpha(@window_fg_color, 0.05);
+@define-color oxi_active alpha(@window_fg_color, 0.085);
+@define-color oxi_line alpha(@window_fg_color, 0.08);
+@define-color oxi_line_2 alpha(@window_fg_color, 0.15);
+@define-color oxi_guide alpha(@window_fg_color, 0.24);
+
+/* Interface text in the bundled UI font. Terminals (VTE sets its own font),
+   the editor and everything styled `monospace` keep the monospace font. */
+window, popover {
+  font-family: var(--ui-font);
+}
 
 .pane {
   border: 2px solid transparent;
   border-radius: 6px;
   margin: 2px;
-  transition: opacity 180ms ease-out, transform 180ms ease-out;
+  transition: opacity var(--t-norm) var(--ease), transform var(--t-norm) var(--ease);
 }
 .pane.focused {
   border-color: alpha(@accent_bg_color, 0.45);
@@ -22,7 +46,7 @@
 /* Pane dividers: quiet until hovered, then the accent shows where to drag. */
 .oxishell-root paned > separator {
   background-color: alpha(currentColor, 0.07);
-  transition: background-color 150ms ease-out;
+  transition: background-color var(--t-fast) var(--ease);
 }
 .oxishell-root paned > separator:hover {
   background-color: alpha(@accent_bg_color, 0.55);
@@ -39,26 +63,27 @@
 .project-files {
   background-color: @sidebar_bg_color;
 }
-/* Explorer file-type icons (ft-*, see file_icons.rs) and git letters.
+/* File-type icons (ft-*, see file_icons.rs) in the explorer and on file
+   tabs, and git letters.
    Colours chosen to read on light and dark themes alike. */
-.project-files .file-icon { color: alpha(currentColor, 0.6); }
-.project-files .file-icon.ft-folder { color: alpha(currentColor, 0.72); }
-.project-files .file-icon.ft-rust { color: #e07a3c; }
-.project-files .file-icon.ft-ts { color: #3b82f6; }
-.project-files .file-icon.ft-js { color: #d4a017; }
-.project-files .file-icon.ft-py { color: #4b8bbe; }
-.project-files .file-icon.ft-go { color: #18a6c9; }
-.project-files .file-icon.ft-code { color: #7c8cde; }
-.project-files .file-icon.ft-web { color: #e4572e; }
-.project-files .file-icon.ft-shell { color: #4caf50; }
-.project-files .file-icon.ft-config { color: #9a7bd1; }
-.project-files .file-icon.ft-doc { color: #6b9bd2; }
-.project-files .file-icon.ft-data { color: #2e9e6b; }
-.project-files .file-icon.ft-image { color: #c062c9; }
-.project-files .file-icon.ft-media { color: #d6577a; }
-.project-files .file-icon.ft-archive { color: #b08850; }
-.project-files .file-icon.ft-lock,
-.project-files .file-icon.ft-dot { color: alpha(currentColor, 0.42); }
+.file-icon { color: alpha(currentColor, 0.6); }
+.file-icon.ft-folder { color: alpha(currentColor, 0.72); }
+.file-icon.ft-rust { color: #e07a3c; }
+.file-icon.ft-ts { color: #3b82f6; }
+.file-icon.ft-js { color: #d4a017; }
+.file-icon.ft-py { color: #4b8bbe; }
+.file-icon.ft-go { color: #18a6c9; }
+.file-icon.ft-code { color: #7c8cde; }
+.file-icon.ft-web { color: #e4572e; }
+.file-icon.ft-shell { color: #4caf50; }
+.file-icon.ft-config { color: #9a7bd1; }
+.file-icon.ft-doc { color: #6b9bd2; }
+.file-icon.ft-data { color: #2e9e6b; }
+.file-icon.ft-image { color: #c062c9; }
+.file-icon.ft-media { color: #d6577a; }
+.file-icon.ft-archive { color: #b08850; }
+.file-icon.ft-lock,
+.file-icon.ft-dot { color: alpha(currentColor, 0.42); }
 .git-mark {
   font-family: monospace;
   font-size: 0.85em;
@@ -86,109 +111,206 @@
   background: transparent;
 }
 .project-files listview row {
-  padding: 3px 8px;
+  min-height: var(--row-h);
+  padding: 0 8px;
 }
-.sidebar-heading {
-  font-size: 0.75em;
-  font-weight: 800;
-  letter-spacing: 0.08em;
-  opacity: 0.6;
-  margin: 10px 14px 4px 14px;
+/* Names / Contents and "Find files" under the explorer header. */
+.project-tools {
+  padding: 0 var(--s2) var(--s2);
+  border-bottom: 1px solid @oxi_line;
+}
+.project-results {
+  background: transparent;
+}
+.project-results > row {
+  min-height: var(--row-h);
+  padding: 3px 8px;
+  border-radius: var(--r1);
+}
+.project-result-sub {
+  font-size: var(--fs1);
+}
+.project-results-note {
+  padding: var(--s3) var(--s3) var(--s1);
+  font-size: var(--fs2);
+}
+/* A workspace card's branch and folder line. */
+.ws-meta {
+  font-family: monospace;
+  font-size: var(--fs1);
+  color: @oxi_fg_3;
+}
+/* Sidebar search above the "Workspaces" heading, and the filter menu. */
+.ws-search {
+  margin: var(--s2) var(--s2) var(--s1);
+  min-height: 30px;
+}
+.ws-filter-menu {
+  padding: var(--s1);
+}
+/* Sidebar (sidebar.rs): a "Workspaces" heading, a header per project
+   group, and a card per workspace. Groups fold with a slide; the chevrons
+   turn with the same motion. */
+.ws-section {
+  min-height: 30px;
+  margin: var(--s2) var(--s2) var(--s1) var(--s2);
+}
+.ws-section-toggle {
+  min-height: 26px;
+  padding: 0 var(--s1);
+  border-radius: var(--r1);
+  font-weight: 600;
+  font-size: var(--fs3);
+  color: @oxi_fg_2;
+}
+.ws-section-toggle:hover {
+  background-color: @oxi_hover;
+  color: @window_fg_color;
+}
+.ws-group-chevron {
+  -gtk-icon-size: 12px;
+  color: @oxi_fg_3;
+  -gtk-icon-transform: rotate(90deg);
+  transition: -gtk-icon-transform var(--t-norm) var(--ease);
+}
+.collapsed .ws-group-chevron {
+  -gtk-icon-transform: none;
+}
+.ws-section-button {
+  min-width: 24px;
+  min-height: 24px;
+  padding: 0 var(--s1);
+  border-radius: var(--r1);
+  color: @oxi_fg_3;
+}
+.ws-section-button:hover {
+  color: @window_fg_color;
+}
+.ws-section-count {
+  font-size: var(--fs1);
+  font-weight: 600;
+  color: @window_fg_color;
+}
+.ws-group-row {
+  margin: var(--s2) var(--s2) 0;
+  border: 1px solid @oxi_line_2;
+  border-radius: var(--r2);
+  background-color: alpha(@window_fg_color, 0.045);
+}
+.ws-group {
+  min-height: 30px;
+  padding: 5px 4px;
+  color: @window_fg_color;
+  border-radius: var(--r2);
+}
+.ws-group:hover {
+  background-color: @oxi_hover;
+}
+.ws-group:not(.collapsed) {
+  background-image: linear-gradient(@oxi_guide, @oxi_guide);
+  background-size: 1px 7px;
+  background-position: 16px bottom;
+  background-repeat: no-repeat;
+}
+.ws-group-add,
+.ws-project-menu > button {
+  min-width: 25px;
+  min-height: 25px;
+  margin-right: var(--s1);
+  padding: 0;
+  border-radius: var(--r1);
+  color: @oxi_fg_2;
+  background-color: @oxi_hover;
+  transition: background-color var(--t-fast) var(--ease);
+}
+.ws-project-menu > button {
+  margin-right: 0;
+  background-color: transparent;
+}
+.ws-group-add:hover,
+.ws-project-menu > button:hover {
+  color: @window_fg_color;
+  background-color: @oxi_active;
+}
+.ws-project-close {
+  color: @error_color;
+}
+.ws-group-emblem {
+  min-width: 24px;
+  min-height: 24px;
+  border-radius: var(--r1);
+  color: @oxi_fg_2;
+  background-color: @oxi_line;
+}
+.ws-group-emblem image {
+  -gtk-icon-size: 14px;
+}
+.ws-group-name {
+  font-size: var(--fs3);
+  font-weight: 700;
+}
+.ws-group-count {
+  font-size: var(--fs1);
+  font-weight: 400;
+  color: @oxi_fg_3;
 }
 .ws-list {
   background: transparent;
 }
-.usage-footer {
-  border-top: 1px solid alpha(currentColor, 0.12);
-  padding: 4px 8px;
-}
-.usage-heading {
-  font-size: 0.68em;
-  font-weight: 700;
-  letter-spacing: 0.06em;
-  opacity: 0.55;
-  margin: 0 4px 0;
-}
-.usage-summary > button {
-  color: inherit;
-  padding: 1px 4px;
-  min-height: 0;
-  border-radius: 5px;
-  background: transparent;
-  box-shadow: none;
-}
-.usage-summary > button:hover {
-  background-color: alpha(currentColor, 0.07);
-}
-.usage-agent {
-  font-size: 0.85em;
-  font-weight: 600;
-}
-/* Segment-clock meters: one cell per hour (5h) or day (week). A cell fills
-   from the bottom as the limit is used; the underline marks time already
-   passed. 80% used or more turns the lane amber. */
-.usage-window {
-  font-family: monospace;
-  font-size: 0.78em;
-  opacity: 0.6;
-}
-.usage-percent {
-  font-family: monospace;
-  font-size: 0.78em;
-}
-.usage-cell {
-  background-color: alpha(currentColor, 0.1);
-  border-radius: 2px;
-}
-.usage-cell-fill {
-  background-color: @accent_bg_color;
-}
-.usage-cell-passed {
-  background-color: alpha(currentColor, 0.55);
-}
-.usage-low .usage-cell-fill {
-  background-color: @warning_color;
-}
-.usage-low .usage-percent {
-  color: @warning_color;
-}
-.usage-reset {
-  font-size: 0.64em;
-  opacity: 0.65;
-  margin-left: 25px;
-  margin-top: -1px;
-}
-.usage-details {
-  padding: 8px;
-}
-.usage-limit {
-  font-size: 0.82em;
-}
-.usage-details progressbar trough,
-.usage-details progressbar progress {
-  min-height: 4px;
-  border-radius: 3px;
-}
-.usage-details progressbar progress {
-  background-color: @accent_bg_color;
-}
-.usage-details progressbar.usage-low progress {
-  background-color: @warning_color;
-}
+/* The row is only a holder (it folds to nothing); the card has the look. */
 .ws-list > row {
-  border-radius: 8px;
-  margin: 3px 6px;
-  padding: 9px 9px;
+  padding: 0;
+  margin: 0;
+  background: transparent;
 }
-.ws-list > row:selected {
-  background-color: alpha(@accent_bg_color, 0.18);
+.ws-list > row:selected,
+.ws-list > row:hover {
+  background: transparent;
   color: inherit;
 }
-.ws-list > row:drop(active) {
+.ws-card {
+  margin: var(--s1) var(--s2) 2px var(--s2);
+  padding: 7px 9px 8px 9px;
+  border-radius: var(--r3);
+  border: 1px solid @oxi_line;
+  background-color: alpha(@window_fg_color, 0.03);
+  transition: background-color var(--t-fast) var(--ease), border-color var(--t-fast) var(--ease);
+}
+.ws-list > row:hover .ws-card {
+  background-color: alpha(@window_fg_color, 0.05);
+}
+.ws-list > row:selected .ws-card {
+  background-color: alpha(@window_fg_color, 0.08);
+  border-color: alpha(@window_fg_color, 0.2);
+}
+.ws-list > row:focus-visible .ws-card {
+  border-color: @accent_color;
+}
+.ws-list > row:drop(active) .ws-card {
   box-shadow: inset 0 0 0 2px @accent_color;
 }
+/* Cards hang under their project's header: a guide from the folder icon
+   down the group, an elbow into each card, and the last one ends
+   the guide (└). */
+.ws-list > row.ws-in-group,
+.ws-list > row.ws-in-group:hover,
+.ws-list > row.ws-in-group:selected {
+  margin-left: 25px;
+  background-image: linear-gradient(@oxi_guide, @oxi_guide), linear-gradient(@oxi_guide, @oxi_guide);
+  background-size: 1px 100%, 9px 1px;
+  background-position: 0 0, 0 21px;
+  background-repeat: no-repeat;
+}
+.ws-list > row.ws-in-group.ws-last-in-group,
+.ws-list > row.ws-in-group.ws-last-in-group:hover,
+.ws-list > row.ws-in-group.ws-last-in-group:selected {
+  background-size: 1px 22px, 9px 1px;
+}
+.ws-list > row.ws-in-group .ws-card {
+  margin-left: 9px;
+}
 .ws-name {
-  font-weight: 700;
+  font-weight: 600;
 }
 /* Workspace colour (sidebar stripe and icon). Themes override these with
    colours from their own palette. */
@@ -218,7 +340,7 @@
    summary, model + age. The glyph is a spinner while working, a steady
    amber ? when it needs input and a check when done. */
 .ws-sessions {
-  margin: 4px 0 2px 14px;
+  margin: 2px 0 0 0;
 }
 .ws-session {
   min-height: 0;
@@ -263,26 +385,67 @@
 .ws-tab-header.ws-tab-header-active { opacity: 0.85; }
 .ws-session.ws-session-grouped { margin-left: 6px; }
 
-/* Workspace tab bar: one per workspace, above its terminal area. */
+/* Workspace tab bar: one per workspace, above its terminal area. Every tab is
+   the same size (36 px high, TAB_WIDTH wide in tabs.rs), so the bar never
+   changes height and a renamed tab never pushes its neighbours. */
 .tab-bar {
-  padding: 2px 4px 0 4px;
-  border-bottom: 1px solid alpha(currentColor, 0.08);
+  min-height: var(--tab-h);
+  padding: 0;
+  border-bottom: 1px solid @oxi_line;
 }
 .tab {
-  padding: 2px 4px 2px 10px;
-  border-radius: 6px 6px 0 0;
-  font-size: 0.85em;
-  opacity: 0.6;
-  transition: opacity 120ms ease-out, background-color 120ms ease-out;
+  min-height: var(--tab-h);
+  padding: 0 0 0 var(--s3);
+  font-size: var(--fs2);
+  color: @oxi_fg_3;
+  box-shadow: inset 0 -2px transparent;
+  transition: color var(--t-fast) var(--ease), background-color var(--t-fast) var(--ease),
+    opacity var(--t-fast) var(--ease), box-shadow var(--t-norm) var(--ease),
+    border-radius var(--t-norm) var(--ease);
 }
 .tab:hover {
-  opacity: 0.9;
-  background-color: alpha(currentColor, 0.05);
+  color: @oxi_fg_2;
+  background-color: @oxi_hover;
 }
 .tab.tab-active {
-  opacity: 1;
-  background-color: alpha(currentColor, 0.08);
-  box-shadow: inset 0 -2px @accent_color;
+  color: @window_fg_color;
+  background-color: @oxi_active;
+  box-shadow: inset 0 -2px alpha(@window_fg_color, 0.9);
+}
+/* Dragged along the bar (tabs.rs attach_reorder): raised above the others,
+   which slide aside; half-faded where letting go would cancel. */
+.tab.lifted {
+  color: @window_fg_color;
+  background-color: mix(@window_bg_color, @window_fg_color, 0.1);
+  border-radius: var(--r2);
+  box-shadow: 0 0 0 1px @oxi_line_2, 0 6px 16px alpha(black, 0.35);
+}
+.tab.lifted .tab-sep {
+  opacity: 0;
+}
+.tab.drag-out {
+  opacity: 0.5;
+}
+.tab-icon {
+  -gtk-icon-size: 14px;
+  margin-right: var(--s2);
+}
+.tab-label {
+  line-height: 1.3;
+}
+.tab-glyph {
+  margin-left: var(--s1);
+}
+/* Short line between tabs; none next to the shown tab, which has its own
+   background. */
+.tab-sep {
+  min-width: 1px;
+  margin: 11px 0;
+  background-color: @oxi_line;
+  transition: opacity var(--t-fast) var(--ease);
+}
+.tab.tab-active .tab-sep, .tab.tab-before-active .tab-sep {
+  opacity: 0;
 }
 .tab-unread-dot {
   color: #3584e4;
@@ -292,28 +455,169 @@
 .tab.tab-unread .tab-unread-dot {
   opacity: 1;
 }
-.tab-close, .tab-new {
-  min-width: 18px;
-  min-height: 18px;
-  padding: 0;
+/* File tabs (editor.rs): italic while a preview, a dot for unsaved edits
+   where the close button sits (the button shows on hover instead). */
+.tab.preview .tab-label {
+  font-style: italic;
+}
+.tab-dirty-dot {
+  min-width: 8px;
+  min-height: 8px;
+  border-radius: 50%;
+  background-color: @oxi_fg_2;
   opacity: 0;
+  transition: opacity var(--t-fast) var(--ease);
 }
-.tab-new {
-  margin-left: 4px;
-  opacity: 0.45;
-}
-.tab:hover .tab-close, .tab.tab-active .tab-close {
-  opacity: 0.6;
-}
-.tab-close:hover, .tab-new:hover {
+.tab.tab-dirty .tab-dirty-dot {
   opacity: 1;
 }
-.tab-close:hover {
-  background-color: alpha(@error_color, 0.18);
-  color: @error_color;
+.tab.tab-dirty:hover .tab-dirty-dot {
+  opacity: 0;
 }
-.tab-close image, .tab-new image {
+.tab.tab-dirty .tab-close {
+  opacity: 0;
+}
+.tab.tab-dirty:hover .tab-close {
+  opacity: 1;
+}
+.tab-close, .tab-new {
+  min-width: 20px;
+  min-height: 20px;
+  padding: 0;
+  border-radius: var(--r1);
+  color: @oxi_fg_2;
+  transition: opacity var(--t-fast) var(--ease), background-color var(--t-fast) var(--ease),
+    color var(--t-fast) var(--ease);
+}
+.tab-close {
+  margin: 0 var(--s1) 0 var(--s1);
+  opacity: 0;
+}
+.tab:hover .tab-close, .tab.tab-active .tab-close {
+  opacity: 1;
+}
+.tab-close:hover, .tab-new:hover {
+  color: @window_fg_color;
+  background-color: @oxi_active;
+}
+.tab-new {
+  min-width: 28px;
+  min-height: 28px;
+  margin: 0 var(--s1);
+  border-radius: var(--r2);
+}
+.tab-close image {
   -gtk-icon-size: 12px;
+}
+.tab-new image {
+  -gtk-icon-size: 14px;
+}
+/* The "+" launcher and the selected agent's inline options. */
+popover.launcher > contents {
+  padding: 0;
+  border-radius: var(--r3);
+  animation: oxi-launcher-in var(--t-norm) var(--ease);
+}
+@keyframes oxi-launcher-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+}
+.launcher-menu {
+  min-width: 396px;
+  padding: var(--s2);
+}
+.launcher-heading {
+  padding: var(--s1) var(--s2) var(--s2);
+  font-weight: 600;
+  color: @oxi_fg_2;
+}
+.launcher-search {
+  min-height: 32px;
+  margin: var(--s2) 0 var(--s1);
+  border-radius: var(--r2);
+  font-size: var(--fs2);
+}
+.launcher-quick button {
+  min-height: 40px;
+  padding: 0 var(--s2);
+  border-radius: var(--r2);
+  border: 1px solid @oxi_line_2;
+  font-size: var(--fs2);
+}
+.launcher-quick .launcher-terminal {
+  background-color: @oxi_active;
+}
+.launcher-list {
+  padding: var(--s1);
+  background: none;
+}
+.launcher-row {
+  min-height: 32px;
+  padding: 0 var(--s2);
+  border-radius: var(--r2);
+  font-size: var(--fs3);
+  transition: background-color var(--t-fast) var(--ease);
+}
+.launcher-row:hover {
+  background-color: @oxi_hover;
+}
+.launcher-row:selected {
+  color: @window_fg_color;
+  background-color: @oxi_active;
+}
+.launcher-icon {
+  -gtk-icon-size: 16px;
+}
+.launcher-chev {
+  -gtk-icon-size: 12px;
+  color: @oxi_fg_3;
+}
+.launcher-sub {
+  font-size: var(--fs1);
+  color: @oxi_fg_3;
+}
+.launcher-options {
+  margin-top: var(--s1);
+  padding: var(--s2) var(--s3) var(--s1);
+  border-radius: var(--r2);
+  background: @oxi_hover;
+}
+.launcher-options > * {
+  margin-bottom: var(--s2);
+}
+.launcher-options-title {
+  font-size: var(--fs3);
+  font-weight: 600;
+}
+.launcher-field,
+.launcher-note {
+  font-size: var(--fs2);
+  color: @oxi_fg_3;
+}
+.launcher-models button,
+.launcher-effort button {
+  padding: 3px 7px;
+  min-height: 0;
+  border-radius: var(--r1);
+  font-size: var(--fs2);
+  color: @oxi_fg_3;
+}
+.launcher-models button:checked,
+.launcher-effort button:checked {
+  color: @window_fg_color;
+  background-color: @oxi_active;
+}
+.launcher-prompt {
+  min-height: 34px;
+  border-radius: var(--r2);
+  font-size: var(--fs2);
+}
+.launcher-go {
+  min-height: 32px;
+  border-radius: var(--r2);
+  font-size: var(--fs3);
 }
 .ws-attention {
   font-size: 0.82em;
@@ -417,7 +721,7 @@
   color: inherit;
   /* Hidden until the chip is hovered; opacity keeps the chip width stable. */
   opacity: 0;
-  transition: opacity 120ms ease-out;
+  transition: opacity var(--t-fast) var(--ease);
 }
 .chip:hover .chip-copy {
   opacity: 0.6;
@@ -473,7 +777,7 @@
   border-radius: 999px;
   -gtk-icon-size: 12px;
   opacity: 0.35;
-  transition: opacity 120ms ease-out, background-color 120ms ease-out, transform 120ms ease-out;
+  transition: opacity var(--t-fast) var(--ease), background-color var(--t-fast) var(--ease), transform var(--t-fast) var(--ease);
 }
 .pane:hover .pane-drag {
   opacity: 0.7;
@@ -501,7 +805,7 @@
   background-color: alpha(@accent_bg_color, 0.18);
   opacity: 0;
   transform: scale(0.97);
-  transition: opacity 140ms ease-out, transform 180ms ease-out;
+  transition: opacity var(--t-fast) var(--ease), transform var(--t-norm) var(--ease);
 }
 .pane-drop-hint.active {
   opacity: 1;
@@ -509,7 +813,7 @@
 }
 /* A newly added row (workspace, session) fades and lifts into place once. */
 .oxi-enter {
-  animation: oxi-enter 150ms ease-out;
+  animation: oxi-enter var(--t-fast) var(--ease);
 }
 @keyframes oxi-enter {
   from {
@@ -542,7 +846,7 @@
   padding: 4px 12px;
 }
 .pane-drag-icon {
-  animation: oxi-drag-pop 160ms ease-out;
+  animation: oxi-drag-pop var(--t-norm) var(--ease);
   padding: 4px 10px;
   border-radius: 6px;
   background-color: @accent_bg_color;
@@ -565,7 +869,7 @@
   padding: 0;
   margin: 4px 6px 0 0;
   opacity: 0.35;
-  transition: opacity 120ms ease-out, background-color 120ms ease-out;
+  transition: opacity var(--t-fast) var(--ease), background-color var(--t-fast) var(--ease);
 }
 .pane:hover .pane-close {
   opacity: 0.7;
@@ -684,7 +988,7 @@ menubutton.island > button {
   background-color: alpha(black, 0.82);
   color: white;
   box-shadow: inset 0 0 0 1px alpha(@accent_color, 0.28);
-  transition: background-color 150ms ease-out, box-shadow 150ms ease-out;
+  transition: background-color var(--t-fast) var(--ease), box-shadow var(--t-fast) var(--ease);
 }
 menubutton.island > button:hover,
 menubutton.island > button:checked {
@@ -795,7 +1099,7 @@ headerbar.oxi-header .edge-group > menubutton > button:checked {
   padding: 0;
   margin: 4px 2px 0 0;
   opacity: 0.35;
-  transition: opacity 120ms ease-out, background-color 120ms ease-out;
+  transition: opacity var(--t-fast) var(--ease), background-color var(--t-fast) var(--ease);
 }
 .pane:hover .pane-compose {
   opacity: 0.7;
@@ -1002,4 +1306,379 @@ popover.compose-picker > contents {
 }
 .compose-files row.compose-file {
   padding-left: 18px;
+}
+
+/* Editor tabs (editor.rs): a path bar over a GtkSourceView editor. The
+   editor keeps the monospace font; the bar uses the UI font. */
+.editor-bar {
+  min-height: var(--bar-h);
+  padding: 0 var(--s1) 0 var(--s3);
+  border-bottom: 1px solid @oxi_line;
+}
+.editor-path {
+  font-size: var(--fs1);
+  color: @oxi_fg_3;
+}
+.editor-status {
+  font-size: var(--fs1);
+  color: @oxi_fg_2;
+  margin-right: var(--s2);
+}
+.editor-bar > button {
+  min-width: 22px;
+  min-height: 22px;
+  padding: 0 var(--s1);
+  border-radius: var(--r1);
+  font-size: var(--fs1);
+  color: @oxi_fg_2;
+}
+.editor-bar > button:hover {
+  color: @window_fg_color;
+}
+.editor-card {
+  padding: var(--s4);
+  border-radius: var(--r3);
+  border: 1px solid @oxi_line_2;
+  background-color: alpha(@window_fg_color, 0.03);
+  font-size: var(--fs3);
+}
+.editor-card-title {
+  font-weight: 600;
+}
+/* The editor sits on the same ground as the terminals; the colour scheme
+   only colours the text. */
+.editor-view,
+.editor-view > text,
+.editor-view > gutter,
+.editor-view border {
+  background-color: transparent;
+}
+
+/* Settings (settings.rs): a full-window view under the header. Left: back,
+   search and categories; right: a breadcrumb over the page's cards. */
+.settings-side {
+  background-color: @sidebar_bg_color;
+  padding: var(--s2);
+}
+.settings-back {
+  min-height: 30px;
+  padding: 0 var(--s2);
+  border-radius: var(--r2);
+  color: @oxi_fg_2;
+  font-size: var(--fs3);
+}
+.settings-back:hover {
+  color: @window_fg_color;
+  background-color: @oxi_hover;
+}
+.settings-search {
+  margin: var(--s2) 0 var(--s1) 0;
+  min-height: 30px;
+  border-radius: var(--r2);
+}
+.settings-nav {
+  background: transparent;
+}
+.settings-nav-heading {
+  margin: 14px var(--s2) var(--s1) var(--s2);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  color: @oxi_fg_3;
+}
+.settings-nav > row {
+  min-height: 30px;
+  padding: 0 var(--s2);
+  margin: 1px 0;
+  border-radius: var(--r2);
+  color: @oxi_fg_2;
+  font-size: var(--fs3);
+  transition: background-color var(--t-fast) var(--ease), color var(--t-fast) var(--ease);
+}
+.settings-nav > row:hover {
+  background-color: @oxi_hover;
+  color: @window_fg_color;
+}
+.settings-nav > row:selected {
+  background-color: transparent;
+  color: @window_fg_color;
+}
+/* The selected category's highlight, drawn under the list; it slides
+   (settings.rs NavPill). Its colour is this `color`. */
+.settings-nav-pill {
+  color: @oxi_active;
+}
+.settings-nav > row image {
+  -gtk-icon-size: 16px;
+}
+.settings-nav-badge {
+  padding: 1px 5px;
+  border: 1px solid @oxi_line_2;
+  border-radius: var(--r1);
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  color: @oxi_fg_3;
+}
+.settings-crumbs {
+  min-height: var(--tab-h);
+  padding: 0 var(--s4);
+  border-bottom: 1px solid @oxi_line;
+  font-size: var(--fs3);
+}
+.settings-crumb-root {
+  color: @oxi_fg_3;
+}
+.settings-crumb {
+  color: @window_fg_color;
+  font-weight: 500;
+}
+.settings-view preferencespage > scrolledwindow > viewport > clamp > box > .description {
+  color: @oxi_fg_3;
+}
+
+/* Agent usage (usage_footer.rs): "Used ✳ 32% ◎ 41%" in the status bar and
+   its popover. Bars are thin and rounded: green, amber from 80% used, red
+   from 95%; they slide and the numbers count (250 ms, eased out). */
+.usage-status {
+  min-height: 0;
+}
+.usage-status > button {
+  min-height: 0;
+  padding: 0 var(--s2);
+  border-radius: var(--r1);
+  color: @oxi_fg_2;
+}
+.usage-status > button:hover,
+.usage-status > button:checked {
+  background-color: @oxi_active;
+  color: @window_fg_color;
+}
+.usage-word {
+  color: @oxi_fg_3;
+}
+.usage-status separator {
+  margin: 3px 0;
+  background-color: @oxi_line_2;
+}
+.usage-chip-icon {
+  -gtk-icon-size: 12px;
+}
+.usage-number {
+  font-weight: 600;
+  font-feature-settings: "tnum";
+}
+.usage-limit-unit {
+  color: @oxi_fg_3;
+  font-size: var(--fs1);
+}
+.usage-pop {
+  padding: var(--s2);
+  font-size: var(--fs3);
+}
+.usage-pop-head {
+  padding: 0 var(--s1);
+}
+.usage-pop-title {
+  font-weight: 700;
+  font-size: var(--fs4);
+}
+.usage-pop-button {
+  min-height: 24px;
+  min-width: 24px;
+  padding: 0 var(--s1);
+  border-radius: var(--r1);
+  color: @oxi_fg_2;
+  font-size: var(--fs2);
+}
+/* Two-way switch whose thumb slides (motion::segmented). */
+.oxi-seg {
+  padding: 2px;
+  border-radius: var(--r2);
+  background: @oxi_line;
+}
+.oxi-seg-thumb {
+  color: @oxi_line_2;
+}
+.oxi-seg button {
+  min-height: 22px;
+  padding: 0 var(--s3);
+  font-size: var(--fs2);
+  font-weight: 600;
+  color: @oxi_fg_3;
+  background: none;
+  box-shadow: none;
+  transition: color var(--t-fast) var(--ease);
+}
+.oxi-seg button:hover {
+  color: @oxi_fg_2;
+}
+.oxi-seg button:checked {
+  color: @window_fg_color;
+}
+.usage-quota {
+  border: 1px solid @oxi_line_2;
+  border-radius: var(--r3);
+  background: @oxi_hover;
+}
+.usage-provider {
+  padding: var(--s2) var(--s3);
+  border-radius: var(--r3);
+  font-weight: normal;
+}
+.usage-provider:checked {
+  background: none;
+  box-shadow: none;
+}
+.usage-provider-name {
+  font-weight: 600;
+}
+.usage-provider-icon {
+  -gtk-icon-size: 14px;
+}
+.usage-provider-reset {
+  color: @oxi_fg_3;
+  font-size: var(--fs1);
+}
+.usage-chevron {
+  -gtk-icon-size: 12px;
+  color: @oxi_fg_3;
+}
+.usage-provider-details {
+  margin: 0 var(--s3);
+  padding: var(--s2) 0;
+  border-top: 1px solid @oxi_line_2;
+}
+.usage-limit {
+  padding: var(--s1) 0;
+}
+.usage-limit-name {
+  font-weight: 600;
+  font-size: var(--fs2);
+}
+.usage-limit-reset {
+  color: @oxi_fg_3;
+  font-size: var(--fs1);
+}
+progressbar.usage-bar > trough {
+  min-height: 4px;
+  border-radius: 2px;
+  background-color: alpha(@window_fg_color, 0.1);
+}
+progressbar.usage-bar > trough > progress {
+  min-height: 4px;
+  border-radius: 2px;
+  background-color: @success_color;
+  transition: background-color var(--t-norm) var(--ease);
+}
+progressbar.usage-bar.usage-mini > trough,
+progressbar.usage-bar.usage-mini > trough > progress {
+  min-height: 6px;
+}
+progressbar.usage-bar.usage-warn > trough > progress {
+  background-color: @warning_color;
+}
+progressbar.usage-bar.usage-hot > trough > progress {
+  background-color: @error_color;
+}
+.usage-updated,
+.usage-source {
+  color: @oxi_fg_3;
+  font-size: var(--fs1);
+}
+.usage-account {
+  font-size: var(--fs2);
+  color: @oxi_fg_2;
+}
+.usage-add-account {
+  min-height: 24px;
+  padding: 0 var(--s2);
+  border-radius: var(--r1);
+  font-size: var(--fs2);
+  font-weight: normal;
+}
+/* Settings → Stats & usage: tiles, provider cards and their history. */
+.usage-tiles {
+  margin-bottom: var(--s1);
+}
+.usage-tile {
+  padding: var(--s3);
+  border-radius: var(--r3);
+  border: 1px solid @oxi_line;
+  background: alpha(@window_fg_color, 0.03);
+}
+.usage-tile-icon {
+  min-width: 30px;
+  min-height: 30px;
+  border-radius: var(--r2);
+  background: @oxi_active;
+  color: @oxi_fg_2;
+}
+.usage-tile-number {
+  font-size: 17px;
+  font-weight: 600;
+  font-feature-settings: "tnum";
+}
+.usage-tile-label {
+  font-size: var(--fs2);
+  color: @oxi_fg_3;
+}
+.usage-since {
+  margin-top: var(--s2);
+  font-size: var(--fs2);
+}
+.usage-provider-card {
+  padding: var(--s3) 14px;
+  border-radius: var(--r3);
+  border: 1px solid @oxi_line;
+  background: alpha(@window_fg_color, 0.03);
+  transition: opacity var(--t-norm) var(--ease);
+}
+.usage-provider-card:not(.on) .usage-provider-meta,
+.usage-provider-card:not(.on) progressbar,
+.usage-provider-card:not(.on) .usage-history {
+  opacity: 0.35;
+}
+.usage-pill {
+  padding: 1px 7px;
+  border-radius: 9px;
+  font-size: var(--fs1);
+  font-weight: 500;
+  background: @oxi_active;
+  color: @oxi_fg_2;
+  transition: background-color var(--t-norm) var(--ease), color var(--t-norm) var(--ease);
+}
+.usage-provider-card.on .usage-pill {
+  background: alpha(#3ecf6e, 0.14);
+  color: #7fe0a0;
+}
+.usage-provider-meta {
+  font-size: var(--fs2);
+  color: @oxi_fg_3;
+  font-feature-settings: "tnum";
+}
+.usage-history-toggle {
+  padding: 0 var(--s1);
+  min-height: 24px;
+  font-size: var(--fs2);
+  font-weight: normal;
+  color: @oxi_fg_2;
+}
+.usage-history-toggle .ws-group-chevron {
+  -gtk-icon-transform: none;
+  transition: -gtk-icon-transform var(--t-norm) var(--ease);
+}
+.usage-history-toggle.open .ws-group-chevron {
+  -gtk-icon-transform: rotate(90deg);
+}
+.usage-history {
+  color: alpha(@window_fg_color, 0.22);
+  margin-top: var(--s1);
+}
+.usage-link-button {
+  min-height: 28px;
+  padding: 0 var(--s2);
+  border-radius: var(--r2);
+  font-weight: normal;
+  color: @oxi_fg_2;
 }

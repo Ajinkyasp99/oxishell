@@ -1,23 +1,18 @@
-//! The project tree and file editor beside a workspace's terminals.
+//! The project tree beside a workspace's terminals. Files open from it as
+//! editor tabs in the workspace's tab bar (`editor.rs`).
 
-use super::links::{self, FileTarget};
+use super::editor;
+use super::links::FileTarget;
 use super::AppRc;
-use crate::gitfiles::{self, DiffLine};
+use crate::gitfiles;
 use crate::model::{PaneId, WorkspaceId};
 use gtk4::prelude::*;
 use gtk4::{gio, glib, Orientation};
-use libadwaita::prelude::AdwDialogExt;
 use std::cell::{Cell, RefCell};
-use std::io::{self, Read};
-use std::os::unix::fs::OpenOptionsExt;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Mutex;
 use std::time::Duration;
-
-const MAX_PREVIEW_BYTES: u64 = 1024 * 1024;
-const DISK_CHANGED: &str = "The file changed on disk. Your edits are still here. Reload from disk to use the latest version.";
-const WATCH_DELAY: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -106,12 +101,17 @@ fn child_model(item: &glib::Object) -> Option<gio::ListModel> {
 /// Git letters (M, A, U…) of the explorer rows on screen. Rows register their
 /// letter label when bound, so a new status repaints only what is visible.
 #[derive(Default)]
-struct GitMarks {
+pub(super) struct GitMarks {
     status: RefCell<gitfiles::Status>,
     rows: RefCell<Vec<(glib::WeakRef<gtk4::Label>, PathBuf, bool)>>,
 }
 
 impl GitMarks {
+    /// The git mark of `path`, if it has changes.
+    pub(super) fn mark(&self, path: &Path) -> Option<gitfiles::Mark> {
+        self.status.borrow().file(path)
+    }
+
     fn paint(&self, label: &gtk4::Label, path: &Path, folder: bool) {
         let status = self.status.borrow();
         for class in gitfiles::CSS_CLASSES.iter().chain(["git-folder"].iter()) {
@@ -228,117 +228,42 @@ fn tree_factory(marks: Rc<GitMarks>) -> gtk4::SignalListItemFactory {
     factory
 }
 
-#[derive(Debug)]
-enum PreviewError {
-    Io(io::Error),
-    SpecialFile,
-    TooLarge,
-    Binary,
-}
-
-impl From<io::Error> for PreviewError {
-    fn from(err: io::Error) -> Self {
-        Self::Io(err)
+/// `text` as markup with the first match of `query` marked.
+fn marked(text: &str, query: &str) -> String {
+    match crate::project_search::match_range(text, query) {
+        Some((a, b)) => format!(
+            "{}<span background=\"#4c8dff\" bgalpha=\"30%\">{}</span>{}",
+            glib::markup_escape_text(&text[..a]),
+            glib::markup_escape_text(&text[a..b]),
+            glib::markup_escape_text(&text[b..])
+        ),
+        None => glib::markup_escape_text(text).to_string(),
     }
 }
 
-impl PreviewError {
-    fn message(&self) -> String {
-        match self {
-            Self::Io(err) if err.kind() == io::ErrorKind::NotFound => "This file no longer exists.".into(),
-            Self::Io(err) => format!("Couldn't read file: {err}"),
-            Self::SpecialFile => "Only regular files can be previewed.".into(),
-            Self::TooLarge => "This file exceeds the 1 MiB preview limit.".into(),
-            Self::Binary => "This file is binary or uses an encoding other than UTF-8.".into(),
-        }
+/// `line` from a few characters before the first match of `query`, with
+/// "…" where the start was cut.
+fn around_match(line: &str, query: &str) -> String {
+    const BEFORE: usize = 16;
+    let Some((at, _)) = crate::project_search::match_range(line, query) else {
+        return line.to_string();
+    };
+    let lead = line[..at].chars().count();
+    if lead <= BEFORE {
+        return line.to_string();
     }
-
-    fn can_open(&self) -> bool {
-        !matches!(self, Self::Io(err) if err.kind() == io::ErrorKind::NotFound) && !matches!(self, Self::SpecialFile)
-    }
+    let start = line.char_indices().nth(lead - BEFORE).map_or(0, |(i, _)| i);
+    format!("…{}", &line[start..])
 }
 
-fn read_text(path: &Path) -> Result<String, PreviewError> {
-    if !std::fs::metadata(path)?.is_file() {
-        return Err(PreviewError::SpecialFile);
-    }
-    // Recheck the opened file. A path replaced with a FIFO between the stat
-    // and open must not block the worker.
-    let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path)?;
-    let meta = file.metadata()?;
-    if !meta.is_file() {
-        return Err(PreviewError::SpecialFile);
-    }
-    if meta.len() > MAX_PREVIEW_BYTES {
-        return Err(PreviewError::TooLarge);
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_PREVIEW_BYTES + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_PREVIEW_BYTES {
-        return Err(PreviewError::TooLarge);
-    }
-    if bytes.contains(&0) {
-        return Err(PreviewError::Binary);
-    }
-    String::from_utf8(bytes).map_err(|_| PreviewError::Binary)
-}
-
-#[derive(Clone, PartialEq, Eq)]
-struct LoadedText {
-    path: PathBuf,
-    text: String,
-}
-
-fn load_text(path: &Path) -> Result<LoadedText, PreviewError> {
-    let path = path.canonicalize()?;
-    let text = read_text(&path)?;
-    Ok(LoadedText { path, text })
-}
-
-fn save_text(path: &Path, original: &LoadedText, text: &str) -> Result<(), String> {
-    static SAVE_LOCK: Mutex<()> = Mutex::new(());
-    if text.len() as u64 > MAX_PREVIEW_BYTES {
-        return Err("This file exceeds the 1 MiB editor limit.".into());
-    }
-    // Both workspaces can be editing the same file. Serialize the comparison
-    // and replacement so two saves in this app cannot pass the same check.
-    let _guard = SAVE_LOCK.lock().map_err(|e| e.to_string())?;
-    if path.canonicalize().as_ref().ok() != Some(&original.path) {
-        return Err(DISK_CHANGED.into());
-    }
-    let file = gio::File::for_path(&original.path);
-    let info = file
-        .query_info(
-            "standard::type,etag::value,access::can-write",
-            gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
-            gio::Cancellable::NONE,
-        )
-        .map_err(|e| e.to_string())?;
-    if info.file_type() != gio::FileType::Regular {
-        return Err(DISK_CHANGED.into());
-    }
-    if !info.boolean("access::can-write") {
-        return Err("This file is read-only.".into());
-    }
-    let etag = info.etag().ok_or("Couldn't verify the current version of this file.")?;
-    if !matches!(read_text(&original.path), Ok(current) if current == original.text) {
-        return Err(DISK_CHANGED.into());
-    }
-    file.replace_contents(
-        text.as_bytes(),
-        Some(etag.as_str()),
-        false,
-        gio::FileCreateFlags::NONE,
-        gio::Cancellable::NONE,
-    )
-    .map(|_| ())
-    .map_err(|e| {
-        if e.matches(gio::IOErrorEnum::WrongEtag) {
-            DISK_CHANGED.into()
-        } else {
-            e.to_string()
-        }
-    })
+/// Keep the tree's selection on the file tab shown in the active workspace.
+pub(super) fn follow_shown(app: &AppRc) {
+    let Some(wid) = app.inner.borrow().state.active else { return };
+    let Some(panel) = app.file_panels.borrow().get(&wid).cloned() else {
+        return;
+    };
+    let shown = panel.docs.shown().map(|d| d.path.clone());
+    panel.follow(shown.as_deref());
 }
 
 fn header_label() -> gtk4::Label {
@@ -356,59 +281,47 @@ fn header_button(icon_name: &str, tooltip: &str, name: &str) -> gtk4::Button {
     button
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum FileMode {
-    Preview,
-    Edit,
-}
+type Navigate = Box<dyn FnOnce(&Rc<Panel>)>;
 
-type AfterSave = Box<dyn FnOnce(&Rc<Panel>)>;
-
+/// The project explorer beside a workspace's terminals, and the workspace's
+/// open files (shown as editor tabs in its tab bar, see `editor.rs`).
 pub(super) struct Panel {
     pub split: gtk4::Paned,
     pub terminal_area: gtk4::Overlay,
-    views: gtk4::Stack,
     panel: gtk4::Box,
     /// Fades the panel in and out. Its region of the split is fixed, so the
     /// terminal resizes once instead of reflowing on every animation frame.
     reveal: gtk4::Revealer,
-    title: gtk4::Label,
     path_label: gtk4::Label,
-    back: gtk4::Button,
     refresh: gtk4::Button,
-    editor: gtk4::Button,
-    save: gtk4::Button,
-    reload: gtk4::Button,
-    default_app: gtk4::Button,
     directory: gio::ListStore,
     tree: gtk4::TreeListModel,
     list: gtk4::ListView,
-    content: gtk4::Stack,
-    text: gtk4::TextView,
-    /// Read-only diff of the open file against the last commit.
-    diff_view: gtk4::TextView,
-    diff_button: gtk4::ToggleButton,
-    git: Rc<GitMarks>,
+    pub(super) git: Rc<GitMarks>,
     git_request: Cell<u64>,
-    status: gtk4::Label,
-    edit_status: gtk4::Label,
     cwd: RefCell<Option<PathBuf>>,
     root: RefCell<Option<PathBuf>>,
-    target: RefCell<Option<(PaneId, FileTarget)>>,
-    loaded: RefCell<Option<LoadedText>>,
-    saving: Cell<bool>,
-    save_error: RefCell<Option<String>>,
-    autosave_delay: Cell<Option<Duration>>,
-    autosave_timer: RefCell<Option<glib::SourceId>>,
-    autosave_due: Cell<bool>,
-    after_save: RefCell<Option<AfterSave>>,
-    reloading: Cell<bool>,
-    file_monitor: RefCell<Option<gio::FileMonitor>>,
-    disk_timer: RefCell<Option<glib::SourceId>>,
-    disk_generation: Cell<u64>,
     root_request: Cell<u64>,
-    file_request: Cell<u64>,
     positioned: Cell<bool>,
+    /// The tree is being activated with Enter rather than a double click.
+    key_activate: Cell<bool>,
+    /// A double click kept a file: the editor takes the focus once the
+    /// click is over (the row takes it back while handling the click).
+    focus_after_click: Cell<bool>,
+    /// Open files of this workspace.
+    pub(super) docs: Rc<editor::Docs>,
+    /// "Find files": by name or by contents, results in place of the tree.
+    search: gtk4::SearchEntry,
+    contents: gtk4::ToggleButton,
+    body: gtk4::Stack,
+    results: gtk4::ListBox,
+    results_note: gtk4::Label,
+    /// What each result row opens: (path, line).
+    hits: RefCell<Vec<(PathBuf, Option<u32>)>>,
+    search_request: Cell<u64>,
+    /// The project's files, listed once per root until Refresh.
+    files: RefCell<Option<(PathBuf, std::sync::Arc<Vec<PathBuf>>)>>,
+    collapse: gtk4::Button,
 }
 
 impl Panel {
@@ -416,44 +329,43 @@ impl Panel {
         let title = header_label();
         title.add_css_class("heading");
         title.set_hexpand(true);
+        title.set_label("Project Explorer");
         let path_label = header_label();
         path_label.add_css_class("dim-label");
         path_label.add_css_class("monospace");
         path_label.add_css_class("project-file-path");
-        let back = header_button("go-previous-symbolic", "Back to Project", "project-back");
+        let collapse = header_button("pan-up-symbolic", "Collapse All Folders", "project-collapse");
         let refresh = header_button("view-refresh-symbolic", "Refresh Project", "project-refresh");
-        let editor = header_button("document-edit-symbolic", "Edit File", "project-editor");
-        editor.set_label("Edit");
-        let save = header_button(
-            "document-save-symbolic",
-            if cfg!(target_os = "macos") {
-                "Save File (⌘S)"
-            } else {
-                "Save File (Ctrl+S)"
-            },
-            "project-save",
-        );
-        save.set_label("Save");
-        let reload = header_button("document-revert-symbolic", "Reload from Disk", "project-reload");
-        let default_app = header_button("document-open-symbolic", "Open with Default App", "project-default-app");
-        let diff_button = gtk4::ToggleButton::builder()
-            .label("Diff")
-            .tooltip_text("Show changes since the last commit")
-            .focus_on_click(false)
-            .visible(false)
-            .build();
-        diff_button.set_widget_name("project-diff");
-        diff_button.add_css_class("flat");
-        let close = header_button("window-close-symbolic", "Close File Panel", "project-close");
+        let close = header_button("window-close-symbolic", "Close Explorer", "project-close");
         let header = gtk4::Box::new(Orientation::Horizontal, 2);
-        for child in [&back, &refresh] {
-            header.append(child);
-        }
         header.append(&title);
-        header.append(&diff_button);
-        for child in [&editor, &save, &reload, &default_app, &close] {
-            header.append(child);
+        header.append(&collapse);
+        header.append(&refresh);
+        header.append(&close);
+
+        // Names / Contents and the "Find files" box.
+        let names = gtk4::ToggleButton::with_label("Names");
+        let contents = gtk4::ToggleButton::with_label("Contents");
+        contents.set_group(Some(&names));
+        names.set_active(true);
+        names.set_widget_name("project-find-names");
+        contents.set_widget_name("project-find-contents");
+        for b in [&names, &contents] {
+            b.add_css_class("flat");
+            b.set_focus_on_click(false);
         }
+        let mode_buttons = gtk4::Box::new(Orientation::Horizontal, 0);
+        mode_buttons.set_homogeneous(true);
+        mode_buttons.append(&names);
+        mode_buttons.append(&contents);
+        let mode = super::motion::segmented(&mode_buttons, &names);
+        let search = gtk4::SearchEntry::builder().placeholder_text("Find files").build();
+        search.set_widget_name("project-find");
+        search.update_property(&[gtk4::accessible::Property::Label("Find files")]);
+        let tools = gtk4::Box::new(Orientation::Vertical, 6);
+        tools.add_css_class("project-tools");
+        tools.append(&mode);
+        tools.append(&search);
 
         let directory = gio::ListStore::new::<glib::BoxedAnyObject>();
         let tree = gtk4::TreeListModel::new(directory.clone(), false, false, child_model);
@@ -462,73 +374,42 @@ impl Panel {
         let git = Rc::new(GitMarks::default());
         let list = gtk4::ListView::new(Some(selection), Some(tree_factory(git.clone())));
         list.set_widget_name("project-tree");
-        list.set_single_click_activate(true);
+        // A click selects (and `connect` previews); a double click or Enter activates.
+        list.set_single_click_activate(false);
         list.update_property(&[gtk4::accessible::Property::Label("Project files and folders")]);
         let tree_scroll = gtk4::ScrolledWindow::builder()
             .hscrollbar_policy(gtk4::PolicyType::Never)
+            .vexpand(true)
             .child(&list)
             .build();
+        let results = gtk4::ListBox::new();
+        results.set_widget_name("project-results");
+        results.add_css_class("project-results");
+        results.set_selection_mode(gtk4::SelectionMode::Browse);
+        results.set_activate_on_single_click(true);
+        let results_note = gtk4::Label::builder().xalign(0.0).wrap(true).build();
+        results_note.add_css_class("dim-label");
+        results_note.add_css_class("project-results-note");
+        let results_box = gtk4::Box::new(Orientation::Vertical, 0);
+        results_box.append(&results_note);
+        results_box.append(&results);
+        let results_scroll = gtk4::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk4::PolicyType::Never)
+            .vexpand(true)
+            .child(&results_box)
+            .build();
+        let body = gtk4::Stack::new();
+        super::motion::crossfade(&body);
+        body.add_named(&tree_scroll, Some("tree"));
+        body.add_named(&results_scroll, Some("results"));
 
-        let text = gtk4::TextView::builder()
-            .editable(false)
-            .monospace(true)
-            .left_margin(10)
-            .right_margin(10)
-            .top_margin(8)
-            .bottom_margin(8)
-            .build();
-        text.set_widget_name("file-preview-text");
-        text.update_property(&[gtk4::accessible::Property::Label("File contents")]);
-        text.buffer().set_enable_undo(true);
-        let text_scroll = gtk4::ScrolledWindow::builder().child(&text).build();
-        let status = gtk4::Label::builder().wrap(true).margin_start(10).margin_end(10).build();
-        status.add_css_class("dim-label");
-        status.set_widget_name("file-preview-status");
-        let content = gtk4::Stack::new();
-        super::motion::crossfade(&content);
-        content.set_vhomogeneous(false);
-        content.set_hhomogeneous(false);
-        content.add_named(&status, Some("status"));
-        content.add_named(&text_scroll, Some("text"));
-        let diff_view = gtk4::TextView::builder()
-            .editable(false)
-            .cursor_visible(false)
-            .monospace(true)
-            .left_margin(10)
-            .right_margin(10)
-            .top_margin(8)
-            .bottom_margin(8)
-            .build();
-        diff_view.set_widget_name("file-diff-text");
-        diff_view.add_css_class("file-diff");
-        add_diff_tags(&diff_view.buffer());
-        content.add_named(&gtk4::ScrolledWindow::builder().child(&diff_view).build(), Some("diff"));
-        let edit_status = gtk4::Label::builder()
-            .xalign(0.0)
-            .wrap(true)
-            .margin_start(10)
-            .margin_end(10)
-            .margin_bottom(6)
-            .build();
-        edit_status.add_css_class("dim-label");
-        edit_status.set_widget_name("project-edit-status");
-        edit_status.set_visible(false);
-
-        let views = gtk4::Stack::new();
-        views.set_transition_type(gtk4::StackTransitionType::SlideLeftRight);
-        views.set_transition_duration(super::motion::SLIDE_MS);
-        views.set_vexpand(true);
-        views.set_hhomogeneous(false);
-        views.set_vhomogeneous(false);
-        views.add_named(&tree_scroll, Some("explorer"));
-        views.add_named(&content, Some("preview"));
         let panel = gtk4::Box::new(Orientation::Vertical, 0);
         panel.add_css_class("project-files");
         panel.set_size_request(156, -1);
         panel.append(&header);
         panel.append(&path_label);
-        panel.append(&edit_status);
-        panel.append(&views);
+        panel.append(&tools);
+        panel.append(&body);
 
         let terminal_area = gtk4::Overlay::new();
         terminal_area.set_child(Some(page));
@@ -549,168 +430,126 @@ impl Panel {
         let this = Rc::new(Self {
             split,
             terminal_area,
-            views,
             panel,
             reveal,
-            title,
             path_label,
-            back,
             refresh,
-            editor,
-            save,
-            reload,
-            default_app,
             directory,
             tree,
             list,
-            content,
-            text,
-            diff_view,
-            diff_button,
             git,
             git_request: Cell::new(0),
-            status,
-            edit_status,
             cwd: RefCell::new(None),
             root: RefCell::new(None),
-            target: RefCell::new(None),
-            loaded: RefCell::new(None),
-            saving: Cell::new(false),
-            save_error: RefCell::new(None),
-            autosave_delay: Cell::new(app.inner.borrow().config.editor.autosave_delay()),
-            autosave_timer: RefCell::new(None),
-            autosave_due: Cell::new(false),
-            after_save: RefCell::new(None),
-            reloading: Cell::new(false),
-            file_monitor: RefCell::new(None),
-            disk_timer: RefCell::new(None),
-            disk_generation: Cell::new(0),
             root_request: Cell::new(0),
-            file_request: Cell::new(0),
             positioned: Cell::new(false),
+            key_activate: Cell::new(false),
+            focus_after_click: Cell::new(false),
+            docs: Rc::default(),
+            search,
+            contents,
+            body,
+            results,
+            results_note,
+            hits: RefCell::new(Vec::new()),
+            search_request: Cell::new(0),
+            files: RefCell::new(None),
+            collapse,
         });
         this.connect(app, workspace, &close);
         this
     }
 
     fn connect(self: &Rc<Self>, app: &AppRc, workspace: WorkspaceId, close: &gtk4::Button) {
+        self.connect_find(app, workspace);
+        {
+            let weak = Rc::downgrade(self);
+            self.collapse.connect_clicked(move |_| {
+                if let Some(panel) = weak.upgrade() {
+                    panel.collapse_all();
+                }
+            });
+        }
+        // A single click or Enter opens a file as a preview tab and leaves the
+        // focus in the tree, so the next one replaces it; a single click on a
+        // folder opens or closes it. A double click keeps the tab and moves the
+        // cursor into the editor.
         let weak = Rc::downgrade(self);
         let app_weak = app.weak();
         self.list.connect_activate(move |_, position| {
             let (Some(panel), Some(app)) = (weak.upgrade(), app_weak.upgrade()) else {
                 return;
             };
-            let Some(row) = panel.tree.row(position) else { return };
-            let Some(item) = row.item().and_downcast::<glib::BoxedAnyObject>() else {
-                return;
-            };
-            let item = item.borrow::<Item>();
-            match &*item {
-                Item::Entry { kind: Kind::Directory, .. } => row.set_expanded(!row.is_expanded()),
-                Item::Entry { path, kind: Kind::File } => {
-                    if let Some(pane) = panel_pane(&app, workspace) {
-                        let target = FileTarget {
-                            path: path.clone(),
-                            location: None,
-                        };
-                        panel.leave(&app, move |panel| panel.open_file(pane, target, FileMode::Edit));
-                    }
-                }
-                _ => {}
+            if panel.key_activate.replace(false) {
+                panel.open_row(&app, workspace, position, editor::Open::Preview, false);
+            } else {
+                panel.open_row(&app, workspace, position, editor::Open::Pin, false);
+                panel.focus_after_click.set(true);
             }
         });
-        for (button, reload) in [(&self.back, false), (&self.refresh, true)] {
-            let weak = Rc::downgrade(self);
-            let app_weak = app.weak();
-            button.connect_clicked(move |_| {
+        let keys = gtk4::EventControllerKey::new();
+        keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        let weak = Rc::downgrade(self);
+        keys.connect_key_pressed(move |_, key, _, _| {
+            use gtk4::gdk::Key;
+            if let Some(panel) = weak.upgrade() {
+                panel.key_activate.set(matches!(key, Key::Return | Key::KP_Enter | Key::ISO_Enter));
+            }
+            glib::Propagation::Proceed
+        });
+        self.list.add_controller(keys);
+        // The rows claim their clicks, so this sees each click of a double
+        // click as a single one; it acts on the row the click selected.
+        let click = gtk4::GestureClick::new();
+        click.set_button(gtk4::gdk::BUTTON_PRIMARY);
+        click.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        let weak = Rc::downgrade(self);
+        let app_weak = app.weak();
+        click.connect_released(move |g, _, x, y| {
+            // The expander arrow opens and closes its folder by itself.
+            let on_arrow = g
+                .widget()
+                .and_then(|w| w.pick(x, y, gtk4::PickFlags::DEFAULT))
+                .is_some_and(|w| w.css_name() == "expander");
+            let (weak, app_weak) = (weak.clone(), app_weak.clone());
+            glib::idle_add_local_once(move || {
                 let (Some(panel), Some(app)) = (weak.upgrade(), app_weak.upgrade()) else {
                     return;
                 };
-                let cwd = if reload { None } else { panel.cwd.borrow().clone() };
-                let cwd = cwd.or_else(|| pane_cwd(&app, workspace));
-                panel.leave(&app, move |panel| panel.open_explorer(cwd, reload));
+                if panel.focus_after_click.replace(false) {
+                    if let Some(doc) = panel.docs.shown() {
+                        doc.focus();
+                    }
+                    return;
+                }
+                let Some(selection) = panel.list.model().and_downcast::<gtk4::SingleSelection>() else {
+                    return;
+                };
+                let position = selection.selected();
+                if position == gtk4::INVALID_LIST_POSITION {
+                    return;
+                }
+                let is_dir = panel
+                    .tree
+                    .row(position)
+                    .and_then(|r| r.item().and_downcast::<glib::BoxedAnyObject>())
+                    .is_some_and(|i| matches!(&*i.borrow::<Item>(), Item::Entry { kind: Kind::Directory, .. }));
+                if !(is_dir && on_arrow) {
+                    panel.open_row(&app, workspace, position, editor::Open::Preview, false);
+                }
             });
-        }
+        });
+        self.list.add_controller(click);
         {
             let weak = Rc::downgrade(self);
             let app_weak = app.weak();
-            self.default_app.connect_clicked(move |_| {
-                let (Some(panel), Some(app)) = (weak.upgrade(), app_weak.upgrade()) else {
-                    return;
-                };
-                let Some((source, target)) = panel.target.borrow().clone() else {
-                    return;
-                };
-                let i = app.inner.borrow();
-                let pane = if i.state.workspace_of(source) == Some(workspace) {
-                    Some(source)
-                } else {
-                    i.state.workspace(workspace).map(|w| w.focused())
-                };
-                let term = pane.and_then(|pane| i.panes.get(&pane).map(|p| p.term.clone()));
-                drop(i);
-                if let Some(term) = term {
-                    links::open(&app.weak(), &term, &gio::File::for_path(&target.path).uri());
-                }
-            });
-        }
-        {
-            let weak = Rc::downgrade(self);
-            self.editor.connect_clicked(move |_| {
-                if let Some(panel) = weak.upgrade().filter(|p| p.loaded.borrow().is_some()) {
-                    panel.text.set_editable(true);
-                    panel.sync_edit_actions();
-                    panel.text.grab_focus();
-                }
-            });
-        }
-        {
-            let weak = Rc::downgrade(self);
-            self.diff_button.connect_toggled(move |b| {
-                if let Some(panel) = weak.upgrade() {
-                    panel.show_diff(b.is_active());
-                }
-            });
-        }
-        {
-            let weak = Rc::downgrade(self);
-            self.save.connect_clicked(move |_| {
-                if let Some(panel) = weak.upgrade() {
-                    panel.save_file();
-                }
-            });
-        }
-        {
-            let weak = Rc::downgrade(self);
-            let app_weak = app.weak();
-            self.reload.connect_clicked(move |_| {
+            self.refresh.connect_clicked(move |_| {
                 if let (Some(panel), Some(app)) = (weak.upgrade(), app_weak.upgrade()) {
-                    panel.reload_file(&app);
+                    panel.files.borrow_mut().take();
+                    panel.open_explorer(pane_cwd(&app, workspace), true);
+                    panel.find();
                 }
             });
-        }
-        {
-            let weak = Rc::downgrade(self);
-            self.text.buffer().connect_modified_changed(move |_| {
-                if let Some(panel) = weak.upgrade() {
-                    panel.sync_edit_actions();
-                    panel.schedule_autosave();
-                }
-            });
-            let weak = Rc::downgrade(self);
-            self.text.buffer().connect_changed(move |_| {
-                if let Some(panel) = weak.upgrade() {
-                    panel.schedule_autosave();
-                }
-            });
-            let focus = gtk4::EventControllerFocus::new();
-            let weak = Rc::downgrade(self);
-            focus.connect_leave(move |_| {
-                if let Some(panel) = weak.upgrade() {
-                    panel.flush_autosave();
-                }
-            });
-            self.panel.add_controller(focus);
         }
         let hide = {
             let weak = Rc::downgrade(self);
@@ -719,17 +558,14 @@ impl Panel {
                 let (Some(panel), Some(app)) = (weak.upgrade(), app_weak.upgrade()) else {
                     return;
                 };
-                let app_weak = app.weak();
-                panel.leave(&app, move |panel| {
-                    panel.cancel_preview();
-                    stop_scrolling(&panel.list);
-                    panel.reveal.set_reveal_child(false);
-                    if let Some(app) = app_weak.upgrade() {
-                        if let Some(pane) = panel_pane(&app, workspace) {
-                            app.focus_pane(pane);
-                        }
-                    }
-                });
+                stop_scrolling(&panel.list);
+                panel.reveal.set_reveal_child(false);
+                // Back to what the workspace shows: a file tab or a terminal.
+                if let Some(doc) = panel.docs.shown() {
+                    doc.focus();
+                } else if let Some(pane) = panel_pane(&app, workspace) {
+                    app.focus_pane(pane);
+                }
             }
         };
         let on_close = hide.clone();
@@ -746,20 +582,238 @@ impl Panel {
         self.panel.add_controller(keys);
     }
 
-    fn show(&self, view: &str) {
-        let preview = view == "preview";
-        if preview {
-            stop_scrolling(&self.list);
+    /// Open the file of row `position` (a preview leaves the focus in the
+    /// tree; a kept tab takes it), or open or close the folder.
+    fn open_row(self: &Rc<Self>, app: &AppRc, workspace: WorkspaceId, position: u32, how: editor::Open, focus: bool) {
+        let Some(row) = self.tree.row(position) else { return };
+        let Some(item) = row.item().and_downcast::<glib::BoxedAnyObject>() else {
+            return;
+        };
+        let item = item.borrow::<Item>();
+        match &*item {
+            Item::Entry { kind: Kind::Directory, .. } => row.set_expanded(!row.is_expanded()),
+            Item::Entry { path, kind: Kind::File } => {
+                if let Some(pane) = panel_pane(app, workspace) {
+                    let target = FileTarget {
+                        path: path.clone(),
+                        location: None,
+                    };
+                    editor::open(app, pane, target, how, focus);
+                }
+            }
+            _ => {}
         }
-        self.views.set_visible_child_name(view);
-        self.back.set_visible(preview);
-        self.refresh.set_visible(!preview);
-        self.sync_edit_actions();
+    }
+
+    fn connect_find(self: &Rc<Self>, app: &AppRc, workspace: WorkspaceId) {
+        let weak = Rc::downgrade(self);
+        self.search.connect_search_changed(move |_| {
+            if let Some(panel) = weak.upgrade() {
+                panel.find();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.contents.connect_toggled(move |b| {
+            if let Some(panel) = weak.upgrade() {
+                panel
+                    .search
+                    .set_placeholder_text(Some(if b.is_active() { "Search contents" } else { "Find files" }));
+                panel.find();
+            }
+        });
+        // Esc clears the search, then hands the keys back to the tree (where
+        // Esc closes the explorer).
+        let weak = Rc::downgrade(self);
+        self.search.connect_stop_search(move |s| {
+            if let Some(panel) = weak.upgrade() {
+                if s.text().is_empty() {
+                    panel.list.grab_focus();
+                } else {
+                    s.set_text("");
+                }
+            }
+        });
+        // Enter in the box opens the first result as a preview.
+        let weak = Rc::downgrade(self);
+        let app_weak = app.weak();
+        self.search.connect_activate(move |_| {
+            if let (Some(panel), Some(app)) = (weak.upgrade(), app_weak.upgrade()) {
+                panel.open_hit(&app, workspace, 0, editor::Open::Preview, false);
+            }
+        });
+        // A click (or Enter on a row) previews; a double click keeps the tab.
+        let weak = Rc::downgrade(self);
+        let app_weak = app.weak();
+        self.results.connect_row_activated(move |_, row| {
+            if let (Some(panel), Some(app)) = (weak.upgrade(), app_weak.upgrade()) {
+                panel.open_hit(&app, workspace, row.index(), editor::Open::Preview, false);
+            }
+        });
+        let click = gtk4::GestureClick::new();
+        let weak = Rc::downgrade(self);
+        let app_weak = app.weak();
+        click.connect_pressed(move |_, n, _, y| {
+            let (Some(panel), Some(app)) = (weak.upgrade(), app_weak.upgrade()) else {
+                return;
+            };
+            if n == 2 {
+                if let Some(row) = panel.results.row_at_y(y as i32) {
+                    let index = row.index();
+                    glib::idle_add_local_once(move || panel.open_hit(&app, workspace, index, editor::Open::Pin, true));
+                }
+            }
+        });
+        self.results.add_controller(click);
+    }
+
+    /// Search the project for the "Find files" text: names or contents. An
+    /// empty box shows the tree again.
+    fn find(self: &Rc<Self>) {
+        let request = self.search_request.get().wrapping_add(1);
+        self.search_request.set(request);
+        let query = self.search.text().trim().to_string();
+        let Some(root) = self.root.borrow().clone() else { return };
+        if query.is_empty() {
+            self.body.set_visible_child_name("tree");
+            return;
+        }
+        let contents = self.contents.is_active();
+        let cached = self.files.borrow().clone().filter(|(r, _)| *r == root).map(|(_, f)| f);
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let search_root = root.clone();
+            let q = query.clone();
+            let result = gio::spawn_blocking(move || {
+                let files = cached.unwrap_or_else(|| std::sync::Arc::new(crate::project_search::project_files(&search_root)));
+                let hits: Vec<(PathBuf, Option<u32>, String)> = if contents {
+                    crate::project_search::find_contents(&search_root, &files, &q)
+                        .into_iter()
+                        .map(|h| (h.path, Some(h.line), h.text))
+                        .collect()
+                } else {
+                    crate::project_search::find_names(&files, &q)
+                        .into_iter()
+                        .map(|p| (p, None, String::new()))
+                        .collect()
+                };
+                (files, hits)
+            })
+            .await;
+            let Some(panel) = weak.upgrade().filter(|p| p.search_request.get() == request) else {
+                return;
+            };
+            let Ok((files, hits)) = result else { return };
+            panel.files.replace(Some((root.clone(), files)));
+            panel.show_hits(&root, &query, contents, hits);
+        });
+    }
+
+    fn show_hits(&self, root: &Path, query: &str, contents: bool, hits: Vec<(PathBuf, Option<u32>, String)>) {
+        while let Some(row) = self.results.row_at_index(0) {
+            self.results.remove(&row);
+        }
+        let note = match (hits.len(), contents) {
+            (0, false) => format!("No files named “{query}”"),
+            (0, true) => format!("Nothing contains “{query}”"),
+            (n, _) if n >= crate::project_search::MAX_HITS => format!("First {n} results"),
+            _ => String::new(),
+        };
+        self.results_note.set_label(&note);
+        self.results_note.set_visible(!note.is_empty());
+        let mut opens = Vec::new();
+        for (rel, line, text) in hits {
+            let name = rel.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            let dir = rel.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+            let row_box = gtk4::Box::new(Orientation::Horizontal, 6);
+            let (icon_name, class) = super::file_icons::for_path(&rel, false);
+            let icon = gtk4::Image::from_icon_name(icon_name);
+            icon.add_css_class("file-icon");
+            icon.add_css_class(class);
+            icon.set_valign(gtk4::Align::Start);
+            row_box.append(&icon);
+            let lines = gtk4::Box::new(Orientation::Vertical, 1);
+            let title = header_label();
+            let sub = header_label();
+            sub.add_css_class("dim-label");
+            sub.add_css_class("project-result-sub");
+            match line {
+                Some(n) => {
+                    title.set_markup(&format!("{} <span alpha=\"55%\">:{n}</span>", glib::markup_escape_text(&name)));
+                    sub.add_css_class("monospace");
+                    // Start just before the match so it is never cut off.
+                    sub.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+                    sub.set_markup(&marked(&around_match(&text, query), query));
+                }
+                None => {
+                    title.set_markup(&marked(&name, query));
+                    sub.set_label(&dir);
+                }
+            }
+            sub.set_visible(!sub.label().is_empty());
+            lines.append(&title);
+            lines.append(&sub);
+            row_box.append(&lines);
+            let row = gtk4::ListBoxRow::builder().child(&row_box).build();
+            row.set_tooltip_text(Some(&root.join(&rel).to_string_lossy()));
+            self.results.append(&row);
+            opens.push((root.join(&rel), line));
+        }
+        self.hits.replace(opens);
+        self.body.set_visible_child_name("results");
+    }
+
+    /// Open result `index` of the search (at its line for a contents hit).
+    fn open_hit(&self, app: &AppRc, workspace: WorkspaceId, index: i32, how: editor::Open, focus: bool) {
+        let Some((path, line)) = usize::try_from(index).ok().and_then(|i| self.hits.borrow().get(i).cloned()) else {
+            return;
+        };
+        if let Some(pane) = panel_pane(app, workspace) {
+            let target = FileTarget {
+                path,
+                location: line.map(|l| (l, None)),
+            };
+            editor::open(app, pane, target, how, focus);
+        }
+    }
+
+    /// Close every open folder of the tree.
+    fn collapse_all(&self) {
+        for i in (0..self.tree.n_items()).rev() {
+            if let Some(row) = self.tree.row(i).filter(|r| r.is_expanded()) {
+                row.set_expanded(false);
+            }
+        }
+    }
+
+    /// Select the tree row of `path` (the file tab on screen) if its folder
+    /// is open, so the tree shows which file you are in; nothing otherwise.
+    pub(super) fn follow(&self, path: Option<&Path>) {
+        if !self.reveal.reveals_child() {
+            return;
+        }
+        let Some(selection) = self.list.model().and_downcast::<gtk4::SingleSelection>() else {
+            return;
+        };
+        let found = path.and_then(|path| {
+            (0..self.tree.n_items()).find(|i| {
+                self.tree
+                    .row(*i)
+                    .and_then(|r| r.item().and_downcast::<glib::BoxedAnyObject>())
+                    .is_some_and(|item| matches!(&*item.borrow::<Item>(), Item::Entry { path: p, .. } if p == path))
+            })
+        });
+        let want = found.unwrap_or(gtk4::INVALID_LIST_POSITION);
+        if selection.selected() != want {
+            selection.set_selected(want);
+        }
+    }
+
+    fn show(&self) {
         self.reveal.set_visible(true);
         self.reveal.set_reveal_child(true);
         let width = self.split.width();
         if width > 0 && !self.positioned.replace(true) {
-            self.split.set_position(width - (width * 2 / 5).clamp(156, 520));
+            self.split.set_position(width - (width * 2 / 5).clamp(156, 360));
         }
     }
 
@@ -768,326 +822,37 @@ impl Panel {
         self.path_label.set_tooltip_text(Some(&path.to_string_lossy()));
     }
 
-    fn cancel_preview(&self) {
-        self.cancel_autosave();
-        self.autosave_due.set(false);
-        self.stop_file_watch();
-        self.file_request.set(self.file_request.get().wrapping_add(1));
-        self.target.borrow_mut().take();
-        self.loaded.borrow_mut().take();
-        self.save_error.borrow_mut().take();
-        self.text.set_editable(false);
-        stop_scrolling(&self.text);
-        self.set_text("");
-        self.diff_button.set_active(false);
-        self.diff_view.buffer().set_text("");
-    }
-
-    fn set_text(&self, text: &str) {
-        let buffer = self.text.buffer();
-        buffer.begin_irreversible_action();
-        buffer.set_text(text);
-        buffer.end_irreversible_action();
-        buffer.set_modified(false);
-    }
-
+    /// Why the workspace cannot close yet: an open file has unsaved edits.
     pub(super) fn pending_edits(&self) -> Option<&'static str> {
-        if self.saving.get() {
-            Some("Wait for the file to finish saving.")
-        } else if self.text.buffer().is_modified() {
-            Some("Save your edits or reload from disk before leaving this file.")
-        } else {
-            None
-        }
+        self.docs.pending_edits().map(|(_, message)| message)
     }
 
-    fn leave(self: &Rc<Self>, app: &AppRc, navigate: impl FnOnce(&Rc<Self>) + 'static) {
-        if let Some(message) = self.pending_edits() {
-            if !self.after_autosave(navigate) {
-                app.toast(message);
-            }
-        } else {
-            navigate(self);
-        }
-    }
-
+    /// Run `navigate` once autosave has written every open file's edits.
+    /// False if autosave is off or cannot save them.
     pub(super) fn after_autosave(self: &Rc<Self>, navigate: impl FnOnce(&Rc<Self>) + 'static) -> bool {
-        if !self.can_autosave() || self.after_save.borrow().is_some() {
-            return false;
-        }
-        self.after_save.replace(Some(Box::new(navigate)));
-        self.flush_autosave();
-        true
+        self.after_autosave_boxed(Box::new(navigate))
     }
 
-    pub(super) fn set_autosave(self: &Rc<Self>, delay: Option<Duration>) {
-        if self.autosave_delay.replace(delay) != delay {
-            if delay.is_none() {
-                self.autosave_due.set(false);
-                self.after_save.borrow_mut().take();
-            }
-            self.schedule_autosave();
-            self.sync_edit_actions();
-        }
-    }
-
-    fn can_autosave(&self) -> bool {
-        self.autosave_delay.get().is_some()
-            && self.text.is_editable()
-            && self.text.buffer().is_modified()
-            && !self.reloading.get()
-            && self.save_error.borrow().is_none()
-    }
-
-    fn cancel_autosave(&self) {
-        if let Some(timer) = self.autosave_timer.borrow_mut().take() {
-            timer.remove();
-        }
-    }
-
-    fn schedule_autosave(self: &Rc<Self>) {
-        self.cancel_autosave();
-        let Some(delay) = self.autosave_delay.get().filter(|_| self.can_autosave()) else {
-            return;
+    fn after_autosave_boxed(self: &Rc<Self>, navigate: Navigate) -> bool {
+        let Some((doc, _)) = self.docs.pending_edits() else {
+            navigate(self);
+            return true;
         };
         let weak = Rc::downgrade(self);
-        let timer = glib::timeout_add_local_once(delay, move || {
+        doc.after_autosave(Box::new(move || {
             if let Some(panel) = weak.upgrade() {
-                panel.autosave_timer.borrow_mut().take();
-                panel.flush_autosave();
+                // Another tab may still have edits: save it next.
+                panel.after_autosave_boxed(navigate);
             }
-        });
-        self.autosave_timer.replace(Some(timer));
+        }))
     }
 
-    pub(super) fn flush_autosave(self: &Rc<Self>) {
-        if self.can_autosave() {
-            self.cancel_autosave();
-            if self.saving.get() {
-                self.autosave_due.set(true);
-            } else {
-                self.save_file();
-            }
-        }
+    pub(super) fn set_autosave(&self, delay: Option<Duration>) {
+        self.docs.set_autosave(delay);
     }
 
-    fn sync_edit_actions(&self) {
-        let preview = self.views.visible_child_name().as_deref() == Some("preview");
-        let diffing = preview && self.diff_button.is_active();
-        let editing = preview && self.text.is_editable() && !diffing;
-        let modified = self.text.buffer().is_modified();
-        let changed = self.open_file_mark().is_some();
-        self.diff_button
-            .set_visible(diffing || (preview && changed && !modified && self.loaded.borrow().is_some()));
-        self.editor.set_visible(preview && !editing && !diffing);
-        self.editor.set_sensitive(self.loaded.borrow().is_some());
-        self.default_app.set_visible(preview && !editing && !diffing);
-        self.save.set_visible(editing);
-        self.save.set_sensitive(modified && !self.saving.get());
-        self.reload.set_visible(editing);
-        self.reload.set_sensitive(!self.saving.get());
-        let error = self.save_error.borrow();
-        let autosave_error = error
-            .as_ref()
-            .filter(|_| self.autosave_delay.get().is_some())
-            .map(|message| format!("Autosave paused. {message}"));
-        let status = if self.saving.get() {
-            "Saving…"
-        } else if let Some(message) = autosave_error.as_deref() {
-            message
-        } else if let Some(message) = error.as_deref() {
-            message
-        } else if modified {
-            "Unsaved changes"
-        } else {
-            ""
-        };
-        self.edit_status.set_label(status);
-        self.edit_status.set_visible(editing && !status.is_empty());
-    }
-
-    fn save_file(self: &Rc<Self>) {
-        let buffer = self.text.buffer();
-        if !self.text.is_editable() || !buffer.is_modified() || self.saving.get() {
-            return;
-        }
-        let (Some((_, target)), Some(original)) = (self.target.borrow().clone(), self.loaded.borrow().clone()) else {
-            return;
-        };
-        let draft = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true).to_string();
-        self.cancel_autosave();
-        self.autosave_due.set(false);
-        self.invalidate_disk_check();
-        self.saving.set(true);
-        self.save_error.borrow_mut().take();
-        self.sync_edit_actions();
-        let weak = Rc::downgrade(self);
-        glib::spawn_future_local(async move {
-            let result = gio::spawn_blocking(move || {
-                save_text(&target.path, &original, &draft)?;
-                Ok::<_, String>(LoadedText {
-                    path: original.path,
-                    text: draft,
-                })
-            })
-            .await
-            .unwrap_or_else(|_| Err("File save was interrupted.".into()));
-            let Some(panel) = weak.upgrade() else { return };
-            panel.saving.set(false);
-            match result {
-                Ok(document) => {
-                    panel.refresh_git();
-                    let current = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true);
-                    let modified = current.as_str() != document.text;
-                    panel.loaded.replace(Some(document));
-                    buffer.set_modified(modified);
-                    panel.queue_disk_check();
-                    if !modified {
-                        let navigate = panel.after_save.borrow_mut().take();
-                        if let Some(navigate) = navigate {
-                            navigate(&panel);
-                        }
-                    } else if panel.autosave_due.replace(false) || panel.after_save.borrow().is_some() {
-                        panel.flush_autosave();
-                    } else if panel.autosave_timer.borrow().is_none() {
-                        panel.schedule_autosave();
-                    }
-                }
-                Err(message) => {
-                    panel.cancel_autosave();
-                    panel.after_save.borrow_mut().take();
-                    panel.save_error.replace(Some(message));
-                }
-            }
-            panel.sync_edit_actions();
-        });
-    }
-
-    fn reload_file(self: &Rc<Self>, app: &AppRc) {
-        let Some((pane, target)) = self.target.borrow().clone().filter(|_| !self.saving.get()) else {
-            return;
-        };
-        if !self.text.buffer().is_modified() {
-            self.open_file(pane, target, FileMode::Edit);
-            return;
-        }
-        let weak = Rc::downgrade(self);
-        let request = self.file_request.get();
-        self.reloading.set(true);
-        self.cancel_autosave();
-        let dialog = super::dialogs::confirm(
-            app,
-            "Discard unsaved edits?",
-            "Reloading will discard the edits in this panel.",
-            "Discard and Reload",
-            move || {
-                if let Some(panel) = weak.upgrade().filter(|p| p.file_request.get() == request && !p.saving.get()) {
-                    panel.open_file(pane, target.clone(), FileMode::Edit);
-                }
-            },
-        );
-        let weak = Rc::downgrade(self);
-        dialog.connect_closed(move |_| {
-            if let Some(panel) = weak.upgrade() {
-                panel.reloading.set(false);
-                panel.schedule_autosave();
-            }
-        });
-    }
-
-    fn watch_file(self: &Rc<Self>, path: &Path) {
-        let Ok(monitor) = gio::File::for_path(path).monitor_file(gio::FileMonitorFlags::WATCH_MOVES, gio::Cancellable::NONE) else {
-            return;
-        };
-        let weak = Rc::downgrade(self);
-        monitor.connect_changed(move |_, _, _, _| {
-            if let Some(panel) = weak.upgrade() {
-                panel.queue_disk_check();
-            }
-        });
-        self.file_monitor.replace(Some(monitor));
-        // Catch an external write between the initial read and watch registration.
-        self.queue_disk_check();
-    }
-
-    fn invalidate_disk_check(&self) {
-        self.disk_generation.set(self.disk_generation.get().wrapping_add(1));
-        if let Some(timer) = self.disk_timer.borrow_mut().take() {
-            timer.remove();
-        }
-    }
-
-    fn stop_file_watch(&self) {
-        if let Some(monitor) = self.file_monitor.borrow_mut().take() {
-            monitor.cancel();
-        }
-        self.invalidate_disk_check();
-    }
-
-    fn queue_disk_check(self: &Rc<Self>) {
-        self.invalidate_disk_check();
-        if self.saving.get() {
-            return;
-        }
-        let Some((_, target)) = self.target.borrow().clone() else { return };
-        let generation = self.disk_generation.get();
-        let weak = Rc::downgrade(self);
-        let timer = glib::timeout_add_local_once(WATCH_DELAY, move || {
-            let Some(panel) = weak.upgrade() else { return };
-            panel.disk_timer.borrow_mut().take();
-            glib::spawn_future_local(async move {
-                let result = gio::spawn_blocking(move || load_text(&target.path)).await;
-                if let (Some(panel), Ok(result)) = (weak.upgrade(), result) {
-                    if panel.disk_generation.get() == generation {
-                        panel.apply_disk_change(result);
-                    }
-                }
-            });
-        });
-        self.disk_timer.replace(Some(timer));
-    }
-
-    fn apply_disk_change(&self, result: Result<LoadedText, PreviewError>) {
-        if result
-            .as_ref()
-            .is_ok_and(|document| self.loaded.borrow().as_ref() == Some(document))
-        {
-            return;
-        }
-        let buffer = self.text.buffer();
-        if buffer.is_modified() {
-            self.cancel_autosave();
-            self.save_error.replace(Some(DISK_CHANGED.into()));
-        } else {
-            self.save_error.borrow_mut().take();
-            self.default_app
-                .set_sensitive(result.as_ref().err().is_none_or(PreviewError::can_open));
-            match result {
-                Ok(document) => {
-                    let offset = buffer.iter_at_mark(&buffer.get_insert()).offset();
-                    self.set_text(&document.text);
-                    buffer.place_cursor(&buffer.iter_at_offset(offset.min(buffer.char_count())));
-                    self.text.scroll_mark_onscreen(&buffer.get_insert());
-                    self.loaded.replace(Some(document));
-                    self.content.set_visible_child_name("text");
-                }
-                Err(error) => {
-                    self.loaded.borrow_mut().take();
-                    self.text.set_editable(false);
-                    self.set_text("");
-                    self.status.set_label(&error.message());
-                    self.content.set_visible_child_name("status");
-                }
-            }
-        }
-        self.sync_edit_actions();
-    }
-
-    /// The git mark of the open file, if it has changes.
-    fn open_file_mark(&self) -> Option<gitfiles::Mark> {
-        let target = self.target.borrow();
-        let (_, target) = target.as_ref()?;
-        self.git.status.borrow().file(&target.path)
+    pub(super) fn flush_autosave(&self) {
+        self.docs.flush_autosave();
     }
 
     /// Re-read the git status of the explorer root (one `git status`, off the
@@ -1106,7 +871,7 @@ impl Panel {
             .unwrap_or_default();
             if let Some(panel) = weak.upgrade().filter(|p| p.git_request.get() == request) {
                 panel.git.set(status);
-                panel.sync_edit_actions();
+                panel.docs.sync_edit_actions();
             }
         });
     }
@@ -1115,57 +880,13 @@ impl Panel {
     /// or when the window comes back to the front). Hidden panels wait until
     /// they are opened.
     pub(super) fn refresh_git_if_shown(self: &Rc<Self>) {
-        if self.reveal.reveals_child() && self.reveal.is_mapped() {
+        if (self.reveal.reveals_child() && self.reveal.is_mapped()) || self.docs.shown().is_some() {
             self.refresh_git();
         }
     }
 
-    fn show_diff(self: &Rc<Self>, on: bool) {
-        if !on {
-            let child = if self.loaded.borrow().is_some() { "text" } else { "status" };
-            self.content.set_visible_child_name(child);
-            self.sync_edit_actions();
-            return;
-        }
-        let Some(path) = self.target.borrow().as_ref().map(|(_, t)| t.path.clone()) else {
-            return;
-        };
-        let untracked = self.open_file_mark() == Some(gitfiles::Mark::Untracked);
-        self.flush_autosave();
-        self.text.set_editable(false);
-        self.status.set_label("Loading changes…");
-        self.content.set_visible_child_name("status");
-        self.sync_edit_actions();
-        let request = self.file_request.get();
-        let weak = Rc::downgrade(self);
-        glib::spawn_future_local(async move {
-            let result = gio::spawn_blocking(move || gitfiles::diff(&path, untracked, MAX_PREVIEW_BYTES as usize))
-                .await
-                .unwrap_or_else(|_| Err("Diff was interrupted.".into()));
-            let Some(panel) = weak
-                .upgrade()
-                .filter(|p| p.file_request.get() == request && p.diff_button.is_active())
-            else {
-                return;
-            };
-            match result {
-                Ok(diff) if diff.trim().is_empty() => {
-                    panel.status.set_label("No changes since the last commit.");
-                }
-                Ok(diff) => {
-                    fill_diff(&panel.diff_view.buffer(), &diff);
-                    panel.content.set_visible_child_name("diff");
-                }
-                Err(message) => panel.status.set_label(&message),
-            }
-        });
-    }
-
     fn open_explorer(self: &Rc<Self>, cwd: Option<PathBuf>, refresh: bool) {
-        self.cancel_preview();
-        self.title.set_label("Project Explorer");
-        self.title.set_tooltip_text(None);
-        self.show("explorer");
+        self.show();
         if !refresh && self.list.is_sensitive() && self.cwd.borrow().as_ref() == cwd.as_ref() {
             if let Some(root) = self.root.borrow().as_ref() {
                 self.set_path(root);
@@ -1210,11 +931,13 @@ impl Panel {
                 Ok((root, entries)) => {
                     panel.root.replace(Some(root.clone()));
                     panel.refresh_git();
-                    if panel.views.visible_child_name().as_deref() == Some("explorer") {
-                        panel.set_path(&root);
-                    }
+                    panel.set_path(&root);
                     if let Some(entries) = entries {
                         show_directory(&panel.directory, entries);
+                    }
+                    // Text typed while the project was loading.
+                    if !panel.search.text().is_empty() {
+                        panel.find();
                     }
                 }
                 Err(_) => {
@@ -1224,142 +947,6 @@ impl Panel {
             }
         });
     }
-
-    fn open_file(self: &Rc<Self>, pane: PaneId, target: FileTarget, mode: FileMode) {
-        self.cancel_preview();
-        let path = target.path.clone();
-        let location = target.location;
-        self.target.replace(Some((pane, target)));
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        let title = match location {
-            Some((line, Some(col))) => format!("{name}:{line}:{col}"),
-            Some((line, None)) => format!("{name}:{line}"),
-            None => name.into_owned(),
-        };
-        self.title.set_label(&title);
-        self.title.set_tooltip_text(Some(&title));
-        self.set_path(&path);
-        self.default_app.set_sensitive(false);
-        self.status.set_label("Loading file…");
-        self.content.set_visible_child_name("status");
-        self.show("preview");
-        if mode == FileMode::Edit {
-            self.back.grab_focus();
-        }
-        let request = self.file_request.get();
-        let weak = Rc::downgrade(self);
-        glib::spawn_future_local(async move {
-            let read_path = path.clone();
-            let result = gio::spawn_blocking(move || load_text(&read_path))
-                .await
-                .unwrap_or_else(|_| Err(io::Error::other("File read interrupted").into()));
-            let Some(panel) = weak.upgrade().filter(|p| p.file_request.get() == request) else {
-                return;
-            };
-            let can_open = result.as_ref().err().is_none_or(PreviewError::can_open);
-            panel.default_app.set_sensitive(can_open);
-            match result {
-                Ok(document) => {
-                    panel.content.set_visible_child_name("text");
-                    panel.show_text(&document.text, location);
-                    panel.loaded.replace(Some(document));
-                    panel.watch_file(&path);
-                    if mode == FileMode::Edit {
-                        panel.text.set_editable(true);
-                        if panel.back.has_focus() {
-                            panel.text.grab_focus();
-                        }
-                    }
-                }
-                Err(err) => panel.status.set_label(&err.message()),
-            }
-            panel.sync_edit_actions();
-        });
-    }
-
-    fn show_text(&self, text: &str, location: Option<(u32, Option<u32>)>) {
-        let buffer = self.text.buffer();
-        self.set_text(text);
-        let (line, column) = location.unwrap_or((1, None));
-        let line = (line - 1).min((buffer.line_count() - 1) as u32) as i32;
-        let start = buffer.iter_at_line(line).unwrap_or_else(|| buffer.start_iter());
-        let mut end = start;
-        if !end.ends_line() {
-            end.forward_to_line_end();
-        }
-        let column = (column.unwrap_or(1) - 1).min(end.line_offset() as u32) as i32;
-        let position = buffer.iter_at_line_offset(line, column).unwrap_or(start);
-        if location.is_some() {
-            let mut line_end = start;
-            line_end.forward_line();
-            let table = buffer.tag_table();
-            let highlight = table.lookup("source-line").unwrap_or_else(|| {
-                let tag = gtk4::TextTag::new(Some("source-line"));
-                table.add(&tag);
-                tag
-            });
-            let mut color = self.text.color();
-            color.set_alpha(0.12);
-            highlight.set_paragraph_background_rgba(Some(&color));
-            buffer.apply_tag(&highlight, &start, &line_end);
-        }
-        buffer.place_cursor(&position);
-        self.text.scroll_to_mark(&buffer.get_insert(), 0.05, true, 0.0, 0.36);
-    }
-}
-
-impl Drop for Panel {
-    fn drop(&mut self) {
-        self.cancel_autosave();
-        self.stop_file_watch();
-    }
-}
-
-/// Full-width line backgrounds for added and removed lines, a dim hunk
-/// header. Tints work on light and dark themes alike.
-fn add_diff_tags(buffer: &gtk4::TextBuffer) {
-    let tags = buffer.tag_table();
-    let rgba = |r: f32, g: f32, b: f32, a: f32| gtk4::gdk::RGBA::new(r, g, b, a);
-    tags.add(
-        &gtk4::TextTag::builder()
-            .name("added")
-            .paragraph_background_rgba(&rgba(0.18, 0.63, 0.26, 0.20))
-            .build(),
-    );
-    tags.add(
-        &gtk4::TextTag::builder()
-            .name("removed")
-            .paragraph_background_rgba(&rgba(0.97, 0.32, 0.29, 0.20))
-            .build(),
-    );
-    tags.add(
-        &gtk4::TextTag::builder()
-            .name("hunk")
-            .foreground_rgba(&rgba(0.5, 0.5, 0.55, 1.0))
-            .pixels_above_lines(6)
-            .build(),
-    );
-}
-
-/// Show a unified diff without its file headers, tagging each line.
-fn fill_diff(buffer: &gtk4::TextBuffer, diff: &str) {
-    buffer.set_text("");
-    let mut end = buffer.end_iter();
-    for (kind, line) in gitfiles::classify(diff) {
-        let tag = match kind {
-            DiffLine::Meta => continue,
-            DiffLine::Hunk => Some("hunk"),
-            DiffLine::Added => Some("added"),
-            DiffLine::Removed => Some("removed"),
-            DiffLine::Context => None,
-        };
-        let text = format!("{line}\n");
-        match tag {
-            Some(tag) => buffer.insert_with_tags_by_name(&mut end, &text, &[tag]),
-            None => buffer.insert(&mut end, &text),
-        }
-    }
-    buffer.place_cursor(&buffer.start_iter());
 }
 
 /// GTK 4.14 can disconnect the scroll animation's frame-clock handler twice
@@ -1384,21 +971,12 @@ pub fn explore(app: &AppRc) {
     let workspace = app.inner.borrow().state.active;
     if let Some(workspace) = workspace {
         if let Some(panel) = app.file_panels.borrow().get(&workspace).cloned() {
-            let cwd = pane_cwd(app, workspace);
-            panel.leave(app, move |panel| panel.open_explorer(cwd, false));
+            panel.open_explorer(pane_cwd(app, workspace), false);
         }
     }
 }
 
-pub(super) fn open_file(app: &AppRc, pane: PaneId, target: FileTarget, mode: FileMode) {
-    let workspace = app.inner.borrow().state.workspace_of(pane);
-    if let Some(workspace) = workspace {
-        if let Some(panel) = app.file_panels.borrow().get(&workspace).cloned() {
-            panel.leave(app, move |panel| panel.open_file(pane, target, mode));
-        }
-    }
-}
-
+/// Whether the keyboard focus is in the explorer of the active workspace.
 pub fn has_focus(app: &AppRc) -> bool {
     let Some(focus) = gtk4::prelude::GtkWindowExt::focus(&app.window) else {
         return false;
@@ -1410,77 +988,16 @@ pub fn has_focus(app: &AppRc) -> bool {
         .is_some_and(|p| focus.is_ancestor(&p.panel))
 }
 
-fn focused_text(app: &AppRc) -> Option<gtk4::TextView> {
-    gtk4::prelude::GtkWindowExt::focus(&app.window)
-        .and_downcast::<gtk4::TextView>()
-        .filter(|text| text.widget_name() == "file-preview-text")
-}
-
-pub fn copy_text(app: &AppRc) -> bool {
-    let Some(text) = focused_text(app) else { return false };
-    text.buffer().copy_clipboard(&text.clipboard());
-    true
-}
-
-pub fn paste_text(app: &AppRc) {
-    if let Some(text) = focused_text(app).filter(|text| text.is_editable()) {
-        text.buffer().paste_clipboard(&text.clipboard(), None, true);
-    }
-}
-
-pub fn save_focused(app: &AppRc) -> bool {
-    let workspace = app.inner.borrow().state.active;
-    let panel = workspace.and_then(|id| app.file_panels.borrow().get(&id).cloned());
-    if let Some(panel) = panel.filter(|p| p.text.is_editable() && has_focus(app)) {
-        panel.save_file();
-        return true;
-    }
-    false
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use std::os::unix::fs::{symlink, PermissionsExt};
-
     #[test]
-    fn save_preserves_permissions_and_serializes_competing_edits() {
-        let dir = std::env::temp_dir().join(format!("oxishell-save-{}", std::process::id()));
-        std::fs::create_dir(&dir).unwrap();
-        let path = dir.join("script");
-        std::fs::write(&path, "initial\n").unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o750)).unwrap();
-        let original = load_text(&path).unwrap();
-        let writes = std::thread::scope(|scope| {
-            let a = scope.spawn(|| save_text(&path, &original, "first edit\n"));
-            let b = scope.spawn(|| save_text(&path, &original, "second edit\n"));
-            [a.join().unwrap(), b.join().unwrap()]
-        });
-        assert_eq!(writes.iter().filter(|result| result.is_ok()).count(), 1, "{writes:?}");
-        let expected = if writes[0].is_ok() { "first edit\n" } else { "second edit\n" };
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
-        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o750);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn save_refuses_a_removed_file_or_retargeted_symlink() {
-        let dir = std::env::temp_dir().join(format!("oxishell-save-links-{}", std::process::id()));
-        std::fs::create_dir(&dir).unwrap();
-        let path = dir.join("file");
-        let other = dir.join("other");
-        let link = dir.join("link");
-        std::fs::write(&path, "initial").unwrap();
-        std::fs::write(&other, "initial").unwrap();
-        symlink(&path, &link).unwrap();
-        let original = load_text(&link).unwrap();
-        std::fs::remove_file(&link).unwrap();
-        symlink(&other, &link).unwrap();
-        assert!(save_text(&link, &original, "draft").is_err());
-        assert_eq!(std::fs::read_to_string(&other).unwrap(), "initial");
-        std::fs::remove_file(&path).unwrap();
-        assert!(save_text(&path, &original, "draft").is_err());
-        assert!(!path.exists());
-        std::fs::remove_dir_all(dir).unwrap();
+    fn content_results_start_just_before_the_match() {
+        assert_eq!(super::around_match("let x = 1;", "x"), "let x = 1;");
+        let long = "let seg = super::motion::segmented(&buttons, &linux);";
+        assert_eq!(
+            super::around_match(long, "segmented"),
+            "… super::motion::segmented(&buttons, &linux);"
+        );
+        assert_eq!(super::around_match("no match here", "zzz"), "no match here");
     }
 }
