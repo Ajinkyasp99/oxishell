@@ -1,4 +1,4 @@
-//! Subscription quota snapshots reported by the CLIs. No credentials or network requests.
+//! Subscription quota snapshots reported by the CLIs.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -77,6 +77,29 @@ pub fn claude(payload: &Value) -> Usage {
         five_hour: window(&limits["five_hour"], "used_percentage"),
         weekly: window(&limits["seven_day"], "used_percentage"),
     }
+}
+
+/// The most used Antigravity model-group bucket for each reported window.
+pub fn antigravity(payload: &Value) -> Option<Usage> {
+    let groups = payload.pointer("/command/data/groups")?.as_array()?;
+    let mut usage = Usage::default();
+    for bucket in groups.iter().filter_map(|g| g.get("buckets").and_then(Value::as_array)).flatten() {
+        let Some(remaining) = bucket.get("remaining_fraction").and_then(Value::as_f64) else { continue };
+        if !remaining.is_finite() || !(0.0..=1.0).contains(&remaining) { continue; }
+        let target = match bucket.get("window").and_then(Value::as_str) {
+            Some("5h") => &mut usage.five_hour,
+            Some("weekly") => &mut usage.weekly,
+            _ => continue,
+        };
+        let window = Window {
+            used_percent: (1.0 - remaining) * 100.0,
+            resets_at: bucket.get("reset_time").and_then(Value::as_str).and_then(parse_iso8601),
+        };
+        if target.as_ref().is_none_or(|previous| window.used_percent > previous.used_percent) {
+            *target = Some(window);
+        }
+    }
+    (usage != Usage::default()).then_some(usage)
 }
 
 fn codex(limits: &Value) -> Option<Usage> {
@@ -384,6 +407,29 @@ impl Window {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn antigravity_uses_highest_usage_per_window_and_rejects_invalid_buckets() {
+        let value = serde_json::json!({"command": {"data": {"groups": [
+            {"buckets": [
+                {"window": "5h", "remaining_fraction": 0.75, "reset_time": "2026-12-08T12:33:05Z"},
+                {"window": "weekly", "remaining_fraction": 0.8}
+            ]},
+            {"buckets": [
+                {"window": "5h", "remaining_fraction": 0.4},
+                {"window": "weekly", "remaining_fraction": -1.0},
+                {"window": "other", "remaining_fraction": 0.0}
+            ]}
+        ]}}});
+        let usage = antigravity(&value).unwrap();
+        assert!((usage.five_hour.unwrap().used_percent - 60.0).abs() < 0.0001);
+        assert!((usage.weekly.unwrap().used_percent - 20.0).abs() < 0.0001);
+        assert!(antigravity(&serde_json::json!({})).is_none());
+        let single = serde_json::json!({"command": {"data": {"groups": [{"buckets": [
+            {"window": "5h", "remaining_fraction": 0.75, "reset_time": "2026-12-08T12:33:05Z"}
+        ]}]}}});
+        assert_eq!(antigravity(&single).unwrap().five_hour.unwrap().resets_at, parse_iso8601("2026-12-08T12:33:05Z"));
+    }
     use serde_json::json;
 
     #[test]

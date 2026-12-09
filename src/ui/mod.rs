@@ -649,9 +649,16 @@ impl App {
     // ---- workspaces ---------------------------------------------------------
 
     pub fn new_workspace(self: &Rc<Self>, name: Option<&str>, cwd: Option<PathBuf>) -> Result<(WorkspaceId, PaneId), String> {
+        let cwd = cwd.filter(|d| d.is_dir()).unwrap_or_else(crate::paths::home);
         let (wid, pid) = self.inner.borrow_mut().state.create_workspace(name).map_err(|e| e.to_string())?;
+        self.inner
+            .borrow_mut()
+            .state
+            .workspace_mut(wid)
+            .map_err(|e| e.to_string())?
+            .project_dir = Some(cwd.clone());
         self.add_page(wid);
-        self.create_pane(wid, pid, cwd, None);
+        self.create_pane(wid, pid, Some(cwd), None);
         self.rebuild_workspace(wid);
         self.select_workspace(wid);
         self.schedule_save();
@@ -712,6 +719,14 @@ impl App {
             crate::model::unique_name(&base, i.state.workspaces.iter().map(|w| w.name.as_str()))
         };
         self.new_workspace(Some(&name), Some(dir.to_path_buf())).map(|(wid, _)| wid)
+    }
+
+    /// Open a folder in a new terminal tab of an existing workspace.
+    pub fn open_folder_in_tab(self: &Rc<Self>, wid: WorkspaceId, dir: &std::path::Path) -> Result<(TabId, PaneId), String> {
+        if !dir.is_dir() {
+            return Err(format!("Not a folder: {}", dir.display()));
+        }
+        self.new_tab(Some(wid), Some(dir.to_path_buf()))
     }
 
     pub fn rename_workspace(self: &Rc<Self>, wid: WorkspaceId, name: &str) -> Result<(), String> {
@@ -2644,7 +2659,21 @@ impl App {
         }
     }
 
-    fn restore(self: &Rc<Self>, snap: Snapshot) {
+    fn restore(self: &Rc<Self>, mut snap: Snapshot) {
+        // Older sessions have no project anchor; their saved first-pane cwd is
+        // the best available approximation of the original project.
+        for ws in &mut snap.state.workspaces {
+            if ws.project_dir.is_none() {
+                ws.project_dir = ws
+                    .tabs
+                    .first()
+                    .and_then(|t| t.layout.panes().into_iter().next())
+                    .and_then(|p| snap.panes.get(&p))
+                    .and_then(|p| p.cwd.as_ref())
+                    .map(PathBuf::from)
+                    .or_else(|| Some(crate::paths::home()));
+            }
+        }
         let lines = self.inner.borrow().config.session.replay_lines;
         let active = snap.state.active;
         let workspaces: Vec<_> = snap.state.workspaces.iter().map(|w| (w.id, w.panes())).collect();

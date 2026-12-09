@@ -31,8 +31,8 @@ which agent is active and, when supported by its hooks, whether it is running, w
 
 ## Features
 
-- **Workspaces and split panes.** Keep workspaces in a sidebar, grouped by the git repository their first
-  terminal is in; click a group's header to fold it away. **Open folder** (the folder button in the
+- **Workspaces and split panes.** Keep workspaces in a sidebar, grouped by the git repository of their starting
+  folder, even when terminals change folders; click a group's header to fold it away. **Open folder** (the folder button in the
   sidebar, the main menu, or ⌘O on macOS) starts a workspace in any project, named after its folder; a
   group's **+** starts another one in the same repository, and **New workspace** one in the current folder.
   Use the project header menu to set its sidebar name and icon or close all workspaces in it. Right-click
@@ -42,7 +42,8 @@ which agent is active and, when supported by its hooks, whether it is running, w
   or agent title, and the filter button lists all workspaces, only those with agents, or those that need you.
   Open tabs with independent split layouts, and move focus by keyboard. Background tabs and workspaces keep running while you switch between them.
   Drag a tab along the bar to reorder it (<kbd>Esc</kbd> puts it back). The tab bar's **+** opens a launcher:
-  start a terminal, split right, open a folder, or browse Compose files. Search for a tab or select an
+  start a terminal, split right, open a folder in a new tab in the same workspace, or browse Compose files.
+  This lets a workspace hold tabs for different microservice folders. Search for a tab or select an
   agent to choose its model, effort (Claude Code: `--effort`; Codex: `model_reasoning_effort`) and first
   prompt in the launcher before starting a new tab. A
   closed tab fades out while the others slide into its place. Open the command palette from the main menu

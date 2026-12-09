@@ -5,8 +5,8 @@
 //! once with reduced motion). Same on Linux and macOS.
 //!
 //! The numbers are the last quota snapshot each CLI reported: Claude Code
-//! through its status line and usage cache, Codex through its session logs.
-//! No credentials, no network requests, and no history is kept.
+//! through its status line and usage cache, Codex through its session logs,
+//! and Antigravity through its own quota command.
 
 use super::AppRc;
 use crate::agents::AgentState;
@@ -22,12 +22,16 @@ use std::time::{Duration, Instant};
 
 /// The agents with tracked limits: (id, name, short name).
 pub(super) const PROVIDERS: [(&str, &str, &str); 2] = [("claude", "Claude Code", "Claude"), ("codex", "Codex", "Codex")];
+const FOOTER_PROVIDERS: [(&str, &str, &str); 3] = [PROVIDERS[0], PROVIDERS[1], ("agy", "Antigravity", "Antigravity")];
 
 pub struct Footer {
     /// The status-bar button; its popover has the details.
     pub button: gtk4::MenuButton,
     pub claude: RefCell<ClaudeReports>,
     codex: RefCell<Option<Usage>>,
+    agy: RefCell<Option<Usage>>,
+    agy_at: Cell<i64>,
+    agy_tx: std::sync::mpsc::SyncSender<()>,
     /// When Codex reported `codex` (unix seconds; 0 = unknown).
     codex_at: Cell<i64>,
     /// Codex's plan as its logs name it ("plus", "pro", …).
@@ -48,7 +52,9 @@ fn alerts_path() -> std::path::PathBuf {
 }
 
 /// What the background thread reads from disk.
-pub struct Polled {
+pub enum Polled {
+    Agy(Option<Usage>),
+    Other {
     codex: Option<(i64, Usage)>,
     /// Each recent Codex session's token total, for Stats & usage.
     codex_sessions: Vec<crate::usage::CodexSession>,
@@ -57,6 +63,33 @@ pub struct Polled {
     claude_cache: Option<(i64, Usage)>,
     /// The Claude Code account signed in (email, plan).
     claude_account: crate::usage::ClaudeAccount,
+    },
+}
+
+/// Run the provider's own quota command away from the UI, with a time limit.
+fn read_agy_usage() -> Option<Usage> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("agy").args(["usage", "--json"])
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let result = stdout.by_ref().take(1_048_576).read_to_end(&mut bytes);
+        let _ = std::io::copy(&mut stdout, &mut std::io::sink());
+        result.ok().map(|_| bytes)
+    });
+    let start = Instant::now();
+    let success = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.success(),
+            Ok(None) if start.elapsed() < Duration::from_secs(20) => std::thread::sleep(Duration::from_millis(100)),
+            _ => { let _ = child.kill(); let _ = child.wait(); break false; }
+        }
+    };
+    if !success { return None; }
+    let bytes = reader.join().ok()??;
+    crate::usage::antigravity(&serde_json::from_slice(&bytes).ok()?)
 }
 
 // ---- moving numbers and bars ------------------------------------------------
@@ -192,7 +225,10 @@ impl Limit {
         reset.set_hexpand(true);
         line.append(&reset);
         let number = Counter::new("usage-limit-number");
-        line.append(&with_percent(&number.label));
+        let amount = gtk4::Box::new(Orientation::Horizontal, 1);
+        amount.append(&number.label);
+        amount.append(&label("% used", "usage-limit-unit"));
+        line.append(&amount);
         let meter = Meter::new();
         root.append(&line);
         root.append(&meter.bar);
@@ -204,12 +240,11 @@ impl Limit {
         }
     }
 
-    fn set(&self, window: Option<&Window>, left: bool, now: i64, from_zero: bool) {
+    fn set(&self, window: Option<&Window>, now: i64, from_zero: bool) {
         let current = window.filter(|w| !w.expired(now));
         let used = current.map(|w| w.used_percent);
-        let shown = used.map(|u| if left { 100.0 - u } else { u });
-        self.number.set(shown, from_zero);
-        self.meter.set(shown.map(|v| v / 100.0), used, from_zero);
+        self.number.set(used, from_zero);
+        self.meter.set(used.map(|v| v / 100.0), used, from_zero);
         self.reset.set_label(&match window {
             Some(w) if w.expired(now) => "· updating".to_string(),
             Some(_) => format!("· {}", reset_text(window, now).replacen("Resets", "resets", 1)),
@@ -367,8 +402,8 @@ impl ProviderRow {
         self.number.set(shown, from_zero);
         self.mini.set(shown.map(|v| v / 100.0), used, from_zero);
         self.left_time.set_label(&time_left(five, now));
-        self.five_hour.set(five, left, now, from_zero);
-        self.weekly.set(week, left, now, from_zero);
+        self.five_hour.set(five, now, from_zero);
+        self.weekly.set(week, now, from_zero);
         let empty = usage.is_none_or(|u| u.five_hour.is_none() && u.weekly.is_none());
         self.note.set_label(if empty && claude {
             "Nothing reported yet. Run oxi hooks install claude, restart Claude Code and send a prompt."
@@ -414,7 +449,7 @@ impl Pop {
         detailed.add_css_class("usage-pop-button");
         detailed.set_halign(gtk4::Align::Start);
 
-        let rows: Vec<_> = PROVIDERS.iter().map(|(id, name, _)| ProviderRow::new(id, name)).collect();
+        let rows: Vec<_> = FOOTER_PROVIDERS.iter().map(|(id, name, _)| ProviderRow::new(id, name)).collect();
         let list = gtk4::Box::new(Orientation::Vertical, 8);
         for r in &rows {
             list.append(&r.root);
@@ -478,7 +513,7 @@ impl Footer {
     pub fn new() -> (Self, async_channel::Receiver<Polled>) {
         let word = label("Used", "usage-word");
         let chips_box = gtk4::Box::new(Orientation::Horizontal, 8);
-        let chips: Vec<Chip> = PROVIDERS
+        let chips: Vec<Chip> = FOOTER_PROVIDERS
             .iter()
             .map(|(id, name, _)| {
                 let root = gtk4::Box::new(Orientation::Horizontal, 4);
@@ -510,6 +545,17 @@ impl Footer {
 
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let (utx, urx) = async_channel::bounded(1);
+        let (agy_tx, agy_rx) = std::sync::mpsc::sync_channel(1);
+        let agy_result = utx.clone();
+        std::thread::Builder::new().name("oxishell-agy-usage".into()).spawn(move || {
+            let mut last = None;
+            while agy_rx.recv().is_ok() {
+                if last.is_some_and(|t: Instant| t.elapsed() < Duration::from_secs(60)) { continue; }
+                last = Some(Instant::now());
+                let usage = read_agy_usage();
+                if agy_result.send_blocking(Polled::Agy(usage)).is_err() { break; }
+            }
+        }).expect("spawn antigravity usage thread");
         std::thread::Builder::new()
             .name("oxishell-usage".into())
             .spawn(move || {
@@ -533,7 +579,7 @@ impl Footer {
                             claude_account = crate::usage::read_claude_account(&claude_file);
                         }
                     }
-                    let polled = Polled {
+                    let polled = Polled::Other {
                         codex: cached.usage.clone(),
                         codex_sessions: cached.sessions.clone(),
                         codex_plan: cached.plan.clone(),
@@ -551,6 +597,9 @@ impl Footer {
                 button,
                 claude: RefCell::new(ClaudeReports::default()),
                 codex: RefCell::new(None),
+                agy: RefCell::new(None),
+                agy_at: Cell::new(0),
+                agy_tx,
                 codex_at: Cell::new(0),
                 codex_plan: RefCell::new(None),
                 claude_account: RefCell::new(crate::usage::ClaudeAccount::default()),
@@ -568,7 +617,9 @@ impl Footer {
     fn usage_of(&self, id: &str) -> Option<Usage> {
         match id {
             "claude" => Some(self.claude.borrow().latest.clone()),
-            _ => self.codex.borrow().clone(),
+            "codex" => self.codex.borrow().clone(),
+            "agy" => self.agy.borrow().clone(),
+            _ => None,
         }
     }
 
@@ -576,11 +627,12 @@ impl Footer {
     fn plan_of(&self, id: &str) -> Option<String> {
         match id {
             "claude" => self.claude_account.borrow().plan.clone(),
-            _ => {
+            "codex" => {
                 let raw = self.codex_plan.borrow().clone()?;
                 let mut c = raw.chars();
                 Some(c.next()?.to_uppercase().chain(c).collect())
             }
+            _ => None,
         }
     }
 
@@ -595,7 +647,9 @@ impl Footer {
     fn updated_at(&self, id: &str) -> i64 {
         match id {
             "claude" => self.claude.borrow().latest_at(),
-            _ => self.codex_at.get(),
+            "codex" => self.codex_at.get(),
+            "agy" => self.agy_at.get(),
+            _ => 0,
         }
     }
 }
@@ -605,15 +659,16 @@ fn active_provider<'a>(foreground: Option<&'a str>, hook: Option<(&'a str, Agent
         hook.filter(|(_, state)| *state != AgentState::Ended && has_child)
             .map(|(agent, _)| agent)
     })?;
-    matches!(agent, "codex" | "claude").then_some(agent)
+    matches!(agent, "codex" | "claude" | "agy").then_some(agent)
 }
 
 /// Which tracked agents have an open session: (Codex, Claude), as far as
 /// they are turned on in Settings.
-fn active(app: &AppRc) -> (bool, bool) {
+fn active(app: &AppRc) -> (bool, bool, bool) {
     let i = app.inner.borrow();
     let mut codex = false;
     let mut claude = false;
+    let mut agy = false;
     for pane in i.panes.values() {
         match active_provider(
             pane.fg_agent,
@@ -622,10 +677,11 @@ fn active(app: &AppRc) -> (bool, bool) {
         ) {
             Some("codex") => codex = true,
             Some("claude") => claude = true,
+            Some("agy") => agy = true,
             _ => {}
         }
     }
-    (codex && i.config.usage.codex, claude && i.config.usage.claude)
+    (codex && i.config.usage.codex, claude && i.config.usage.claude, agy)
 }
 
 pub fn attach(app: &AppRc, rx: async_channel::Receiver<Polled>) {
@@ -633,19 +689,27 @@ pub fn attach(app: &AppRc, rx: async_channel::Receiver<Polled>) {
     glib::spawn_future_local(async move {
         while let Ok(polled) = rx.recv().await {
             let Some(a) = w.upgrade() else { return };
-            let (codex_at, codex) = polled.codex.map_or((0, None), |(at, usage)| (at, Some(usage)));
+            let Polled::Other { codex, codex_sessions, codex_plan, claude_cache, claude_account } = polled else {
+                if let Polled::Agy(usage) = polled {
+                    a.usage_footer.agy_at.set(if usage.is_some() { crate::usage::now() } else { 0 });
+                    *a.usage_footer.agy.borrow_mut() = usage;
+                    render(&a, false);
+                }
+                continue;
+            };
+            let (codex_at, codex) = codex.map_or((0, None), |(at, usage)| (at, Some(usage)));
             *a.usage_footer.codex.borrow_mut() = codex;
             a.usage_footer.codex_at.set(codex_at);
-            *a.usage_footer.codex_plan.borrow_mut() = polled.codex_plan;
+            *a.usage_footer.codex_plan.borrow_mut() = codex_plan;
             // Token growth of each session; one first seen counts only if it
             // reported today.
             let today = super::activity::today();
-            for s in &polled.codex_sessions {
+            for s in &codex_sessions {
                 let new_counts = super::activity::day_of(s.at) == today;
                 super::activity::tokens("codex", &s.id, s.total_tokens, new_counts);
             }
-            *a.usage_footer.claude_account.borrow_mut() = polled.claude_account;
-            if let Some((fetched_at, usage)) = polled.claude_cache {
+            *a.usage_footer.claude_account.borrow_mut() = claude_account;
+            if let Some((fetched_at, usage)) = claude_cache {
                 a.usage_footer.claude.borrow_mut().merge_cache(fetched_at, usage);
             }
             render(&a, false);
@@ -724,18 +788,19 @@ pub fn refresh(app: &AppRc) {
         .claude
         .borrow_mut()
         .retain_panes(|pane| app.inner.borrow().panes.contains_key(&pane));
-    let (codex, claude) = active(app);
+    let (codex, claude, agy) = active(app);
     if codex || claude {
         let _ = app.usage_footer.tx.try_send((codex, claude));
     }
+    if agy { let _ = app.usage_footer.agy_tx.try_send(()); }
     render(app, false);
 }
 
 fn render(app: &AppRc, from_zero: bool) {
-    let (codex, claude) = active(app);
+    let (codex, claude, agy) = active(app);
     let now = crate::usage::now();
     let view = app.inner.borrow().config.usage.clone();
-    render_ui(&app.usage_footer, codex, claude, &view, now, from_zero);
+    render_ui(&app.usage_footer, codex, claude, agy, &view, now, from_zero);
     announce(app, now);
 }
 
@@ -775,16 +840,16 @@ fn announce(app: &AppRc, now: i64) {
     }
 }
 
-fn render_ui(footer: &Footer, codex: bool, claude: bool, view: &crate::config::UsageView, now: i64, from_zero: bool) {
+fn render_ui(footer: &Footer, codex: bool, claude: bool, agy: bool, view: &crate::config::UsageView, now: i64, from_zero: bool) {
     let left = view.show == "left";
-    let shown = [claude, codex];
-    footer.button.set_visible(view.status_bar && (codex || claude));
+    let shown = [claude, codex, agy];
+    footer.button.set_visible(view.status_bar && (codex || claude || agy));
     footer.word.set_label(if left { "Left" } else { "Used" });
     footer.pop.count.set_label(if left { "Left ⇅" } else { "Used ⇅" });
     if footer.pop.detailed.is_active() != view.detailed {
         footer.pop.detailed.set_active(view.detailed);
     }
-    for (n, (id, _, _)) in PROVIDERS.iter().enumerate() {
+    for (n, (id, _, _)) in FOOTER_PROVIDERS.iter().enumerate() {
         let usage = if shown[n] { footer.usage_of(id) } else { None };
         let five = usage
             .as_ref()
@@ -798,6 +863,11 @@ fn render_ui(footer: &Footer, codex: bool, claude: bool, view: &crate::config::U
         row.root.set_visible(shown[n]);
         if shown[n] {
             row.set(usage.as_ref(), *id == "claude", left, now, from_zero);
+            if *id == "agy" {
+                row.note.set_label(if usage.is_some() { "Most used model-group limit for each window, from Antigravity." } else { "Antigravity quota is unavailable. Check that agy usage works." });
+                row.account.set_visible(false);
+                row.add_account.set_visible(false);
+            }
             row.set_updated(footer.updated_at(id), now);
             let title = match footer.plan_of(id) {
                 Some(plan) => format!("{} · {plan}", row.name),
@@ -982,11 +1052,11 @@ mod tests {
             let mut view = crate::config::UsageView::default();
 
             // No open session: nothing in the status bar.
-            render_ui(&footer, false, false, &view, now, false);
+            render_ui(&footer, false, false, false, &view, now, false);
             assert!(!footer.button.get_visible());
 
             // Claude only (Claude is first, Codex second).
-            render_ui(&footer, false, true, &view, now, false);
+            render_ui(&footer, false, true, false, &view, now, false);
             assert!(footer.button.get_visible());
             assert!(footer.chips[0].root.get_visible() && !footer.chips[1].root.get_visible());
             assert_eq!(footer.chips[0].number.label.text(), "20");
@@ -1008,11 +1078,13 @@ mod tests {
             // Left instead of used; detailed view.
             view.show = "left".into();
             view.detailed = true;
-            render_ui(&footer, true, true, &view, now, false);
+            render_ui(&footer, true, true, false, &view, now, false);
             assert_eq!(footer.word.text(), "Left");
             assert_eq!(footer.chips[0].number.label.text(), "80");
             assert_eq!(footer.chips[1].number.label.text(), "80");
-            assert_eq!(footer.pop.rows[1].weekly.number.label.text(), "4");
+            assert_eq!(footer.pop.rows[1].five_hour.number.label.text(), "20");
+            assert_eq!(footer.pop.rows[1].weekly.number.label.text(), "96");
+            assert_eq!(footer.pop.rows[1].weekly.meter.bar.fraction(), 0.96);
             assert!(
                 footer.pop.rows[1].weekly.meter.bar.has_css_class("usage-hot"),
                 "colour follows what is used"
@@ -1020,14 +1092,28 @@ mod tests {
             assert!(footer.pop.rows[0].row.is_active());
             assert!(footer.pop.detailed.is_active());
 
+            // Antigravity alone is visible and displays its reported usage.
+            *footer.agy.borrow_mut() = Some(Usage {
+                five_hour: Some(Window { used_percent: 35.0, resets_at: Some(five_reset) }),
+                weekly: None,
+            });
+            view.show = "used".into();
+            render_ui(&footer, false, false, true, &view, now, false);
+            assert!(footer.button.get_visible());
+            assert!(footer.chips[2].root.get_visible());
+            assert_eq!(footer.chips[2].number.label.text(), "35");
+            assert_eq!(footer.pop.rows[2].five_hour.number.label.text(), "35");
+            assert!(footer.pop.rows[2].note.text().contains("model-group"));
+            assert_eq!(active_provider(Some("agy"), None, true), Some("agy"));
+
             // An expired window shows no number until the CLI reports again.
-            render_ui(&footer, false, true, &view, five_reset + 1, false);
+            render_ui(&footer, false, true, false, &view, five_reset + 1, false);
             assert_eq!(footer.chips[0].number.label.text(), "—");
             assert_eq!(footer.pop.rows[0].left_time.text(), "updating");
 
             // Turned off in the status bar.
             view.status_bar = false;
-            render_ui(&footer, true, true, &view, now, false);
+            render_ui(&footer, true, true, false, &view, now, false);
             assert!(!footer.button.get_visible());
         });
     }

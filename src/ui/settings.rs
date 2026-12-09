@@ -1191,7 +1191,7 @@ fn notifications_page(app: &AppRc, cfg: &Config, ap: &Ap) -> adw::PreferencesPag
     let updates = group(
         &p,
         "Updates",
-        "The only network request oxishell can make. Nothing is downloaded or installed.",
+        "Checks for a newer release. Nothing is downloaded or installed.",
     );
     let check = switch(
         &updates,
@@ -1640,7 +1640,7 @@ fn usage_page(app: &AppRc, cfg: &Config, ap: &Ap) -> adw::PreferencesPage {
         &bar,
         ap,
         "Show usage in the status bar",
-        "While Claude Code or Codex runs: the 5-hour limit of each, and a popover with both limits",
+        "While Claude Code, Codex or Antigravity runs: usage and a popover with both limits",
         cfg.usage.status_bar,
         |c, v| c.usage.status_bar = v,
     );
@@ -1648,7 +1648,7 @@ fn usage_page(app: &AppRc, cfg: &Config, ap: &Ap) -> adw::PreferencesPage {
         &bar,
         ap,
         "Numbers show",
-        "In the status bar, the popover and this page",
+        "In the status bar, the popover summary and this page; expanded limits always show used",
         &["What is used", "What is left"],
         &["used", "left"],
         &cfg.usage.show,
