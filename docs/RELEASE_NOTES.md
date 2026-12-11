@@ -2,6 +2,8 @@
 
 ## 1.1.0 — 2026-12-11
 
+- **macOS builds are Apple silicon only.** Homebrew no longer ships Intel macOS packages for GTK,
+  libadwaita and VTE, so there is no Intel `.dmg` from this release on. Intel Macs can keep 1.0.1.
 - **Source Control panel.** Open it beside the Explorer with Ctrl+Shift+G on Linux or ⇧⌘G on macOS.
   Review the current branch and its upstream, and stage, unstage or discard changes by file or group.
   Commit with Ctrl+Enter or ⌘Enter, amend or undo the last commit, fetch, pull, push, sync, and stash

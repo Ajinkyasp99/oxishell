@@ -60,4 +60,4 @@ PY
 echo "oxishell $OLD -> $NEW ($DATE)"
 echo "Build locally: scripts/build-deb.sh (Linux) or scripts/build-macos.sh (macOS)"
 echo "Release: commit, then tag v${NEW} and push the tag. CI builds the Ubuntu .deb and the"
-echo "macOS .dmg (Apple silicon + Intel) at this version, publishes one release, and updates Homebrew."
+echo "macOS .dmg (Apple silicon) at this version, publishes one release, and updates Homebrew."

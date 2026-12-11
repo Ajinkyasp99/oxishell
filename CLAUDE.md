@@ -2,7 +2,7 @@
 
 ## Every feature targets Linux and macOS
 
-oxishell ships on Linux (Ubuntu/Debian, X11 and Wayland) and macOS (Apple silicon and Intel). A feature is
+oxishell ships on Linux (Ubuntu/Debian, X11 and Wayland) and macOS (Apple silicon; no Intel build since Homebrew dropped Intel bottles for GTK). A feature is
 not done until it is designed, built and checked for both.
 
 - **Design:** say in the design/plan how the feature behaves on each platform, including shortcuts

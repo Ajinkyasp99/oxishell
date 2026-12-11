@@ -75,7 +75,7 @@ Bundled themes come from [warpdotdev/themes](https://github.com/warpdotdev/theme
 1. `scripts/bump-version.sh 0.x.y "One-line summary"`. It bumps `Cargo.toml`, `Cargo.lock`,
    `docs/RELEASE_NOTES.md` and the `<releases>` entry in `data/dev.oxishell.Oxishell.metainfo.xml`. Commit.
 2. `git tag v0.x.y && git push origin v0.x.y`. The Release workflow checks the tag against `Cargo.toml`, then
-   builds the Ubuntu `.deb` and the macOS `.dmg` (Apple silicon and Intel) at that version. It publishes one
+   builds the Ubuntu `.deb` and the macOS `.dmg` (Apple silicon) at that version. It publishes one
    release once all of them have built, and updates the Homebrew tap. A `v0.x.y-rc.1` tag makes a
    pre-release instead.
 
