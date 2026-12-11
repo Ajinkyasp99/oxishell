@@ -4,8 +4,8 @@
 //! (pane frames and editors are only re-parented, never recreated); `sync`
 //! shows the active tab and updates labels, state dots and unread marks.
 
+use super::agent_status::{Glyph, GlyphWidget};
 use super::editor::{self, Doc, DocId};
-use super::sidebar::Glyph;
 use super::tab_strip::TabStrip;
 use super::{AppRc, Inner};
 use crate::model::{Tab, TabId, WorkspaceId};
@@ -59,8 +59,7 @@ struct TabWidgets {
     /// Terminal, or the logo of the agent running in the tab.
     icon: gtk4::Image,
     /// The same state glyph as the sidebar: spinner, `?`, `✓` or `·`.
-    glyph: gtk4::Label,
-    glyph_state: Cell<Glyph>,
+    glyph: GlyphWidget,
     label: gtk4::Label,
 }
 
@@ -205,13 +204,6 @@ impl TabBar {
             });
         }
     }
-
-    /// Advance the animated tab glyphs to `frame`.
-    pub(super) fn tick(&self, frame: u64) {
-        for (_, t) in &self.tabs {
-            t.glyph_state.get().apply(&t.glyph, frame);
-        }
-    }
 }
 
 /// The pane a tab is "about": its focused pane if an agent runs there, else
@@ -334,8 +326,8 @@ fn build_tab(app: &AppRc, tab: TabId) -> TabWidgets {
     widget.set_size_request(TAB_WIDTH, -1);
     let icon = gtk4::Image::from_icon_name("utilities-terminal-symbolic");
     icon.add_css_class("tab-icon");
-    let glyph = super::sidebar::state_glyph();
-    glyph.add_css_class("tab-glyph");
+    let glyph = GlyphWidget::new();
+    glyph.widget.add_css_class("tab-glyph");
     // Fills the fixed width; asks for almost nothing so a long title never
     // widens the tab.
     let label = gtk4::Label::builder()
@@ -366,7 +358,7 @@ fn build_tab(app: &AppRc, tab: TabId) -> TabWidgets {
     sep.add_css_class("tab-sep");
     widget.append(&icon);
     widget.append(&label);
-    widget.append(&glyph);
+    widget.append(&glyph.widget);
     widget.append(&unread);
     widget.append(&close);
     widget.append(&sep);
@@ -423,7 +415,6 @@ fn build_tab(app: &AppRc, tab: TabId) -> TabWidgets {
         widget,
         icon,
         glyph,
-        glyph_state: Cell::new(Glyph::None),
         label,
     }
 }
@@ -440,7 +431,11 @@ fn build_file_tab(app: &AppRc, wid: WorkspaceId, doc: &Doc) -> TabWidgets {
     widget.add_css_class("file-tab");
     widget.set_widget_name(&format!("file-tab-{id}"));
     widget.set_size_request(FILE_TAB_MIN_WIDTH, -1);
-    let (icon_name, class) = super::file_icons::for_path(&doc.path, false);
+    let (icon_name, class) = if doc.is_diff() {
+        ("view-dual-symbolic", "ft-diff")
+    } else {
+        super::file_icons::for_path(&doc.path, false)
+    };
     let icon = gtk4::Image::from_icon_name(icon_name);
     icon.add_css_class("tab-icon");
     icon.add_css_class("file-icon");
@@ -454,8 +449,7 @@ fn build_file_tab(app: &AppRc, wid: WorkspaceId, doc: &Doc) -> TabWidgets {
         .label(doc.title())
         .build();
     label.add_css_class("tab-label");
-    let glyph = super::sidebar::state_glyph();
-    glyph.set_visible(false);
+    let glyph = GlyphWidget::new();
     // Unsaved edits; the close button takes its place on hover.
     let dot = gtk4::Box::new(Orientation::Horizontal, 0);
     dot.add_css_class("tab-dirty-dot");
@@ -557,7 +551,6 @@ fn build_file_tab(app: &AppRc, wid: WorkspaceId, doc: &Doc) -> TabWidgets {
         widget,
         icon,
         glyph,
-        glyph_state: Cell::new(Glyph::None),
         label,
     }
 }
@@ -944,8 +937,7 @@ fn sync_bars(app: &AppRc) {
                 .map(|p| Glyph::of(p.agent_id().is_some(), p.agent_state()))
                 .max_by_key(|g| g.rank())
                 .unwrap_or(Glyph::None);
-            t.glyph_state.set(glyph);
-            glyph.apply(&t.glyph, super::sidebar::glyph_frame());
+            t.glyph.set(glyph);
         }
     }
 }

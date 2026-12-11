@@ -10,8 +10,10 @@
  │ mod.rs      App: window, actions, key handler, workspace/pane operations     │◀┘
  │ sidebar.rs  project groups of workspace cards, agent lines, reorder, menu    │
  │ tabs.rs     tab bar (terminal + file tabs) and stack of tab pages, reorder   │
- │ editor.rs   editor tabs: GtkSourceView, save/autosave, diff, preview/pin     │
- │ project_files.rs explorer tree, Find files (names/contents), collapse        │
+ │ editor.rs   editor + diff tabs: GtkSourceView, save/autosave, preview/pin    │
+ │ diff_view.rs side-by-side/inline diff: aligned views, folds, ruler, blocks   │
+ │ project_files.rs right panel: explorer tree, Find files, Source Control page │
+ │ scm_panel.rs Source Control: branch/sync, commit box, groups, row actions    │
  │ usage_footer.rs  status-bar usage, popover, flyouts; activity.rs stats       │
  │ pane.rs     VTE terminal per pane (owns PTY + child), search, lifecycle      │
  │ dialogs.rs  palette, settings, notifications panel, rename/confirm           │
@@ -28,6 +30,8 @@
  │ agent_info.rs  session summary / model / age / tab label text                 │
  │ paths.rs   XDG paths, private dirs, atomic writes                             │
  │ project_search.rs  project files (git ls-files or walk), name/content find    │
+ │ scm.rs     git CLI: porcelain v2 status, show HEAD/index, stage/commit/push  │
+ │ textdiff.rs line + word diff (similar), alignment gaps, folds, apply/revert  │
  │ stats.rs   local agent activity: sessions, work time, resumes, tokens/day     │
  │ usage.rs   Claude/Codex limits, Codex session tokens + plan, Claude account   │
  └──────────────────────────────────────────────────────────────────────────────┘
@@ -66,6 +70,20 @@
 - End to end: `tests/e2e.rs` starts the real app with isolated XDG dirs and drives it through the socket,
   asserting on real shell output and real process state. Runs under Xvfb or Wayland.
 - Benchmarks: `scripts/bench.sh`.
+
+## Source Control and diff tabs
+
+- `scm.rs` runs the `git` CLI the same way on Linux and macOS (`LC_ALL=C`, `GIT_TERMINAL_PROMPT=0`; reads add
+  `GIT_OPTIONAL_LOCKS=0`). Staging one block writes the new index text with `git hash-object -w --stdin` and
+  `git update-index --cacheinfo`, as VS Code does, so no patch has to apply.
+- `textdiff.rs` diffs lines with `similar` (Patience, 1 s deadline) and then words inside each changed block.
+  `align` gives the filler rows each side needs; `folds` the unchanged runs to hide (3 lines of context).
+- `ui/diff_view.rs` shows both texts in GtkSourceView views without adding fake lines: fillers are
+  `pixels-above-lines` tags, so the right buffer is exactly the file and both scrollers share one vertical
+  adjustment. An overlay above each view hatches the fillers; fold bars are real buttons placed on scroll.
+  A diff tab is an `editor::Doc` in diff mode, so load, save, autosave and tabs are the editor's own.
+- Refresh never polls: the Source Control page watches `.git/index`, `.git/HEAD` and `.git/refs` with
+  `gio::FileMonitor` (inotify on Linux, FSEvents/kqueue on macOS) besides the explorer's triggers.
 
 ## Extension points
 

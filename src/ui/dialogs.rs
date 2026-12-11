@@ -156,6 +156,14 @@ fn palette_items(app: &AppRc) -> Vec<(String, String, Item)> {
             ));
         }
     }
+    for (label, action) in [
+        ("Source Control: Commit", "scm-commit"),
+        ("Source Control: Stage All Changes", "scm-stage-all"),
+        ("Source Control: Pull", "scm-pull"),
+        ("Source Control: Push", "scm-push"),
+    ] {
+        items.push((label.to_string(), String::new(), Item::Action(action.to_string())));
+    }
     let current = i.theme.id.clone();
     for t in crate::theme::all(i.theme.is_dark()) {
         let mark = if t.id == current { "current" } else { "" };

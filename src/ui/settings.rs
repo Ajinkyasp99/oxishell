@@ -33,6 +33,7 @@ type Ap = Rc<dyn Fn(&dyn Fn(&mut Config))>;
 pub const PAGE_APPEARANCE: &str = "appearance";
 pub const PAGE_TERMINAL: &str = "terminal";
 pub const PAGE_EDITOR: &str = "editor";
+pub const PAGE_SCM: &str = "scm";
 pub const PAGE_NOTIFICATIONS: &str = "notifications";
 pub const PAGE_SHORTCUTS: &str = "shortcuts";
 pub const PAGE_WORKFLOW: &str = "workflow";
@@ -71,7 +72,19 @@ pub const SHORTCUT_SECTIONS: &[(&str, &[&str])] = &[
         "Typing and Search",
         &["newline", "newline-alt", "copy", "paste", "search", "command-history"],
     ),
-    ("View", &["toggle-sidebar", "explore-project", "zoom-in", "zoom-out", "zoom-reset"]),
+    (
+        "View",
+        &[
+            "toggle-sidebar",
+            "explore-project",
+            "source-control",
+            "next-change",
+            "prev-change",
+            "zoom-in",
+            "zoom-out",
+            "zoom-reset",
+        ],
+    ),
     ("App", &["command-palette", "jump-unread", "notifications", "settings"]),
 ];
 
@@ -86,6 +99,7 @@ const NAV: &[(&str, &[NavItem])] = &[
         &[
             (PAGE_TERMINAL, "Terminal", "utilities-terminal-symbolic"),
             (PAGE_EDITOR, "Editor", "document-edit-symbolic"),
+            (PAGE_SCM, "Source Control", "vcs-branch-symbolic"),
             (PAGE_SHORTCUTS, "Shortcuts", "preferences-desktop-keyboard-shortcuts-symbolic"),
         ],
     ),
@@ -234,6 +248,7 @@ pub fn show(app: &AppRc, page: Option<&str>) {
         appearance_page(app, push, &cfg, &ap),
         terminal_page(app, &cfg, &ap),
         editor_page(app, &cfg, &ap),
+        scm_page(&cfg, &ap),
         shortcuts_page(app, &cfg, &ap),
         notifications_page(app, &cfg, &ap),
         workflow_page(&cfg, &ap),
@@ -1079,6 +1094,69 @@ fn terminal_page(app: &AppRc, cfg: &Config, ap: &Ap) -> adw::PreferencesPage {
     p
 }
 
+fn scm_page(cfg: &Config, ap: &Ap) -> adw::PreferencesPage {
+    let p = page(PAGE_SCM, "Source Control", "vcs-branch-symbolic");
+    p.set_description("The Source Control panel and diff tabs.");
+    let commit = group(&p, "Commit", "");
+    combo(
+        &commit,
+        ap,
+        "Smart commit",
+        "When nothing is staged, Commit can stage every change first",
+        &["Ask", "Always", "Never"],
+        &["ask", "always", "never"],
+        &cfg.git.smart_commit,
+        |c, v| c.git.smart_commit = v.to_string(),
+    );
+    switch(
+        &commit,
+        ap,
+        "Confirm before discarding",
+        "Untracked files go to the Trash",
+        cfg.git.confirm_discard,
+        |c, v| c.git.confirm_discard = v,
+    );
+    let diff = group(&p, "Diff", "");
+    combo(
+        &diff,
+        ap,
+        "Diff layout",
+        "Auto switches to inline below 800 px",
+        &["Auto", "Side by side", "Inline"],
+        &["auto", "side-by-side", "inline"],
+        &cfg.git.diff_layout,
+        |c, v| c.git.diff_layout = v.to_string(),
+    );
+    switch(
+        &diff,
+        ap,
+        "Hide unchanged regions",
+        "Fold long runs of unchanged lines, keeping three lines around each change",
+        cfg.git.hide_unchanged,
+        |c, v| c.git.hide_unchanged = v,
+    );
+    switch(
+        &diff,
+        ap,
+        "Ignore trim whitespace",
+        "Lines that differ only in leading or trailing spaces count as unchanged",
+        cfg.git.ignore_whitespace,
+        |c, v| c.git.ignore_whitespace = v,
+    );
+    let list = group(&p, "Changes list", "");
+    combo(
+        &list,
+        ap,
+        "View",
+        "List shows each file's folder beside its name",
+        &["List", "Tree"],
+        &["list", "tree"],
+        &cfg.git.default_view,
+        |c, v| c.git.default_view = v.to_string(),
+    );
+    p
+}
+
 fn editor_page(app: &AppRc, cfg: &Config, ap: &Ap) -> adw::PreferencesPage {
     let p = page(PAGE_EDITOR, "Editor", "document-edit-symbolic");
     p.set_description("How files open and save.");
@@ -1474,7 +1552,25 @@ fn key_caps(label: &str, mac: bool) -> Vec<String> {
 
 fn workflow_page(cfg: &Config, ap: &Ap) -> adw::PreferencesPage {
     let p = page(PAGE_WORKFLOW, "Workflow", "system-run-symbolic");
-    p.set_description("Sessions, Docker Compose, custom commands and the oxi command.");
+    p.set_description("Agent status, sessions, Docker Compose, custom commands and the oxi command.");
+
+    let agents = group(&p, "Agent status", "");
+    switch(
+        &agents,
+        ap,
+        "Status strip on agent panes",
+        "Show the hook-reported state, step, model and turn timer",
+        cfg.agents.status_strip,
+        |c, v| c.agents.status_strip = v,
+    );
+    switch(
+        &agents,
+        ap,
+        "Live step in sidebar",
+        "Show the current tool or completed turn under the agent session",
+        cfg.agents.sidebar_step,
+        |c, v| c.agents.sidebar_step = v,
+    );
 
     let sess = group(&p, "Sessions", "");
     switch(

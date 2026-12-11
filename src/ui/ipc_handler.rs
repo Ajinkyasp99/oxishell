@@ -342,8 +342,11 @@ fn handle(a: &AppRc, method: &str, p: &Value) -> Result<Value, String> {
                 .map(|m| crate::notify::sanitize(m, 64))
                 .filter(|m| !m.is_empty())
             {
-                if let Some(pane) = a.inner.borrow_mut().panes.get_mut(&pane) {
+                let mut i = a.inner.borrow_mut();
+                let enabled = i.config.agents.status_strip;
+                if let Some(pane) = i.panes.get_mut(&pane).filter(|pane| pane.agent_model.as_ref() != Some(&model)) {
                     pane.agent_model = Some(model);
+                    pane.agent_strip.sync(pane, enabled);
                 }
             }
             super::usage_footer::refresh(a);
@@ -374,6 +377,7 @@ fn handle(a: &AppRc, method: &str, p: &Value) -> Result<Value, String> {
                 message,
                 prompt,
                 model,
+                step: param_str(p, "step")?.and_then(crate::agents::sanitize_step),
                 event,
                 turn: param_str(p, "turn")?.filter(|s| !s.is_empty() && s.len() <= 128).map(str::to_owned),
                 tool_use: param_str(p, "tool_use")?

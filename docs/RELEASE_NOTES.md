@@ -1,5 +1,24 @@
 # Release notes
 
+## 1.1.0 — 2026-12-11
+
+- **Source Control panel.** Open it beside the Explorer with Ctrl+Shift+G on Linux or ⇧⌘G on macOS.
+  Review the current branch and its upstream, and stage, unstage or discard changes by file or group.
+  Commit with Ctrl+Enter or ⌘Enter, amend or undo the last commit, fetch, pull, push, sync, and stash
+  or reapply changes from the panel.
+- **Editable Git diffs.** Open staged and working-tree changes in dedicated tabs. Side-by-side diffs
+  align matching lines, highlight changed words, and fold unchanged sections. Jump between changes with
+  F7 and Shift+F7 or select a change in the overview strip. Edit the working copy directly and stage,
+  unstage or revert individual blocks where applicable. Switch to inline view at any time, and the diff
+  switches to inline automatically below 800 px.
+- **Source Control settings.** Choose the default diff layout, folding, whitespace handling, list or tree
+  view, and how commits behave when nothing is staged under **Settings → Source Control** or in `[git]`.
+- **Status bar.** The footer shows agent usage, editor position, CPU and memory. Inspect listening ports
+  with `oxi --json pane list`.
+- **Agent status strip.** See an agent's state, model, and turn timer above its terminal. Claude Code
+  and Codex show live tool steps there and in the sidebar. Run `oxi hooks install claude codex` again
+  for live steps, restart your agents, and review and trust the Codex hooks in `/hooks`.
+
 ## 1.0.1 — 2026-12-08
 
 - Keep workspaces grouped under their original project and open folders in tabs.

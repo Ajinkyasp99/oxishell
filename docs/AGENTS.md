@@ -11,6 +11,23 @@ Any terminal agent runs in an oxishell pane like any other program. What the int
 3. **Bell** — agents configured to ring the terminal bell (e.g. Claude Code's terminal-bell notification
    channel) mark the pane for attention without any hooks.
 
+## Pane status strip
+
+The strip above the terminal shows the foreground agent's state, model when reported, and elapsed
+turn time when a start was reported. It stays in place between turns and clears when the agent exits.
+The clock pauses on an approval or question and shows the total elapsed time when the turn finishes.
+Qoder reports completion without a start, so its strip shows the result without a duration.
+
+Claude Code and Codex also show live tool steps in the strip and under the corresponding sidebar
+session. A shell step shows the program and a recognized subcommand, such as `Running cargo test`.
+A file step shows the file name. Command arguments and directory paths are excluded, and step text
+stays in memory. It is excluded from notifications, notification history, logs, and saved sessions.
+Tool steps require the agent to emit a hook for that tool.
+Codex command approvals use a generic notification. Review the request in the agent pane.
+
+Both displays are on by default. Control them independently under **Settings → Agents → Workflow**
+or in the [configuration file](CONFIGURATION.md).
+
 ## Sidebar session lines
 
 Each pane running an AI agent gets one line under its workspace in the sidebar (up to eight, then
@@ -30,10 +47,10 @@ the tab; the state is the glyph on the tab's left, the same one the sidebar show
 `✓`, `·`) for the tab's most urgent agent. The tooltip has the full summary, state included. A tab you
 renamed shows its name. All of this is the same on Linux and macOS.
 
-- **State glyph** (monospace, same on Linux and macOS): a blue braille spinner while running, a steady amber
-  `?` when it needs input (it does not blink), a green `✓` when done, a grey `·` when detected without
-  hooks. The animation pauses while the window is not focused. The workspace name carries the same glyph
-  for its most urgent agent (needs input, then running, then done).
+- **State glyph**: a spinning ring while running, a steady amber `?` when it needs input, a green `✓`
+  when done, and a grey `·` when detected without hooks. The ring stays still when another window
+  has focus or system animations are disabled. The same behaviour applies on Linux and macOS.
+  The workspace name carries the same glyph for its most urgent agent (needs input, then running, then done).
 - **Logo**: a small one-colour mark of the agent (Claude, Codex, Gemini, Antigravity; a terminal mark for the others)
   instead of its name. Hover the line for the name. The workspace's folder path is not shown.
 - **Summary**: the terminal title the agent sets (Claude Code sets a short task title), with spinner
@@ -81,8 +98,10 @@ Event names use each agent's native hook system. Notes:
   marked read, and OxiShell withdraws their freedesktop and GTK notifications. Claude idle and
   informational notices are skipped. Antigravity's `oxishell` entry in `~/.gemini/config/hooks.json`
   is managed alongside any existing named hooks, and subagent events (`parentConversationId`) are ignored.
-- Reinstall the Claude and Codex hooks after upgrading to load the current event filters. Restart your
-  agents and review the Codex hooks in `/hooks` when prompted. Qoder's state appears when a turn finishes.
+- Claude and Codex have an all-tools `PreToolUse` hook with a two-second timeout for live steps.
+  The existing question hooks still report requests for input. The step hook produces no stdout.
+- Run `oxi hooks install claude codex` again after upgrading to enable live steps. Restart your agents
+  and review and trust the new Codex hooks in `/hooks`.
 
 ### Codex setup
 

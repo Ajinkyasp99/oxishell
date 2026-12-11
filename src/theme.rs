@@ -150,6 +150,22 @@ impl Paint {
     }
 }
 
+/// Red, green, blue, alpha, each 0–1.
+pub type Rgba = (f32, f32, f32, f32);
+
+/// Colours of the diff view (see [`Theme::diff_colors`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DiffColors {
+    pub add_line: Rgba,
+    pub add_char: Rgba,
+    pub del_line: Rgba,
+    pub del_char: Rgba,
+    /// A block both removed and added, in the overview ruler.
+    pub modified: Rgba,
+    /// Diagonal lines filling the rows one side lacks.
+    pub hatch: Rgba,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct BackgroundImage {
     pub path: PathBuf,
@@ -354,6 +370,22 @@ impl Theme {
         self.background.average().luminance() < 0.4
     }
 
+    /// Colours of the diff view: added lines in the theme's green, removed
+    /// lines in its red, changed blocks (overview ruler) in its blue.
+    pub fn diff_colors(&self) -> DiffColors {
+        let f = |c: Rgb, a: f32| (c.0 as f32 / 255.0, c.1 as f32 / 255.0, c.2 as f32 / 255.0, a);
+        let (line, char) = if self.is_dark() { (0.15, 0.35) } else { (0.12, 0.28) };
+        let (green, red) = (self.normal[2], self.normal[1]);
+        DiffColors {
+            add_line: f(green, line),
+            add_char: f(green, char),
+            del_line: f(red, line),
+            del_char: f(red, char),
+            modified: f(self.normal[4], 1.0),
+            hatch: f(self.foreground, 0.08),
+        }
+    }
+
     /// The 16 ANSI colours with washed-out slots made vivid (see [`vivid`]).
     pub fn vivid_palette(&self) -> ([Rgb; 8], [Rgb; 8]) {
         let dark = self.background.average().luminance() < self.foreground.luminance();
@@ -552,6 +584,19 @@ fn workspace_color_css(chip: &[Rgb; 8], fg: Rgb) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn diff_colors_use_the_themes_green_and_red_with_spec_alphas() {
+        let dark = default_theme(true);
+        let c = dark.diff_colors();
+        let rgb = |x: Rgb| (x.0 as f32 / 255.0, x.1 as f32 / 255.0, x.2 as f32 / 255.0);
+        assert_eq!((c.add_line.0, c.add_line.1, c.add_line.2), rgb(dark.normal[2]));
+        assert_eq!((c.del_line.0, c.del_line.1, c.del_line.2), rgb(dark.normal[1]));
+        assert_eq!((c.add_line.3, c.add_char.3, c.del_line.3, c.del_char.3), (0.15, 0.35, 0.15, 0.35));
+        let light = default_theme(false).diff_colors();
+        assert_eq!((light.add_line.3, light.add_char.3), (0.12, 0.28));
+        assert_eq!(c.hatch.3, 0.08);
+    }
 
     fn solid_theme() -> Theme {
         builtins()

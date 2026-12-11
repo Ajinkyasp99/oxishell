@@ -2232,39 +2232,47 @@ fn project_explorer_shows_file_kinds_git_letters_and_a_diff_of_the_open_file() {
         ));
         let view = shown_editor(&page).unwrap();
         let doc = shown_doc(&page);
-        let diff_button = named_widget(&doc, "project-diff").downcast::<gtk4::ToggleButton>().unwrap();
+        let diff_button = named_widget(&doc, "project-diff").downcast::<gtk4::Button>().unwrap();
         assert!(wait_until(&|| diff_button.is_mapped(), 3), "a changed file offers its diff");
         click_widget(&h, &diff_button);
-        let diff = named_widget(&doc, "file-diff-text").downcast::<gtk4::TextView>().unwrap();
-        assert!(wait_until(&|| diff.is_mapped(), 3));
-        let text = preview_text(&diff);
-        assert!(text.contains("-two\n") && text.contains("+TWO\n"), "{text}");
+        // The diff opens as its own tab, side by side.
         assert!(
-            text.contains("--- kept comment\n"),
-            "a removed `-- comment` line is content: {text}"
+            wait_until(&|| file_tabs(&page).iter().any(|(t, _)| t == "app.rs (Working Tree)"), 3),
+            "{:?}",
+            file_tabs(&page)
         );
-        assert!(
-            !text.contains("diff --git") && !text.contains("+++ b/"),
-            "file headers are hidden: {text}"
-        );
-        let buffer = diff.buffer();
-        let line_with = |needle: &str| {
-            let line = text.lines().position(|l| l == needle).unwrap() as i32;
-            buffer.iter_at_line(line).unwrap()
+        let diff_doc = shown_doc(&page);
+        let left = named_widget(&diff_doc, "diff-left").downcast::<gtk4::TextView>().unwrap();
+        let right = named_widget(&diff_doc, "diff-right").downcast::<gtk4::TextView>().unwrap();
+        assert!(wait_until(
+            &|| left.is_mapped() && preview_text(&left) == "one\ntwo\n-- kept comment\nfour\n",
+            3
+        ));
+        assert_eq!(preview_text(&right), "one\nTWO\nfour\n");
+        let position = named_widget(&diff_doc, "diff-position").downcast::<gtk4::Label>().unwrap();
+        assert!(wait_until(&|| position.label() == "1 change", 3), "{}", position.label());
+        let tagged = |v: &gtk4::TextView, line: i32, tag: &str| {
+            let b = v.buffer();
+            let t = b.tag_table().lookup(tag).unwrap();
+            b.iter_at_line(line).unwrap().has_tag(&t)
         };
-        let added = buffer.tag_table().lookup("added").unwrap();
-        let removed = buffer.tag_table().lookup("removed").unwrap();
-        assert!(line_with("+TWO").has_tag(&added));
-        assert!(line_with("-two").has_tag(&removed));
-        assert!(!line_with(" one").has_tag(&added) && !line_with(" one").has_tag(&removed));
-        assert!(
-            !named_widget(&doc, "project-save").is_mapped() && !view.is_editable(),
-            "no editing while the diff shows"
-        );
+        assert!(tagged(&right, 1, "diff-add-line") && !tagged(&right, 0, "diff-add-line"));
+        assert!(tagged(&left, 1, "diff-del-line") && tagged(&left, 2, "diff-del-line"));
+        assert!(!tagged(&left, 3, "diff-del-line"));
         screenshot(&h.app.window, "project-diff");
 
-        click_widget(&h, &diff_button);
-        assert!(wait_until(&|| view.is_mapped() && !diff.is_mapped(), 3));
+        // Back to the editor tab of the same file.
+        let editor_tab = widgets(&page)
+            .into_iter()
+            .find(|w| {
+                w.has_css_class("file-tab")
+                    && widgets(w)
+                        .iter()
+                        .any(|l| l.downcast_ref::<gtk4::Label>().is_some_and(|l| l.label() == "app.rs"))
+            })
+            .unwrap();
+        click_widget(&h, &editor_tab);
+        assert!(wait_until(&|| view.is_mapped() && !left.is_mapped(), 3));
 
         assert!(view.is_editable());
 
@@ -2673,6 +2681,24 @@ fn settings_is_a_full_window_view_with_categories_search_and_back() {
 }
 
 #[test]
+fn status_bar_omits_workspace_summary_and_keeps_system_usage_on_the_right() {
+    if !have_input() {
+        return;
+    }
+    gtk4::test_synced(|| {
+        let h = Harness::new("status-bar");
+        h.app.window.set_default_size(480, 400);
+        pump(200);
+        let footer = by_class(&h, "statusbar").pop().unwrap();
+        let metrics = by_class(&h, "system-status").pop().unwrap();
+        let labels = label_texts(&footer);
+        assert!(!labels.iter().any(|label| label.starts_with("Workspace:")), "{labels:?}");
+        let bounds = metrics.compute_bounds(&footer).unwrap();
+        assert!((bounds.x() + bounds.width() - footer.width() as f32).abs() <= 1.0, "{bounds:?}");
+    });
+}
+
+#[test]
 fn usage_status_bar_popover_switches_counts_details_and_opens_its_settings() {
     if !have_input() {
         return;
@@ -2740,7 +2766,7 @@ fn usage_status_bar_popover_switches_counts_details_and_opens_its_settings() {
         assert!(wait_until(&|| details.is_child_revealed(), 2));
         assert!(config_file().contains("detailed = true"), "{}", config_file());
 
-        // Used ⇅ Left flips every number.
+        // Used ⇅ Left switches the footer and compact card summary.
         named_widget(&pop, "usage-count").downcast::<gtk4::Button>().unwrap().emit_clicked();
         assert!(
             wait_until(&|| label_texts(&row).iter().any(|l| l == "68"), 2),
@@ -2750,13 +2776,11 @@ fn usage_status_bar_popover_switches_counts_details_and_opens_its_settings() {
         assert!(wait_until(&|| label_texts(&status).iter().any(|l| l == "68"), 2));
         assert!(config_file().contains("show = \"left\""), "{}", config_file());
 
-        // The weekly number and data freshness are shown inside the same card.
-        assert!(
-            wait_until(&|| label_texts(&details).iter().any(|l| l == "14"), 2),
-            "{:?}",
-            label_texts(&details)
-        );
-        assert!(label_texts(&details).iter().any(|text| text.starts_with("Updated ")));
+        // Expanded limits keep showing usage even when the summary shows what is left.
+        let expanded = label_texts(&details);
+        assert!(expanded.windows(2).any(|pair| pair == ["32", "% used"]), "{expanded:?}");
+        assert!(expanded.windows(2).any(|pair| pair == ["86", "% used"]), "{expanded:?}");
+        assert!(expanded.iter().any(|text| text.starts_with("Updated ")));
 
         // The link opens Settings on Stats & usage.
         click_widget(&h, &named_widget(&pop, "usage-details-link"));
@@ -5159,10 +5183,9 @@ fn sidebar_lists_each_tab_and_click_selects_it() {
             tips[1].contains("Codex") && texts[1].contains("Needs input: Fix B"),
             "{tips:?} {texts:?}"
         );
-        assert!(
-            texts[0].chars().any(|c| ('\u{2801}'..='\u{28ff}').contains(&c)),
-            "running shows a spinner: {texts:?}"
-        );
+        let mut rings = Vec::new();
+        all_by_class(&l[0], "agent-ring", &mut rings);
+        assert!(rings.iter().any(|ring| ring.is_mapped()), "a running session shows its ring");
         assert!(l[0].has_css_class("ws-session-active") && !l[1].has_css_class("ws-session-active"));
         h.point(&l[1]);
         xdo(&["click", "1"]);
@@ -5369,6 +5392,202 @@ fn ctrl_tab_cycles_tabs_and_ctrl_shift_t_opens_one() {
 }
 
 #[test]
+fn agent_status_strip_tracks_hook_steps_waiting_and_exit() {
+    if !have_input() {
+        return;
+    }
+    gtk4::test_synced(|| {
+        use serde_json::{json, Value};
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Stdio;
+
+        let h = Harness::new("agentstrip");
+        let pane = h.app.focused_pane().unwrap();
+        let terminal = h.app.inner.borrow().panes[&pane].term.clone();
+        let fixture = h.root.join("claude");
+        std::fs::write(&fixture, "#!/bin/bash\nprintf 'fixture-ready\\n'\nread -r line\n").unwrap();
+        std::fs::set_permissions(&fixture, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let start = format!("{}\r", oxishell::agents::shell_quote(fixture.to_str().unwrap()));
+        terminal.feed_child(start.as_bytes());
+        wait_for(3000, || {
+            h.app.inner.borrow().panes[&pane]
+                .foreground_job()
+                .and_then(oxishell::meta::agent_at_pid)
+                == Some("claude")
+        });
+        assert!(
+            by_class(&h, "agent-strip").is_empty(),
+            "a detected process has no strip before a hook runs"
+        );
+
+        let mut hooks = json!({});
+        oxishell::agents::install_nested(&mut hooks, "claude", env!("CARGO_BIN_EXE_oxi")).unwrap();
+        let send = |event: &str, group: usize, fields: Value| {
+            let command = hooks["hooks"][event][group]["hooks"][0]["command"].as_str().unwrap();
+            let mut payload = json!({"hook_event_name": event, "session_id": "fixture-session", "prompt_id": "turn-1"});
+            payload.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+            let mut child = Command::new("/bin/sh")
+                .args(["-c", command])
+                .env("OXISHELL_SOCKET", oxishell::paths::socket_path())
+                .env("OXISHELL_PANE_ID", pane.to_string())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(payload.to_string().as_bytes()).unwrap();
+            let child = RefCell::new(child);
+            wait_for(3000, || child.borrow_mut().try_wait().unwrap().is_some());
+            let output = child.into_inner().wait_with_output().unwrap();
+            assert!(
+                output.status.success() && output.stdout.is_empty() && output.stderr.is_empty(),
+                "{output:?}"
+            );
+        };
+        let visible = |class: &str| by_class(&h, class).into_iter().next();
+        let text = |class: &str| {
+            visible(class)
+                .map(|w| {
+                    let w = w
+                        .downcast::<gtk4::Stack>()
+                        .ok()
+                        .and_then(|s| s.visible_child())
+                        .unwrap_or_else(|| visible(class).unwrap());
+                    widget_text(&w)
+                })
+                .unwrap_or_default()
+        };
+
+        send("SessionStart", 0, json!({"source": "startup", "model": "claude-opus-5-5"}));
+        wait_for(2000, || text("agent-strip-step") == "Ready");
+        let strip = visible("agent-strip").unwrap();
+        assert!(strip.has_css_class("strip-ready"));
+        assert_eq!(strip.height(), 24);
+        assert_eq!(text("agent-strip-model"), "opus");
+        assert!(visible("agent-strip-timer").is_none() && visible("ws-session-step").is_none());
+        let rows = terminal.row_count();
+
+        send("UserPromptSubmit", 0, json!({"prompt": "Fix tests"}));
+        assert_eq!(text("agent-strip-step"), "Working");
+        let bash = json!({"tool_name": "Bash", "tool_use_id": "bash-1", "tool_input": {
+            "command": "cargo test --private-token fixture-secret", "description": "fixture-secret"
+        }});
+        send("PreToolUse", 1, bash.clone());
+        wait_for(2000, || text("ws-session-step") == "Running cargo test");
+        assert_eq!(text("agent-strip-step"), "Running cargo test");
+        assert!(strip.has_css_class("strip-running"));
+        assert_eq!(by_class(&h, "agent-ring").len(), 4, "strip, tab, workspace and sidebar session");
+        assert!(h.app.inner.borrow().notes.all().is_empty());
+        let first_time = text("agent-strip-timer");
+        wait_for(2500, || text("agent-strip-timer") != first_time);
+        let mut parallel = bash.clone();
+        parallel["tool_use_id"] = json!("bash-2");
+        send("PreToolUse", 1, parallel.clone());
+        send("PostToolUse", 0, parallel);
+        send("PostToolUse", 0, json!({"prompt_id": "stale", "tool_use_id": "bash-1"}));
+        let last_output = h.app.inner.borrow().panes[&pane].last_output.clone();
+        last_output.set(Instant::now() - Duration::from_secs(60));
+        pump(1200);
+        assert!(strip.has_css_class("strip-running"), "the first tool is still in flight");
+        assert_eq!(text("ws-session-step"), "Running cargo test");
+        assert!(visible("agent-strip-timer").is_some());
+        screenshot(&h.app.window, "agent-status-strip");
+
+        // The catch-all hook also matches questions, but only the original
+        // question group can move the pane to Waiting.
+        send("PreToolUse", 1, json!({"tool_name": "AskUserQuestion"}));
+        assert_eq!(
+            h.app.inner.borrow().panes[&pane].agent.as_ref().map(|(_, state, _)| *state),
+            Some(oxishell::agents::AgentState::Running)
+        );
+        send(
+            "Notification",
+            0,
+            json!({"notification_type": "permission_prompt", "message": "Allow the tool?"}),
+        );
+        wait_for(2000, || text("ws-session-step") == "Waiting: Running cargo test");
+        assert_eq!(text("agent-strip-step"), "Needs approval · Running cargo test");
+        assert!(strip.has_css_class("strip-waiting"));
+        let frozen = text("agent-strip-timer");
+        send(
+            "PreToolUse",
+            1,
+            json!({"tool_name": "Edit", "tool_input": {"file_path": "/tmp/ignored.rs"}}),
+        );
+        pump(1200);
+        assert_eq!(text("agent-strip-timer"), frozen);
+        assert_eq!(text("agent-strip-step"), "Needs approval · Running cargo test");
+        assert_eq!(terminal.row_count(), rows, "wait and resume keep the same terminal size");
+
+        send("PostToolUse", 0, bash);
+        assert_eq!(text("agent-strip-step"), "Running cargo test");
+        last_output.set(Instant::now() - Duration::from_secs(60));
+        assert!(
+            h.app.inner.borrow().panes[&pane].agent_stalled(),
+            "silence fallback resumes after the last tool finishes"
+        );
+        last_output.set(Instant::now());
+        send("Stop", 0, json!({"last_assistant_message": "Tests passed"}));
+        wait_for(2000, || text("ws-session-step").starts_with("Done in "));
+        assert_eq!(text("agent-strip-step"), "Done · Fix tests");
+        assert!(strip.has_css_class("strip-done"));
+        let tooltip = strip.tooltip_text().unwrap();
+        assert!(tooltip.contains("Claude") && tooltip.contains("Fix tests") && tooltip.contains("Running cargo test"));
+        assert_eq!(terminal.row_count(), rows, "completion keeps the same terminal size");
+        for note in h.app.inner.borrow().notes.all() {
+            assert!(!note.body.contains("cargo test") && !note.body.contains("fixture-secret"));
+        }
+        h.app.inner.borrow_mut().config.session.restore = true;
+        h.app.save_session(false);
+        let saved = std::fs::read_to_string(h.root.join("state/oxishell/session.json")).unwrap();
+        assert!(!saved.contains("cargo test") && !saved.contains("fixture-secret"));
+
+        let settings = |strip: bool, sidebar: bool| {
+            h.app.run_action("settings");
+            let view = named_widget(&h.app.window, "settings-view");
+            let search = named_widget(&view, "settings-search").downcast::<gtk4::SearchEntry>().unwrap();
+            search.set_text("live step in sidebar");
+            let step: adw::SwitchRow = settings_row(&view, "Live step in sidebar");
+            wait_for(3000, || step.is_mapped());
+            step.set_active(sidebar);
+            search.set_text("status strip on agent panes");
+            let status: adw::SwitchRow = settings_row(&view, "Status strip on agent panes");
+            wait_for(3000, || status.is_mapped());
+            status.set_active(strip);
+            named_widget(&view, "settings-back")
+                .downcast::<gtk4::Button>()
+                .unwrap()
+                .emit_clicked();
+            wait_for(2000, || view.parent().is_none() && terminal.is_mapped());
+        };
+        settings(true, false);
+        assert!(visible("agent-strip").is_some() && visible("ws-session-step").is_none());
+        settings(false, true);
+        assert!(visible("agent-strip").is_none() && visible("ws-session-step").is_some());
+        settings(true, true);
+
+        send("UserPromptSubmit", 0, json!({"prompt_id": "turn-2", "prompt": "Next task"}));
+        send(
+            "PreToolUse",
+            1,
+            json!({"tool_name": "Edit", "tool_input": {"file_path": "/tmp/stale.rs"}}),
+        );
+        assert_eq!(text("agent-strip-step"), "Working");
+        wait_for(2000, || visible("ws-session-step").is_none());
+        send("StopFailure", 0, json!({"prompt_id": "turn-2"}));
+        assert_eq!(
+            text("agent-strip-step"),
+            "Ready",
+            "interrupt keeps the strip while the agent is open"
+        );
+        assert_eq!(terminal.row_count(), rows);
+        terminal.feed_child(b"exit fixture\r");
+        wait_for(3000, || visible("agent-strip").is_none() && visible("ws-session-step").is_none());
+    });
+}
+
+#[test]
 fn agent_tab_shows_its_task_and_an_animated_state_glyph() {
     if !have_input() {
         return;
@@ -5388,10 +5607,50 @@ fn agent_tab_shows_its_task_and_an_animated_state_glyph() {
         h.app.agent_event(p, "claude", AgentState::Running, info).unwrap();
         pump(200);
         assert_eq!(tab_name(&h, t), "Claude: Fix A");
-        let spinner = |g: &str| g.chars().any(|c| ('\u{2801}'..='\u{28ff}').contains(&c));
-        let first = tab_glyph(&h, t);
-        assert!(spinner(&first), "a working agent spins on the tab: {first:?}");
-        wait_for(2_000, || tab_glyph(&h, t) != first);
+        let rings = by_class(&h, "agent-ring");
+        assert_eq!(rings.len(), 3, "workspace, session and tab rings");
+        assert_eq!(tab_glyph(&h, t), "", "the running glyph is a widget");
+        let glyph = rings[0].parent().unwrap();
+        let pixels = || {
+            let paintable = gtk4::WidgetPaintable::new(Some(&glyph));
+            let snapshot = gtk4::Snapshot::new();
+            paintable.snapshot(&snapshot, glyph.width() as f64, glyph.height() as f64);
+            let renderer = glyph.native().and_then(|n| n.renderer()).unwrap();
+            renderer.render_texture(snapshot.to_node().unwrap(), None).save_to_png_bytes()
+        };
+        let foreground = pixels();
+        wait_for(2000, || pixels() != foreground);
+
+        let other = gtk4::Window::builder()
+            .title("Another window")
+            .default_width(160)
+            .default_height(100)
+            .build();
+        other.present();
+        let surface = other.surface().unwrap();
+        assert!(surface.type_().is_a(glib::Type::from_name("GdkX11Surface").unwrap()));
+        // SAFETY: this is the live X11 surface of the other window.
+        let other_id = unsafe { gdk_x11_surface_get_xid(surface.as_ptr()) }.to_string();
+        xdo(&["windowfocus", "--sync", &other_id]);
+        wait_for(2_000, || other.is_active() && !h.app.window.is_active());
+        assert!(h.app.window.is_mapped() && !h.app.is_hidden());
+
+        pump(250);
+        let background = pixels();
+        pump(320);
+        assert_eq!(pixels(), background, "the ring is stationary in an inactive window");
+        assert!(other.is_active() && !h.app.window.is_active());
+        other.close();
+        xdo(&["windowfocus", "--sync", &h.window]);
+        let settings = gtk4::Settings::default().unwrap();
+        let was_animated = settings.is_gtk_enable_animations();
+        settings.set_gtk_enable_animations(false);
+        pump(250);
+        let reduced = pixels();
+        pump(320);
+        assert_eq!(pixels(), reduced, "the ring follows GTK's reduced-motion setting");
+        settings.set_gtk_enable_animations(was_animated);
+
         h.app.inner.borrow().panes[&p]
             .term
             .feed_child(b"sh -c \"printf '\\033]0;\\342\\234\\263 Title T\\007'; sleep 3\"\r");
@@ -5770,5 +6029,631 @@ fn the_command_palette_is_available_from_the_shortcut_without_a_tab_bar_button()
         pump(300);
         xdo(&["mousemove", "4000", "4000"]);
         pump(200);
+    });
+}
+
+/// A git repository in the harness home: `files` committed, then `changed`
+/// written on top. Returns its path.
+fn test_repo(h: &Harness, name: &str, files: &[(&str, &str)], changed: &[(&str, &str)]) -> std::path::PathBuf {
+    let repo = h.root.join("home").join(name);
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| {
+        assert!(Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.com")
+            .status()
+            .unwrap()
+            .success());
+    };
+    git(&["init", "-q", "-b", "main"]);
+    for (f, text) in files {
+        std::fs::write(repo.join(f), text).unwrap();
+    }
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "init"]);
+    for (f, text) in changed {
+        std::fs::write(repo.join(f), text).unwrap();
+    }
+    repo
+}
+
+fn git_out(repo: &std::path::Path, args: &[&str]) -> String {
+    let out = Command::new("git").args(args).current_dir(repo).output().unwrap();
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[test]
+fn diff_tab_aligns_steps_folds_and_inlines() {
+    if !have_input() {
+        return;
+    }
+    gtk4::test_synced(|| {
+        let h = Harness::new("diff-view");
+        let long: String = (0..60).map(|i| format!("line {i}\n")).collect();
+        let long_changed = long.replace("line 29\n", "line twenty-nine\n");
+        let repo = test_repo(
+            &h,
+            "diffproj",
+            &[("small.txt", "a\nb\nc\nd\ne\n"), ("long.txt", &long), ("b.bin", "a\0b")],
+            &[
+                ("small.txt", "a\nB\nc\nx\ny\nd\ne\n"),
+                ("long.txt", &long_changed),
+                ("b.bin", "a\0c"),
+            ],
+        );
+        h.app.new_workspace(Some("diffproj"), Some(repo.clone())).unwrap();
+        let page = h.app.stack.visible_child().unwrap();
+
+        h.app.open_changes(&repo.join("small.txt"), false).unwrap();
+        let doc = shown_doc(&page);
+        let left = named_widget(&doc, "diff-left").downcast::<gtk4::TextView>().unwrap();
+        let right = named_widget(&doc, "diff-right").downcast::<gtk4::TextView>().unwrap();
+        let position = named_widget(&doc, "diff-position").downcast::<gtk4::Label>().unwrap();
+        assert!(wait_until(&|| position.label() == "2 changes", 3), "{}", position.label());
+        pump(200);
+        // Unchanged lines sit level: "d" is line 3 on the left, 5 on the right.
+        // (A line's top includes the filler above it, so compare bottoms.)
+        let y = |v: &gtk4::TextView, line: i32| {
+            let (top, height) = v.line_yrange(&v.buffer().iter_at_line(line).unwrap());
+            top + height
+        };
+        assert_eq!(y(&left, 3), y(&right, 5), "hatched fillers align the two sides");
+        assert_eq!(y(&left, 4), y(&right, 6));
+        h.app.run_action("next-change");
+        h.app.run_action("next-change");
+        assert_eq!(position.label(), "2 of 2");
+        h.app.run_action("next-change");
+        assert_eq!(position.label(), "1 of 2", "wraps around");
+        screenshot(&h.app.window, "diff-split");
+
+        // Inline layout and back.
+        click_widget(&h, &named_widget(&doc, "diff-layout-inline"));
+        let inline = named_widget(&doc, "diff-inline").downcast::<gtk4::TextView>().unwrap();
+        assert!(wait_until(&|| inline.is_mapped() && !right.is_mapped(), 3));
+        let text = preview_text(&inline);
+        assert!(text.starts_with("a\nb\nB\nc\nx\ny\nd\n"), "{text:?}");
+        screenshot(&h.app.window, "diff-inline");
+        click_widget(&h, &named_widget(&doc, "diff-layout-split"));
+        assert!(wait_until(&|| right.is_mapped(), 3));
+
+        // Long runs of unchanged lines fold, keeping three lines of context.
+        h.app.open_changes(&repo.join("long.txt"), false).unwrap();
+        pump(500); // let the tab crossfade finish, so only the new tab is mapped
+        let doc = shown_doc(&page);
+        // The test window is narrow, so "auto" starts inline: pick side by side.
+        let split = named_widget(&doc, "diff-layout-split");
+        assert!(wait_until(&|| split.is_mapped() && split.width() > 0, 3));
+        click_widget(&h, &split);
+        // Bars off screen (fold 1 is at the end of the file) are hidden until scrolled to.
+        let fold_label = |i: usize| {
+            let bar = widgets(&doc)
+                .into_iter()
+                .find(|w| w.widget_name() == format!("diff-fold-{i}").as_str());
+            bar.and_then(|b| b.first_child())
+                .and_then(|b| b.downcast::<gtk4::Button>().ok())
+                .and_then(|b| b.label())
+                .map(|l| l.to_string())
+        };
+        assert!(
+            wait_until(&|| fold_label(0).is_some_and(|l| l.starts_with("26 hidden lines")), 3),
+            "{:?}",
+            fold_label(0)
+        );
+        assert_eq!(
+            named_widget(&doc, "diff-position").downcast::<gtk4::Label>().unwrap().label(),
+            "1 change",
+            "folded lines still count as file text"
+        );
+        assert!(
+            fold_label(1).is_some_and(|l| l.starts_with("27 hidden lines")),
+            "{:?}",
+            fold_label(1)
+        );
+        let first = widgets(&doc)
+            .into_iter()
+            .find(|w| w.widget_name() == "diff-fold-0" && w.is_visible())
+            .unwrap();
+        click_widget(&h, &first.first_child().unwrap());
+        assert!(
+            wait_until(&|| fold_label(0).is_some_and(|l| l.starts_with("6 hidden lines")), 3),
+            "{:?}",
+            fold_label(0)
+        );
+        screenshot(&h.app.window, "diff-folds");
+
+        // A binary file says so instead of showing bytes.
+        h.app.open_changes(&repo.join("b.bin"), false).unwrap();
+        pump(500); // let the tab crossfade finish, so only the new tab is mapped
+        let doc = shown_doc(&page);
+        assert!(
+            wait_until(&|| label_texts(&doc).iter().any(|l| l.contains("binary")), 3),
+            "{:?}",
+            label_texts(&doc)
+        );
+    });
+}
+
+#[test]
+fn diff_tab_edits_save_and_stage_a_block() {
+    if !have_input() {
+        return;
+    }
+    gtk4::test_synced(|| {
+        let h = Harness::new("diff-edit");
+        let repo = test_repo(&h, "editproj", &[("a.rs", "1\n2\n3\n4\n")], &[("a.rs", "1\nTWO\n3\nFOUR\n")]);
+        h.app.new_workspace(Some("editproj"), Some(repo.clone())).unwrap();
+        let page = h.app.stack.visible_child().unwrap();
+        h.app.open_changes(&repo.join("a.rs"), false).unwrap();
+        assert!(
+            wait_until(&|| file_tabs(&page) == [("a.rs (Working Tree)".to_string(), true)], 3),
+            "{:?}",
+            file_tabs(&page)
+        );
+        let doc = shown_doc(&page);
+        let right = named_widget(&doc, "diff-right").downcast::<gtk4::TextView>().unwrap();
+        let position = named_widget(&doc, "diff-position").downcast::<gtk4::Label>().unwrap();
+        assert!(wait_until(&|| right.is_editable() && position.label() == "2 changes", 3));
+
+        // Typing in the right side re-diffs and saves like any editor.
+        let buffer = right.buffer();
+        let mut end = buffer.iter_at_line(0).unwrap();
+        end.forward_to_line_end();
+        buffer.insert(&mut end, "!");
+        pump(400);
+        assert_eq!(position.label(), "2 changes", "the edit joins the change below it");
+        right.grab_focus();
+        pump(50);
+        xdo(&["key", "ctrl+s"]);
+        assert!(wait_until(
+            &|| std::fs::read_to_string(repo.join("a.rs")).unwrap() == "1!\nTWO\n3\nFOUR\n",
+            3
+        ));
+
+        // Hover the first change and stage just that block.
+        h.point(&right);
+        pump(100);
+        let stage = || {
+            widgets(&doc)
+                .into_iter()
+                .find(|w| w.widget_name() == "diff-stage-block" && w.is_mapped())
+        };
+        assert!(wait_until(&|| stage().is_some(), 3), "hovering a change shows its block buttons");
+        click_widget(&h, &stage().unwrap());
+        assert!(
+            wait_until(&|| git_out(&repo, &["show", ":a.rs"]) == "1!\nTWO\n3\n4\n", 3),
+            "{:?}",
+            git_out(&repo, &["show", ":a.rs"])
+        );
+        assert!(
+            wait_until(&|| position.label() == "1 change", 3),
+            "the diff now starts from the new index: {}",
+            position.label()
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("a.rs")).unwrap(),
+            "1!\nTWO\n3\nFOUR\n",
+            "working tree untouched"
+        );
+
+        // The staged side is read-only.
+        h.app.open_changes(&repo.join("a.rs"), true).unwrap();
+        assert!(
+            wait_until(&|| file_tabs(&page).iter().any(|(t, _)| t == "a.rs (Index)"), 3),
+            "{:?}",
+            file_tabs(&page)
+        );
+        pump(500);
+        let doc = shown_doc(&page);
+        let right = named_widget(&doc, "diff-right").downcast::<gtk4::TextView>().unwrap();
+        let left = named_widget(&doc, "diff-left").downcast::<gtk4::TextView>().unwrap();
+        assert!(wait_until(&|| preview_text(&right) == "1!\nTWO\n3\n4\n", 3));
+        assert_eq!(preview_text(&left), "1\n2\n3\n4\n");
+        assert!(!right.is_editable() && !left.is_editable());
+    });
+}
+
+/// Rows (`scm-row-…`) shown under the Source Control group `group`.
+fn scm_rows(page: &gtk4::Widget, group: &str) -> Vec<String> {
+    widgets(page)
+        .into_iter()
+        .find(|w| w.widget_name() == group && w.is_mapped())
+        .map(|g| {
+            widgets(&g)
+                .into_iter()
+                .filter(|w| w.widget_name().starts_with("scm-row-") && w.is_mapped())
+                .map(|w| w.widget_name().trim_start_matches("scm-row-").to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The hover button `name` of row `rel` in group `group`.
+fn scm_row_button(page: &gtk4::Widget, group: &str, rel: &str, name: &str) -> Option<gtk4::Widget> {
+    let g = widgets(page).into_iter().find(|w| w.widget_name() == group && w.is_mapped())?;
+    let row = widgets(&g)
+        .into_iter()
+        .find(|w| w.widget_name() == format!("scm-row-{rel}").as_str())?;
+    widgets(&row).into_iter().find(|w| w.widget_name() == name)
+}
+
+#[test]
+fn source_control_lists_groups_stages_and_opens_diffs() {
+    if !have_input() {
+        return;
+    }
+    gtk4::test_synced(|| {
+        let h = Harness::new("scm-panel");
+        let repo = test_repo(
+            &h,
+            "scmproj",
+            &[("config.rs", "c\n"), ("gitfiles.rs", "g\n"), ("old.rs", "o\n")],
+            &[("config.rs", "c2\n"), ("gitfiles.rs", "g2\n"), ("new.rs", "n\n")],
+        );
+        std::fs::remove_file(repo.join("old.rs")).unwrap();
+        assert!(Command::new("git")
+            .args(["add", "config.rs"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+        h.app.inner.borrow_mut().config.git.confirm_discard = false;
+
+        h.app.new_workspace(Some("scmproj"), Some(repo.clone())).unwrap();
+        let page = h.app.stack.visible_child().unwrap();
+        h.app.run_action("source-control");
+        let badge = || {
+            widgets(&page)
+                .into_iter()
+                .find(|w| w.widget_name() == "scm-badge")
+                .and_then(|w| w.downcast::<gtk4::Label>().ok())
+                .filter(|l| l.is_mapped())
+                .map(|l| l.label().to_string())
+        };
+        assert!(wait_until(&|| badge().as_deref() == Some("4"), 5), "{:?}", badge());
+        assert_eq!(scm_rows(&page, "scm-group-staged"), ["config.rs"]);
+        let mut changes = scm_rows(&page, "scm-group-changes");
+        changes.sort();
+        assert_eq!(changes, ["gitfiles.rs", "new.rs", "old.rs"]);
+        let old = named_widget(&page, "scm-row-old.rs");
+        assert!(
+            widgets(&old).iter().any(|w| w.has_css_class("scm-deleted")),
+            "a deleted file is struck through"
+        );
+        screenshot(&h.app.window, "scm-panel");
+
+        // Stage one file from its row.
+        click_widget(&h, &scm_row_button(&page, "scm-group-changes", "gitfiles.rs", "scm-stage").unwrap());
+        assert!(wait_until(
+            &|| git_out(&repo, &["diff", "--cached", "--name-only"]).contains("gitfiles.rs"),
+            3
+        ));
+        assert!(
+            wait_until(&|| scm_rows(&page, "scm-group-staged").len() == 2, 3),
+            "{:?}",
+            scm_rows(&page, "scm-group-staged")
+        );
+
+        // A single click opens the file's changes in a preview tab.
+        let row = named_widget(&page, "scm-row-new.rs");
+        click_widget(&h, &row);
+        assert!(
+            wait_until(&|| file_tabs(&page).contains(&("new.rs (Working Tree)".to_string(), true)), 3),
+            "{:?}",
+            file_tabs(&page)
+        );
+
+        // Unstage, then discard (no confirmation: confirm_discard is off).
+        click_widget(
+            &h,
+            &scm_row_button(&page, "scm-group-staged", "gitfiles.rs", "scm-unstage").unwrap(),
+        );
+        assert!(wait_until(
+            &|| scm_rows(&page, "scm-group-changes").contains(&"gitfiles.rs".to_string()),
+            3
+        ));
+        click_widget(
+            &h,
+            &scm_row_button(&page, "scm-group-changes", "gitfiles.rs", "scm-discard").unwrap(),
+        );
+        assert!(wait_until(
+            &|| std::fs::read_to_string(repo.join("gitfiles.rs")).unwrap() == "g\n",
+            3
+        ));
+
+        // Ctrl+Shift+G shows the page with the message box focused.
+        let message = named_widget(&page, "scm-message");
+        click_widget(&h, &named_widget(&page, "panel-switch-explorer"));
+        assert!(wait_until(&|| !message.is_mapped(), 3));
+        xdo(&["key", "ctrl+shift+g"]);
+        assert!(wait_until(&|| message.is_mapped() && message.has_focus(), 3));
+
+        // Outside a repository the page says so and shows no badge.
+        let plain = h.root.join("home/plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        h.app.new_workspace(Some("plain"), Some(plain)).unwrap();
+        let page = h.app.stack.visible_child().unwrap();
+        h.app.run_action("source-control");
+        let state = || {
+            widgets(&page)
+                .into_iter()
+                .find(|w| w.widget_name() == "scm-state" && w.is_mapped())
+                .and_then(|w| w.downcast::<gtk4::Label>().ok())
+                .map(|l| l.label().to_string())
+        };
+        assert!(
+            wait_until(&|| state().as_deref() == Some("Not a git repository"), 5),
+            "{:?}",
+            state()
+        );
+        assert!(widgets(&page).iter().all(|w| w.widget_name() != "scm-badge" || !w.is_mapped()));
+    });
+}
+
+#[test]
+fn commit_box_commits_with_the_keyboard_and_asks_when_nothing_is_staged() {
+    if !have_input() {
+        return;
+    }
+    gtk4::test_synced(|| {
+        let h = Harness::new("scm-commit");
+        let repo = test_repo(&h, "commitproj", &[("a.txt", "1\n"), ("b.txt", "1\n")], &[("a.txt", "2\n")]);
+        let git = |args: &[&str]| {
+            assert!(Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .status()
+                .unwrap()
+                .success())
+        };
+        git(&["add", "a.txt"]);
+        git(&["config", "user.name", "t"]);
+        git(&["config", "user.email", "t@example.com"]);
+        h.app.new_workspace(Some("commitproj"), Some(repo.clone())).unwrap();
+        let page = h.app.stack.visible_child().unwrap();
+        h.app.run_action("source-control");
+        let message = named_widget(&page, "scm-message").downcast::<gtk4::TextView>().unwrap();
+        let commit = named_widget(&page, "scm-commit");
+        let placeholder = named_widget(&page, "scm-placeholder").downcast::<gtk4::Label>().unwrap();
+        assert!(
+            wait_until(&|| placeholder.label() == "Message (Ctrl+Enter to commit on 'main')", 5),
+            "{}",
+            placeholder.label()
+        );
+        assert!(!commit.is_sensitive(), "nothing to say yet");
+
+        // Ctrl+Enter in the message box commits what is staged.
+        message.buffer().set_text("Fix parser");
+        assert!(wait_until(&|| commit.is_sensitive(), 2));
+        message.grab_focus();
+        pump(50);
+        xdo(&["key", "ctrl+Return"]);
+        assert!(wait_until(
+            &|| git_out(&repo, &["log", "-1", "--format=%s"]).trim() == "Fix parser",
+            5
+        ));
+        assert!(wait_until(
+            &|| preview_text(&message).is_empty() && scm_rows(&page, "scm-group-staged").is_empty(),
+            3
+        ));
+        screenshot(&h.app.window, "scm-committed");
+
+        // Nothing staged: smart commit asks first, then stages everything.
+        std::fs::write(repo.join("b.txt"), "2\n").unwrap();
+        h.app.run_action("source-control");
+        assert!(
+            wait_until(&|| scm_rows(&page, "scm-group-changes") == ["b.txt"], 5),
+            "{:?}",
+            scm_rows(&page, "scm-group-changes")
+        );
+        message.buffer().set_text("Update b");
+        click_widget(&h, &commit);
+        let dialog = || widgets(&h.app.window).into_iter().find(|w| w.widget_name() == "scm-smart-dialog");
+        assert!(wait_until(&|| dialog().is_some(), 3), "asks before staging everything");
+        let d = dialog().unwrap().downcast::<libadwaita::AlertDialog>().unwrap();
+        d.emit_by_name::<()>("response", &[&"stage"]);
+        libadwaita::prelude::AdwDialogExt::close(&d);
+        assert!(wait_until(
+            &|| git_out(&repo, &["log", "-1", "--format=%s"]).trim() == "Update b",
+            5
+        ));
+        assert!(git_out(&repo, &["status", "--porcelain"]).trim().is_empty());
+
+        // "never": no commit without staged changes.
+        h.app.inner.borrow_mut().config.git.smart_commit = "never".into();
+        std::fs::write(repo.join("b.txt"), "3\n").unwrap();
+        h.app.run_action("source-control");
+        assert!(wait_until(&|| scm_rows(&page, "scm-group-changes") == ["b.txt"], 5));
+        message.buffer().set_text("Not this");
+        click_widget(&h, &commit);
+        pump(500);
+        assert_eq!(git_out(&repo, &["log", "-1", "--format=%s"]).trim(), "Update b");
+
+        // A failed push shows a short error under the branch line.
+        git(&["remote", "add", "origin", "https://127.0.0.1:9/none.git"]);
+        message.activate_action("scm.push", None).unwrap();
+        let error = named_widget(&page, "scm-error");
+        assert!(wait_until(&|| error.is_mapped(), 10));
+        assert!(
+            label_texts(&error).iter().any(|l| l.starts_with("Push failed")),
+            "{:?}",
+            label_texts(&error)
+        );
+        assert!(!named_widget(&page, "scm-run-in-terminal").is_mapped(), "no password was asked for");
+        screenshot(&h.app.window, "scm-push-error");
+    });
+}
+
+#[test]
+fn settings_source_control_page_explorer_open_changes_and_palette() {
+    if !have_input() {
+        return;
+    }
+    gtk4::test_synced(|| {
+        let h = Harness::new("scm-settings");
+        let long: String = (0..60).map(|i| format!("line {i}\n")).collect();
+        let repo = test_repo(
+            &h,
+            "setproj",
+            &[("long.txt", &long), ("small.txt", "a\n")],
+            &[("long.txt", &long.replace("line 29\n", "line X\n")), ("small.txt", "b\n")],
+        );
+        h.app.new_workspace(Some("setproj"), Some(repo.clone())).unwrap();
+        let page = h.app.stack.visible_child().unwrap();
+        h.app.open_changes(&repo.join("long.txt"), false).unwrap();
+        pump(500);
+        let doc = shown_doc(&page);
+        let hide = named_widget(&doc, "diff-hide-unchanged").downcast::<gtk4::ToggleButton>().unwrap();
+        assert!(hide.is_active(), "hide unchanged is on by default");
+
+        // Settings › Source Control is found by search and applies live.
+        h.app.run_action("settings");
+        let view = named_widget(&h.app.window, "settings-view");
+        assert!(wait_until(&|| view.is_mapped(), 3));
+        let search = named_widget(&view, "settings-search").downcast::<gtk4::SearchEntry>().unwrap();
+        let results = || {
+            let r = named_widget(&view, "settings-pages")
+                .downcast::<gtk4::Stack>()
+                .unwrap()
+                .child_by_name("search")
+                .unwrap();
+            label_texts(&r)
+        };
+        search.set_text("smart commit");
+        pump(300);
+        assert!(
+            results().iter().any(|l| l.starts_with("Source Control › Commit")),
+            "{:?}",
+            results()
+        );
+        search.set_text("hide unchanged");
+        pump(300);
+        assert!(results().iter().any(|l| l.starts_with("Source Control › Diff")), "{:?}", results());
+        settings_row::<libadwaita::SwitchRow>(&view, "Hide unchanged regions").set_active(false);
+        pump(200);
+        assert!(!h.app.inner.borrow().config.git.hide_unchanged);
+        assert!(!hide.is_active(), "open diff tabs follow the setting");
+        search.grab_focus();
+        xdo(&["key", "Escape"]);
+        pump(200);
+        xdo(&["key", "Escape"]);
+        assert!(wait_until(&|| !view.is_mapped(), 3));
+
+        // The explorer's right-click menu opens a changed file's diff.
+        h.app.run_action("explore-project");
+        let list = named_widget(&page, "project-tree");
+        let small = || {
+            widgets(&list)
+                .into_iter()
+                .find(|w| w.downcast_ref::<gtk4::Label>().is_some_and(|l| l.label() == "small.txt") && w.is_mapped())
+        };
+        assert!(wait_until(&|| small().is_some(), 5));
+        h.point(&small().unwrap());
+        xdo(&["click", "3"]);
+        let item = || {
+            widgets(&h.app.window).into_iter().filter(|w| w.is_mapped()).find(|w| {
+                w.downcast_ref::<gtk4::Button>()
+                    .is_some_and(|b| b.label().as_deref() == Some("Open Changes"))
+            })
+        };
+        assert!(wait_until(&|| item().is_some(), 3), "the menu offers Open Changes");
+        click_widget(&h, &item().unwrap());
+        assert!(
+            wait_until(&|| file_tabs(&page).iter().any(|(t, _)| t == "small.txt (Working Tree)"), 3),
+            "{:?}",
+            file_tabs(&page)
+        );
+
+        // The palette's Source Control commands run on the active workspace.
+        h.app.run_action("scm-stage-all");
+        assert!(wait_until(
+            &|| {
+                let staged = git_out(&repo, &["diff", "--cached", "--name-only"]);
+                staged.contains("long.txt") && staged.contains("small.txt")
+            },
+            5
+        ));
+    });
+}
+
+#[test]
+fn diff_tab_scrolls_to_the_first_change_and_shows_deleted_files() {
+    if !have_input() {
+        return;
+    }
+    gtk4::test_synced(|| {
+        let h = Harness::new("diff-first");
+        let far: String = (0..300).map(|i| format!("row {i}\n")).collect();
+        let repo = test_repo(
+            &h,
+            "farproj",
+            &[("far.txt", &far), ("gone.txt", "bye\n")],
+            &[("far.txt", &far.replace("row 250\n", "row CHANGED\n"))],
+        );
+        std::fs::remove_file(repo.join("gone.txt")).unwrap();
+        h.app.inner.borrow_mut().config.git.hide_unchanged = false;
+        h.app.new_workspace(Some("farproj"), Some(repo.clone())).unwrap();
+        let page = h.app.stack.visible_child().unwrap();
+
+        // A long file opens scrolled to its first change.
+        h.app.open_changes(&repo.join("far.txt"), false).unwrap();
+        pump(500);
+        let doc = shown_doc(&page);
+        click_widget(&h, &named_widget(&doc, "diff-layout-split"));
+        let right = named_widget(&doc, "diff-right").downcast::<gtk4::TextView>().unwrap();
+        let adj = right.vadjustment().unwrap();
+        assert!(wait_until(&|| adj.value() > 0.0, 3), "scrolled down to row 250");
+
+        // A deleted file: its old text on the left, nothing on the right.
+        h.app.open_changes(&repo.join("gone.txt"), false).unwrap();
+        pump(500);
+        let doc = shown_doc(&page);
+        let left = named_widget(&doc, "diff-left").downcast::<gtk4::TextView>().unwrap();
+        let right = named_widget(&doc, "diff-right").downcast::<gtk4::TextView>().unwrap();
+        assert!(wait_until(&|| preview_text(&left) == "bye\n", 3), "{:?}", preview_text(&left));
+        assert_eq!(preview_text(&right), "");
+        assert!(!right.is_editable(), "nothing to edit in a deleted file");
+    });
+}
+
+#[test]
+fn a_failed_commit_keeps_the_message() {
+    if !have_input() {
+        return;
+    }
+    gtk4::test_synced(|| {
+        let h = Harness::new("scm-commit-fail");
+        let repo = test_repo(&h, "failproj", &[("a.txt", "1\n")], &[("a.txt", "2\n")]);
+        let hook = repo.join(".git/hooks/pre-commit");
+        std::fs::write(&hook, "#!/bin/sh\necho 'lint failed' >&2\nexit 1\n").unwrap();
+        std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        assert!(Command::new("git")
+            .args(["add", "a.txt"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+        h.app.new_workspace(Some("failproj"), Some(repo.clone())).unwrap();
+        let page = h.app.stack.visible_child().unwrap();
+        h.app.run_action("source-control");
+        let message = named_widget(&page, "scm-message").downcast::<gtk4::TextView>().unwrap();
+        let commit = named_widget(&page, "scm-commit");
+        assert!(wait_until(&|| scm_rows(&page, "scm-group-staged") == ["a.txt"], 5));
+        message.buffer().set_text("Keep me");
+        assert!(wait_until(&|| commit.is_sensitive(), 2));
+        click_widget(&h, &commit);
+        let error = named_widget(&page, "scm-error");
+        assert!(wait_until(&|| error.is_mapped(), 5), "the failure is shown");
+        assert!(
+            label_texts(&error).iter().any(|l| l.starts_with("Commit failed")),
+            "{:?}",
+            label_texts(&error)
+        );
+        assert_eq!(preview_text(&message), "Keep me", "the message stays for another try");
     });
 }

@@ -41,7 +41,7 @@ impl Mark {
         }
     }
 
-    fn from_xy(x: u8, y: u8) -> Option<Self> {
+    pub(crate) fn from_xy(x: u8, y: u8) -> Option<Self> {
         Some(match (x, y) {
             (b'!', b'!') => return None,
             (b'?', b'?') => Mark::Untracked,
