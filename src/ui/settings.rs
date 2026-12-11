@@ -1266,11 +1266,7 @@ fn notifications_page(app: &AppRc, cfg: &Config, ap: &Ap) -> adw::PreferencesPag
         |c, v| c.notifications.usage_alerts = v,
     );
 
-    let updates = group(
-        &p,
-        "Updates",
-        "Checks for a newer release. Nothing is downloaded or installed.",
-    );
+    let updates = group(&p, "Updates", "Checks for a newer release. Nothing is downloaded or installed.");
     let check = switch(
         &updates,
         ap,

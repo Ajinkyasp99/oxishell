@@ -55,14 +55,14 @@ fn alerts_path() -> std::path::PathBuf {
 pub enum Polled {
     Agy(Option<Usage>),
     Other {
-    codex: Option<(i64, Usage)>,
-    /// Each recent Codex session's token total, for Stats & usage.
-    codex_sessions: Vec<crate::usage::CodexSession>,
-    codex_plan: Option<String>,
-    /// Claude Code's own cached usage: (fetched at, usage).
-    claude_cache: Option<(i64, Usage)>,
-    /// The Claude Code account signed in (email, plan).
-    claude_account: crate::usage::ClaudeAccount,
+        codex: Option<(i64, Usage)>,
+        /// Each recent Codex session's token total, for Stats & usage.
+        codex_sessions: Vec<crate::usage::CodexSession>,
+        codex_plan: Option<String>,
+        /// Claude Code's own cached usage: (fetched at, usage).
+        claude_cache: Option<(i64, Usage)>,
+        /// The Claude Code account signed in (email, plan).
+        claude_account: crate::usage::ClaudeAccount,
     },
 }
 
@@ -70,8 +70,13 @@ pub enum Polled {
 fn read_agy_usage() -> Option<Usage> {
     use std::io::Read;
     use std::process::{Command, Stdio};
-    let mut child = Command::new("agy").args(["usage", "--json"])
-        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let mut child = Command::new("agy")
+        .args(["usage", "--json"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
     let mut stdout = child.stdout.take()?;
     let reader = std::thread::spawn(move || {
         let mut bytes = Vec::new();
@@ -84,10 +89,16 @@ fn read_agy_usage() -> Option<Usage> {
         match child.try_wait() {
             Ok(Some(status)) => break status.success(),
             Ok(None) if start.elapsed() < Duration::from_secs(20) => std::thread::sleep(Duration::from_millis(100)),
-            _ => { let _ = child.kill(); let _ = child.wait(); break false; }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
         }
     };
-    if !success { return None; }
+    if !success {
+        return None;
+    }
     let bytes = reader.join().ok()??;
     crate::usage::antigravity(&serde_json::from_slice(&bytes).ok()?)
 }
@@ -547,15 +558,22 @@ impl Footer {
         let (utx, urx) = async_channel::bounded(1);
         let (agy_tx, agy_rx) = std::sync::mpsc::sync_channel(1);
         let agy_result = utx.clone();
-        std::thread::Builder::new().name("oxishell-agy-usage".into()).spawn(move || {
-            let mut last = None;
-            while agy_rx.recv().is_ok() {
-                if last.is_some_and(|t: Instant| t.elapsed() < Duration::from_secs(60)) { continue; }
-                last = Some(Instant::now());
-                let usage = read_agy_usage();
-                if agy_result.send_blocking(Polled::Agy(usage)).is_err() { break; }
-            }
-        }).expect("spawn antigravity usage thread");
+        std::thread::Builder::new()
+            .name("oxishell-agy-usage".into())
+            .spawn(move || {
+                let mut last = None;
+                while agy_rx.recv().is_ok() {
+                    if last.is_some_and(|t: Instant| t.elapsed() < Duration::from_secs(60)) {
+                        continue;
+                    }
+                    last = Some(Instant::now());
+                    let usage = read_agy_usage();
+                    if agy_result.send_blocking(Polled::Agy(usage)).is_err() {
+                        break;
+                    }
+                }
+            })
+            .expect("spawn antigravity usage thread");
         std::thread::Builder::new()
             .name("oxishell-usage".into())
             .spawn(move || {
@@ -689,7 +707,14 @@ pub fn attach(app: &AppRc, rx: async_channel::Receiver<Polled>) {
     glib::spawn_future_local(async move {
         while let Ok(polled) = rx.recv().await {
             let Some(a) = w.upgrade() else { return };
-            let Polled::Other { codex, codex_sessions, codex_plan, claude_cache, claude_account } = polled else {
+            let Polled::Other {
+                codex,
+                codex_sessions,
+                codex_plan,
+                claude_cache,
+                claude_account,
+            } = polled
+            else {
                 if let Polled::Agy(usage) = polled {
                     a.usage_footer.agy_at.set(if usage.is_some() { crate::usage::now() } else { 0 });
                     *a.usage_footer.agy.borrow_mut() = usage;
@@ -792,7 +817,9 @@ pub fn refresh(app: &AppRc) {
     if codex || claude {
         let _ = app.usage_footer.tx.try_send((codex, claude));
     }
-    if agy { let _ = app.usage_footer.agy_tx.try_send(()); }
+    if agy {
+        let _ = app.usage_footer.agy_tx.try_send(());
+    }
     render(app, false);
 }
 
@@ -864,7 +891,11 @@ fn render_ui(footer: &Footer, codex: bool, claude: bool, agy: bool, view: &crate
         if shown[n] {
             row.set(usage.as_ref(), *id == "claude", left, now, from_zero);
             if *id == "agy" {
-                row.note.set_label(if usage.is_some() { "Most used model-group limit for each window, from Antigravity." } else { "Antigravity quota is unavailable. Check that agy usage works." });
+                row.note.set_label(if usage.is_some() {
+                    "Most used model-group limit for each window, from Antigravity."
+                } else {
+                    "Antigravity quota is unavailable. Check that agy usage works."
+                });
                 row.account.set_visible(false);
                 row.add_account.set_visible(false);
             }
@@ -1094,7 +1125,10 @@ mod tests {
 
             // Antigravity alone is visible and displays its reported usage.
             *footer.agy.borrow_mut() = Some(Usage {
-                five_hour: Some(Window { used_percent: 35.0, resets_at: Some(five_reset) }),
+                five_hour: Some(Window {
+                    used_percent: 35.0,
+                    resets_at: Some(five_reset),
+                }),
                 weekly: None,
             });
             view.show = "used".into();
