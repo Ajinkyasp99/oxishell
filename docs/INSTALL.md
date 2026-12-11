@@ -34,9 +34,10 @@ Rust 1.87+ is required. To build the package yourself: `scripts/build-deb.sh` (n
 
 ## macOS
 
-**App:** download `oxishell_macos_arm64.dmg` (Apple silicon) or `oxishell_macos_x86_64.dmg` (Intel) from
+**App (Apple silicon):** download `oxishell_macos_arm64.dmg` from
 [Releases](https://github.com/Ajinkyasp99/oxishell/releases/latest), open it and drag Oxishell to
-Applications. All libraries are bundled. It needs the macOS version the release was built on or newer
+Applications. All libraries are bundled. There is no Intel build: Homebrew no longer ships Intel macOS
+packages for GTK, so the release cannot bundle them. It needs the macOS version the release was built on or newer
 (see `LSMinimumSystemVersion` in the app's `Info.plist`). The app is signed ad hoc, not notarized: the
 first time, right-click it and choose **Open**, or run
 `xattr -dr com.apple.quarantine /Applications/Oxishell.app`. For the CLI:
@@ -107,12 +108,12 @@ refuses to open the new version, allow it in System Settings → Privacy & Secur
 `xattr -dr com.apple.quarantine /Applications/Oxishell.app`. Homebrew formula (CLI only):
 `brew upgrade oxishell-cli`.
 
-**macOS, installed from the .dmg:** quit Oxishell, download the new image for your Mac and replace the app
+**macOS, installed from the .dmg:** quit Oxishell, download the new image and replace the app
 (by hand: open the .dmg and drag **Oxishell** onto Applications → Replace), or from a terminal:
 
 ```bash
 curl -fLo ~/Downloads/oxishell.dmg \
-  "https://github.com/Ajinkyasp99/oxishell/releases/latest/download/oxishell_macos_$(uname -m).dmg"   # arm64 or x86_64
+  "https://github.com/Ajinkyasp99/oxishell/releases/latest/download/oxishell_macos_arm64.dmg"
 hdiutil attach ~/Downloads/oxishell.dmg -nobrowse -mountpoint /Volumes/oxishell-update
 rm -rf /Applications/Oxishell.app
 cp -R /Volumes/oxishell-update/Oxishell.app /Applications/

@@ -55,9 +55,12 @@ checksums and pushes them (needs the `HOMEBREW_TAP_TOKEN` secret).
 
 One tag builds everything at the Cargo.toml version (`.github/workflows/release.yml`): `scripts/bump-version.sh`,
 commit, then push the tag `vX.Y.Z`. The workflow checks the tag against Cargo.toml, builds the Ubuntu .deb and
-the macOS .dmg for Apple silicon (`macos-15`) and Intel (`macos-15-intel`), and publishes a single release only
+the macOS .dmg for Apple silicon (`macos-15`), and publishes a single release only
 when all of them succeeded, with `SHA256SUMS` over every file. Then it updates the Homebrew cask and formula.
 A `vX.Y.Z-rc.N` tag publishes a pre-release the same way, without touching Homebrew.
+There is no Intel macOS build: Homebrew ships no Intel macOS bottles for gtk4, libadwaita, vte3,
+gtksourceview5 or librsvg, so a `macos-15-intel` job compiled llvm, rust and the Dart SDK from source and
+timed out (v1.1.0).
 
 ## Flatpak (evaluated, recommended next)
 

@@ -88,15 +88,14 @@ application menu or run `oxishell`. The package also provides `oxi`.
 
 ### Install on macOS
 
-**macOS 15+ on Apple silicon or Intel.** Install the app and its linked `oxi` command with Homebrew.
+**macOS 15+ on Apple silicon.** (No Intel build: Homebrew no longer ships Intel packages for GTK.) Install the app and its linked `oxi` command with Homebrew.
 
 ```bash
 brew install --cask Ajinkyasp99/oxishell/oxishell
 ```
 
-For a manual install, download the disk image for your Mac and drag **OxiShell** to **Applications**.
-[Apple silicon (.dmg)](https://github.com/Ajinkyasp99/oxishell/releases/latest/download/oxishell_macos_arm64.dmg) ·
-[Intel (.dmg)](https://github.com/Ajinkyasp99/oxishell/releases/latest/download/oxishell_macos_x86_64.dmg)
+For a manual install, download the [disk image (.dmg)](https://github.com/Ajinkyasp99/oxishell/releases/latest/download/oxishell_macos_arm64.dmg)
+and drag **OxiShell** to **Applications**.
 
 Open **OxiShell** from **Applications**. The app uses ad hoc signing, so macOS may require manual
 approval on the first launch. If Gatekeeper blocks it, verify your download before using

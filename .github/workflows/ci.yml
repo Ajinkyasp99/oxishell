@@ -58,7 +58,7 @@ jobs:
             bench.txt
 
   macos:
-    # Apple silicon only here to keep CI quick; releases build Intel too.
+    # Apple silicon only, like releases: Homebrew has no Intel macOS bottles for GTK.
     runs-on: macos-15
     # An uncached run also builds VTE from source (scripts/build-macos.sh, VTE_SOURCE=1).
     timeout-minutes: 60

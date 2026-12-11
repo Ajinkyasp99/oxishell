@@ -1,12 +1,15 @@
 name: Release
 
 # One tag builds every platform at the same version and publishes them together:
-#   vX.Y.Z        -> release (Ubuntu .deb, macOS .dmg for Apple silicon and Intel,
+#   vX.Y.Z        -> release (Ubuntu .deb, macOS .dmg for Apple silicon,
 #                    Homebrew formula update)
 #   vX.Y.Z-rc.N   -> pre-release with the same files (no Homebrew update; the
 #                    in-app update check ignores pre-releases)
 # The version always comes from Cargo.toml (scripts/bump-version.sh); the tag
 # must match it.
+# No Intel macOS build: Homebrew ships no Intel macOS bottles for the GTK stack
+# (gtk4, libadwaita, vte3, ...), so a macos-15-intel runner would compile llvm,
+# rust and the Dart SDK from source and time out.
 
 on:
   push:
@@ -74,8 +77,6 @@ jobs:
         include:
           - runner: macos-15
             arch: arm64
-          - runner: macos-15-intel
-            arch: x86_64
     runs-on: ${{ matrix.runner }}
     # An uncached run also builds VTE from source (scripts/build-macos.sh, VTE_SOURCE=1).
     timeout-minutes: 75
@@ -148,7 +149,6 @@ jobs:
           |---|---|
           | Ubuntu 24.04+ / Debian 13+ (x86_64) | \`oxishell_amd64.deb\` |
           | macOS, Apple silicon | \`oxishell_macos_arm64.dmg\` |
-          | macOS, Intel | \`oxishell_macos_x86_64.dmg\` |
 
           The macOS app is not notarized yet: on first launch, right-click Oxishell > Open.
           Homebrew: \`brew install --cask Ajinkyasp99/oxishell/oxishell\` (the app). Checksums: \`SHA256SUMS\`.
@@ -180,7 +180,7 @@ jobs:
             exit 0
           fi
           SHA=$(curl -fsSL "https://github.com/${GITHUB_REPOSITORY}/archive/refs/tags/v${VERSION}.tar.gz" | sha256sum | cut -d' ' -f1)
-          # The cask installs the published .dmg files; take their checksums from the release.
+          # The cask installs the published .dmg; take its checksum from the release.
           SUMS=$(curl -fsSL "https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}/SHA256SUMS")
           dmg_sha() {
             local s
@@ -189,12 +189,11 @@ jobs:
             echo "$s"
           }
           SHA_ARM64=$(dmg_sha arm64)
-          SHA_X86_64=$(dmg_sha x86_64)
           git clone --depth 1 "https://x-access-token:${TAP_TOKEN}@github.com/Ajinkyasp99/homebrew-oxishell.git" tap
           mkdir -p tap/Formula tap/Casks
           # The CLI-only formula is oxishell-cli, so `brew install .../oxishell` gets the cask (the app).
           sed -e "s/@VERSION@/$VERSION/g" -e "s/@SHA256@/$SHA/g" packaging/homebrew/oxishell-cli.rb.in > tap/Formula/oxishell-cli.rb
-          sed -e "s/@VERSION@/$VERSION/g" -e "s/@SHA256_ARM64@/$SHA_ARM64/g" -e "s/@SHA256_X86_64@/$SHA_X86_64/g" \
+          sed -e "s/@VERSION@/$VERSION/g" -e "s/@SHA256_ARM64@/$SHA_ARM64/g" \
             packaging/homebrew/oxishell-cask.rb.in > tap/Casks/oxishell.rb
           cd tap
           git config user.name "github-actions[bot]"
