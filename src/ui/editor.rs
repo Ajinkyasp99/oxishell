@@ -5,11 +5,13 @@
 //! a double click, or any edit, pins it. Same on Linux and macOS; saving is
 //! Ctrl+S on Linux and ⌘S on macOS.
 
+use super::diff_view::{DiffView, Pair};
 use super::links::{self, FileTarget};
 use super::project_files::GitMarks;
 use super::AppRc;
 use crate::gitfiles::{self, DiffLine};
 use crate::model::{PaneId, WorkspaceId};
+use crate::scm;
 use gtk4::prelude::*;
 use gtk4::{gio, glib, Orientation};
 use libadwaita as adw;
@@ -176,6 +178,24 @@ fn style_scheme() -> Option<sourceview5::StyleScheme> {
 
 type AfterSave = Box<dyn FnOnce()>;
 
+/// Where a diff tab's two sides come from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct DiffSource {
+    pub pair: Pair,
+    /// Repository top level and the file's path in it.
+    pub top: PathBuf,
+    pub rel: String,
+    /// Index mode for staging blocks (`100644`…); empty if unknown.
+    pub index_mode: String,
+}
+
+/// What a file tab shows: the editor, or a diff of the file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Mode {
+    Edit,
+    Diff(DiffSource),
+}
+
 /// One open file: its tab's state and the editor shown under the tab bar.
 pub(super) struct Doc {
     pub id: DocId,
@@ -193,8 +213,11 @@ pub(super) struct Doc {
     status_title: gtk4::Label,
     status: gtk4::Label,
     retry: gtk4::Button,
-    diff_view: gtk4::TextView,
-    diff_button: gtk4::ToggleButton,
+    /// Opens the file's diff tab (editor tabs of changed files).
+    diff_button: gtk4::Button,
+    mode: Mode,
+    /// The side-by-side view of a diff tab.
+    diff: Option<Rc<DiffView>>,
     save: gtk4::Button,
     reload: gtk4::Button,
     default_app: gtk4::Button,
@@ -237,7 +260,7 @@ fn path_markup(path: &str) -> String {
 }
 
 impl Doc {
-    fn new(app: &AppRc, source: PaneId, path: PathBuf, preview: bool, git: Rc<GitMarks>) -> Rc<Self> {
+    fn new(app: &AppRc, source: PaneId, path: PathBuf, preview: bool, git: Rc<GitMarks>, mode: Mode) -> Rc<Self> {
         let path_label = gtk4::Label::builder()
             .xalign(0.0)
             .hexpand(true)
@@ -255,9 +278,9 @@ impl Doc {
         edit_status.add_css_class("editor-status");
         edit_status.set_widget_name("project-edit-status");
         edit_status.set_visible(false);
-        let diff_button = gtk4::ToggleButton::builder()
+        let diff_button = gtk4::Button::builder()
             .label("Diff")
-            .tooltip_text("Show changes since the last commit")
+            .tooltip_text("Open the changes side by side")
             .focus_on_click(false)
             .valign(gtk4::Align::Center)
             .visible(false)
@@ -304,7 +327,43 @@ impl Doc {
         view.set_top_margin(6);
         view.set_bottom_margin(6);
         view.update_property(&[gtk4::accessible::Property::Label("File contents")]);
-        let text_scroll = gtk4::ScrolledWindow::builder().child(&view).build();
+        let diff = match &mode {
+            Mode::Edit => None,
+            Mode::Diff(src) => {
+                let (colors, opts, hide, layout) = {
+                    let i = app.inner.borrow();
+                    let g = &i.config.git;
+                    let opts = crate::textdiff::Options {
+                        ignore_trim_whitespace: g.ignore_whitespace,
+                        ..Default::default()
+                    };
+                    (i.theme.diff_colors(), opts, g.hide_unchanged, g.diff_layout.clone())
+                };
+                let d = DiffView::new(&view, src.pair, colors, opts);
+                let dir = Path::new(&src.rel)
+                    .parent()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                d.set_title(&path.file_name().unwrap_or_default().to_string_lossy(), &dir);
+                d.set_hide_unchanged(hide);
+                match layout.as_str() {
+                    "side-by-side" => d.set_layout(super::diff_view::Layout::SideBySide),
+                    "inline" => d.set_layout(super::diff_view::Layout::Inline),
+                    _ => d.set_auto_layout(true),
+                }
+                d.stage_file.set_visible(true);
+                if src.pair == Pair::HeadIndex {
+                    d.stage_file.set_icon_name("list-remove-symbolic");
+                    d.stage_file.set_tooltip_text(Some("Unstage file"));
+                }
+                Some(d)
+            }
+        };
+        let text_page: gtk4::Widget = match &diff {
+            Some(d) => d.root.clone().upcast(),
+            None => gtk4::ScrolledWindow::builder().child(&view).build().upcast(),
+        };
+        bar.set_visible(diff.is_none());
 
         // Loading and errors: a small card in the middle ("Unable to load file").
         let status_title = gtk4::Label::new(Some("Unable to load file"));
@@ -324,26 +383,12 @@ impl Doc {
         card.append(&status);
         card.append(&retry);
 
-        let diff_view = gtk4::TextView::builder()
-            .editable(false)
-            .cursor_visible(false)
-            .monospace(true)
-            .left_margin(10)
-            .right_margin(10)
-            .top_margin(8)
-            .bottom_margin(8)
-            .build();
-        diff_view.set_widget_name("file-diff-text");
-        diff_view.add_css_class("file-diff");
-        add_diff_tags(&diff_view.buffer());
-
         let content = gtk4::Stack::new();
         super::motion::crossfade(&content);
         content.set_vexpand(true);
         content.add_named(&gtk4::Box::new(Orientation::Vertical, 0), Some("blank"));
         content.add_named(&card, Some("status"));
-        content.add_named(&text_scroll, Some("text"));
-        content.add_named(&gtk4::ScrolledWindow::builder().child(&diff_view).build(), Some("diff"));
+        content.add_named(&text_page, Some("text"));
         content.set_visible_child_name("blank");
 
         let root = gtk4::Box::new(Orientation::Vertical, 0);
@@ -365,8 +410,9 @@ impl Doc {
             status_title,
             status,
             retry,
-            diff_view,
             diff_button,
+            mode,
+            diff,
             save,
             reload,
             default_app,
@@ -426,11 +472,16 @@ impl Doc {
         }
         {
             let weak = Rc::downgrade(self);
-            self.diff_button.connect_toggled(move |b| {
-                if let Some(doc) = weak.upgrade() {
-                    doc.show_diff(b.is_active());
+            let app_weak = app.weak();
+            self.diff_button.connect_clicked(move |_| {
+                if let (Some(doc), Some(app)) = (weak.upgrade(), app_weak.upgrade()) {
+                    doc.flush_autosave();
+                    open_changes_of(&app, doc.source.get(), &doc.path, false, Open::Pin);
                 }
             });
+        }
+        if let (Some(d), Mode::Diff(src)) = (&self.diff, &self.mode) {
+            self.connect_diff(app, d, src.clone());
         }
         {
             let weak = Rc::downgrade(self);
@@ -512,7 +563,12 @@ impl Doc {
     }
 
     pub fn title(&self) -> String {
-        self.path.file_name().unwrap_or_default().to_string_lossy().into_owned()
+        let name = self.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        match &self.mode {
+            Mode::Edit => name,
+            Mode::Diff(s) if s.pair == Pair::HeadIndex => format!("{name} (Index)"),
+            Mode::Diff(_) => format!("{name} (Working Tree)"),
+        }
     }
 
     fn set_on_change(&self, f: Rc<dyn Fn()>) {
@@ -529,6 +585,10 @@ impl Doc {
     /// Put the cursor in the editor once it is on screen.
     pub fn focus(&self) {
         let target: gtk4::Widget = if self.content.visible_child_name().as_deref() == Some("text") {
+            if let Some(d) = &self.diff {
+                d.grab_focus();
+                return;
+            }
             self.view.clone().upcast()
         } else {
             self.root.clone().upcast()
@@ -558,7 +618,7 @@ impl Doc {
     }
 
     fn editing(&self) -> bool {
-        self.loaded.borrow().is_some() && !self.diff_button.is_active()
+        self.loaded.borrow().is_some() && !matches!(&self.mode, Mode::Diff(s) if s.pair == Pair::HeadIndex)
     }
 
     fn show_status(&self, title: Option<&str>, message: &str, retry: bool) {
@@ -588,13 +648,19 @@ impl Doc {
         self.loaded.borrow_mut().take();
         self.save_error.borrow_mut().take();
         self.view.set_editable(false);
-        self.diff_button.set_active(false);
-        self.diff_view.buffer().set_text("");
     }
 
     /// Read the file and show it, at `location` if given.
     fn load(self: &Rc<Self>, location: Option<(u32, Option<u32>)>, focus: bool) {
         self.reset();
+        if matches!(&self.mode, Mode::Diff(s) if s.pair == Pair::HeadIndex) {
+            self.load_index(focus);
+            return;
+        }
+        if matches!(&self.mode, Mode::Diff(_)) && !self.path.exists() {
+            self.load_deleted(focus);
+            return;
+        }
         self.default_app.set_sensitive(false);
         let request = self.file_request.get();
         {
@@ -629,6 +695,7 @@ impl Doc {
                     doc.loaded.replace(Some(document));
                     doc.watch_file(&path);
                     doc.view.set_editable(true);
+                    doc.load_diff_base();
                     if focus {
                         doc.focus();
                     }
@@ -782,16 +849,15 @@ impl Doc {
     }
 
     pub(super) fn sync_edit_actions(&self) {
-        let diffing = self.diff_button.is_active();
         let loaded = self.loaded.borrow().is_some();
-        let editing = loaded && !diffing;
+        let editing = self.editing();
         let modified = self.buffer.is_modified();
         self.view.set_editable(editing);
         self.diff_button
-            .set_visible(diffing || (self.mark().is_some() && !modified && loaded));
+            .set_visible(self.mode == Mode::Edit && self.mark().is_some() && !modified && loaded);
         self.save.set_visible(editing);
         self.save.set_sensitive(modified && !self.saving.get());
-        self.reload.set_visible(!diffing);
+        self.reload.set_visible(true);
         self.reload.set_sensitive(!self.saving.get());
         let error = self.save_error.borrow();
         let autosave_error = error
@@ -1002,13 +1068,10 @@ impl Doc {
                     buffer.place_cursor(&buffer.iter_at_offset(offset.min(buffer.char_count())));
                     self.view.scroll_mark_onscreen(&buffer.get_insert());
                     self.loaded.replace(Some(document));
-                    if !self.diff_button.is_active() {
-                        self.content.set_visible_child_name("text");
-                    }
+                    self.content.set_visible_child_name("text");
                 }
                 Err(error) => {
                     self.loaded.borrow_mut().take();
-                    self.diff_button.set_active(false);
                     self.set_text("");
                     self.show_status(Some("Unable to load file"), &error.message(), true);
                 }
@@ -1018,39 +1081,191 @@ impl Doc {
         self.changed();
     }
 
-    fn show_diff(self: &Rc<Self>, on: bool) {
-        if !on {
-            let child = if self.loaded.borrow().is_some() { "text" } else { "status" };
-            self.content.set_visible_child_name(child);
-            self.sync_edit_actions();
-            return;
+    /// The diff view of a diff tab.
+    pub(super) fn diff_view(&self) -> Option<Rc<DiffView>> {
+        self.diff.clone()
+    }
+
+    pub(super) fn is_diff(&self) -> bool {
+        self.diff.is_some()
+    }
+
+    /// Wire a diff tab's buttons: stage or unstage the file or one block,
+    /// open the file in an editor tab.
+    fn connect_diff(self: &Rc<Self>, app: &AppRc, d: &Rc<DiffView>, src: DiffSource) {
+        let write = {
+            let app_weak = app.weak();
+            move |job: Box<dyn FnOnce() -> Result<(), scm::GitError> + Send>| {
+                let app_weak = app_weak.clone();
+                glib::spawn_future_local(async move {
+                    let result = gio::spawn_blocking(job).await;
+                    let Some(app) = app_weak.upgrade() else { return };
+                    match result {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => app.toast(&e.message),
+                        Err(_) => app.toast("Git was interrupted."),
+                    }
+                    git_changed(&app);
+                });
+            }
+        };
+        let block = || -> Rc<dyn Fn(String)> {
+            let (top, rel, mode) = (src.top.clone(), src.rel.clone(), src.index_mode.clone());
+            let write = write.clone();
+            Rc::new(move |text: String| {
+                let (top, rel, mode) = (top.clone(), rel.clone(), mode.clone());
+                write(Box::new(move || scm::set_index_text(&top, &rel, &mode, &text)));
+            })
+        };
+        if src.pair == Pair::HeadIndex {
+            d.set_block_actions(None, Some(block()));
+        } else {
+            d.set_block_actions(Some(block()), None);
         }
-        let path = self.path.clone();
-        let untracked = self.mark() == Some(gitfiles::Mark::Untracked);
-        self.flush_autosave();
-        self.show_status(None, "Loading changes…", false);
-        self.sync_edit_actions();
+        {
+            let (top, rel, pair) = (src.top.clone(), src.rel.clone(), src.pair);
+            let write = write.clone();
+            let weak = Rc::downgrade(self);
+            d.stage_file.connect_clicked(move |_| {
+                if let Some(doc) = weak.upgrade() {
+                    doc.flush_autosave();
+                }
+                let (top, rel) = (top.clone(), rel.clone());
+                write(Box::new(move || {
+                    if pair == Pair::HeadIndex {
+                        let repo = scm::status(&top)?;
+                        scm::unstage(&repo, &[&rel])
+                    } else {
+                        scm::stage(&top, &[&rel])
+                    }
+                }));
+            });
+        }
+        {
+            let weak = Rc::downgrade(self);
+            let app_weak = app.weak();
+            d.open_file.connect_clicked(move |_| {
+                if let (Some(doc), Some(app)) = (weak.upgrade(), app_weak.upgrade()) {
+                    open(
+                        &app,
+                        doc.source.get(),
+                        FileTarget {
+                            path: doc.path.clone(),
+                            location: None,
+                        },
+                        Open::Pin,
+                        true,
+                    );
+                }
+            });
+        }
+    }
+
+    /// Fetch the left side of a working-tree diff tab (the index, or
+    /// nothing for a new file).
+    fn load_diff_base(self: &Rc<Self>) {
+        let (Some(d), Mode::Diff(src)) = (self.diff.clone(), self.mode.clone()) else {
+            return;
+        };
         let request = self.file_request.get();
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
-            let result = gio::spawn_blocking(move || gitfiles::diff(&path, untracked, MAX_PREVIEW_BYTES as usize))
-                .await
-                .unwrap_or_else(|_| Err("Diff was interrupted.".into()));
-            let Some(doc) = weak
-                .upgrade()
-                .filter(|d| d.file_request.get() == request && d.diff_button.is_active())
-            else {
+            let result = gio::spawn_blocking(move || match src.pair {
+                Pair::NewFile => Ok(None),
+                _ => scm::show(&src.top, &src.rel, scm::Rev::Index),
+            })
+            .await;
+            if weak.upgrade().is_none_or(|doc| doc.file_request.get() != request) {
+                return;
+            }
+            match result {
+                Ok(Ok(text)) => d.set_base(text),
+                Ok(Err(e)) => d.show_message(&e.message, None),
+                Err(_) => d.show_message("Git was interrupted.", None),
+            }
+        });
+    }
+
+    /// A staged-changes tab: the index on the right, HEAD on the left, both
+    /// read-only.
+    fn load_index(self: &Rc<Self>, focus: bool) {
+        let (Some(d), Mode::Diff(src)) = (self.diff.clone(), self.mode.clone()) else {
+            return;
+        };
+        let request = self.file_request.get();
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let result = gio::spawn_blocking(move || {
+                Ok::<_, scm::GitError>((
+                    scm::show(&src.top, &src.rel, scm::Rev::Index)?,
+                    scm::show(&src.top, &src.rel, scm::Rev::Head)?,
+                ))
+            })
+            .await;
+            let Some(doc) = weak.upgrade().filter(|d| d.file_request.get() == request) else {
                 return;
             };
             match result {
-                Ok(diff) if diff.trim().is_empty() => doc.show_status(None, "No changes since the last commit.", false),
-                Ok(diff) => {
-                    fill_diff(&doc.diff_view.buffer(), &diff);
-                    doc.content.set_visible_child_name("diff");
+                Ok(Ok((index, head))) => {
+                    doc.set_text(&index.unwrap_or_default());
+                    doc.view.set_editable(false);
+                    doc.content.set_visible_child_name("text");
+                    d.set_base(head);
+                    if focus {
+                        doc.focus();
+                    }
                 }
-                Err(message) => doc.show_status(None, &message, false),
+                Ok(Err(e)) => doc.show_status(Some("Unable to show changes"), &e.message, true),
+                Err(_) => doc.show_status(Some("Unable to show changes"), "Git was interrupted.", true),
             }
+            doc.sync_edit_actions();
+            doc.changed();
         });
+    }
+
+    /// A file deleted from the working tree: its staged text on the left,
+    /// nothing (read-only) on the right.
+    fn load_deleted(self: &Rc<Self>, focus: bool) {
+        let (Some(d), Mode::Diff(src)) = (self.diff.clone(), self.mode.clone()) else {
+            return;
+        };
+        let request = self.file_request.get();
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let result = gio::spawn_blocking(move || match scm::show(&src.top, &src.rel, scm::Rev::Index)? {
+                Some(text) => Ok(Some(text)),
+                None => scm::show(&src.top, &src.rel, scm::Rev::Head),
+            })
+            .await;
+            let Some(doc) = weak.upgrade().filter(|d| d.file_request.get() == request) else {
+                return;
+            };
+            match result {
+                Ok(Ok(base)) => {
+                    doc.set_text("");
+                    doc.view.set_editable(false);
+                    doc.content.set_visible_child_name("text");
+                    d.set_base(base);
+                    if focus {
+                        doc.focus();
+                    }
+                }
+                Ok(Err(e)) => doc.show_status(Some("Unable to show changes"), &e.message, true),
+                Err(_) => doc.show_status(Some("Unable to show changes"), "Git was interrupted.", true),
+            }
+            doc.sync_edit_actions();
+            doc.changed();
+        });
+    }
+
+    /// The index changed (staged, unstaged, committed): fetch the left side again.
+    pub(super) fn refresh_diff_base(self: &Rc<Self>) {
+        match &self.mode {
+            Mode::Diff(s) if s.pair == Pair::HeadIndex => self.load(None, false),
+            Mode::Diff(_) if !self.path.exists() => self.load(None, false),
+            Mode::Diff(_) if self.loaded.borrow().is_some() => self.load_diff_base(),
+            _ => {}
+        }
     }
 
     /// Stop timers and watches before the tab goes away.
@@ -1072,7 +1287,7 @@ impl Drop for Doc {
 
 /// Full-width line backgrounds for added and removed lines, a dim hunk
 /// header. Tints work on light and dark themes alike.
-fn add_diff_tags(buffer: &gtk4::TextBuffer) {
+pub(super) fn add_diff_tags(buffer: &gtk4::TextBuffer) {
     let tags = buffer.tag_table();
     let rgba = |r: f32, g: f32, b: f32, a: f32| gtk4::gdk::RGBA::new(r, g, b, a);
     tags.add(
@@ -1097,7 +1312,7 @@ fn add_diff_tags(buffer: &gtk4::TextBuffer) {
 }
 
 /// Show a unified diff without its file headers, tagging each line.
-fn fill_diff(buffer: &gtk4::TextBuffer, diff: &str) {
+pub(super) fn fill_diff(buffer: &gtk4::TextBuffer, diff: &str) {
     buffer.set_text("");
     let mut end = buffer.end_iter();
     for (kind, line) in gitfiles::classify(diff) {
@@ -1154,12 +1369,17 @@ impl Docs {
         self.shown.set(None);
     }
 
-    fn find(&self, path: &Path) -> Option<Rc<Doc>> {
+    /// The editor tab (`pair` None) or diff tab of `path`.
+    fn find(&self, path: &Path, pair: Option<Pair>) -> Option<Rc<Doc>> {
         let canonical = path.canonicalize().ok();
+        let kind = |d: &Doc| match &d.mode {
+            Mode::Edit => None,
+            Mode::Diff(s) => Some(s.pair),
+        };
         self.list
             .borrow()
             .iter()
-            .find(|d| d.path == path || (canonical.is_some() && d.path.canonicalize().ok() == canonical))
+            .find(|d| kind(d) == pair && (d.path == path || (canonical.is_some() && d.path.canonicalize().ok() == canonical)))
             .cloned()
     }
 
@@ -1200,7 +1420,7 @@ pub(super) fn open(app: &AppRc, pane: PaneId, target: FileTarget, how: Open, foc
         return;
     };
     let Some((panel, docs)) = docs_of(app, wid) else { return };
-    if let Some(doc) = docs.find(&target.path) {
+    if let Some(doc) = docs.find(&target.path, None) {
         if how == Open::Pin {
             doc.pin();
         }
@@ -1210,7 +1430,16 @@ pub(super) fn open(app: &AppRc, pane: PaneId, target: FileTarget, how: Open, foc
         show(app, wid, doc.id, focus);
         return;
     }
-    let doc = Doc::new(app, pane, target.path.clone(), how == Open::Preview, panel.git.clone());
+    let doc = Doc::new(app, pane, target.path.clone(), how == Open::Preview, panel.git.clone(), Mode::Edit);
+    add_doc(app, wid, &docs, doc.clone(), how);
+    doc.load(target.location, focus);
+    app.rebuild_workspace(wid);
+    show(app, wid, doc.id, focus);
+}
+
+/// Put a new tab in the list: in place of the preview tab when `how` is
+/// Preview, else at the end.
+fn add_doc(app: &AppRc, _wid: WorkspaceId, docs: &Docs, doc: Rc<Doc>, how: Open) {
     {
         let w = app.weak();
         doc.set_on_change(Rc::new(move || {
@@ -1235,9 +1464,131 @@ pub(super) fn open(app: &AppRc, pane: PaneId, target: FileTarget, how: Open, foc
     if let Some(old) = replaced {
         old.dispose();
     }
-    doc.load(target.location, focus);
+}
+
+/// Open the diff tab of a Source Control entry (`top` is its repository).
+/// Conflicted files open in an editor tab.
+pub(super) fn open_diff(app: &AppRc, wid: WorkspaceId, entry: &scm::Entry, top: &Path, how: Open, focus: bool) {
+    let Some(pane) = app.inner.borrow().state.workspace(wid).map(|w| w.focused()) else {
+        return;
+    };
+    let pair = match (entry.group, entry.mark) {
+        (scm::Group::Merge, _) => {
+            open(
+                app,
+                pane,
+                FileTarget {
+                    path: entry.path.clone(),
+                    location: None,
+                },
+                how,
+                focus,
+            );
+            return;
+        }
+        (scm::Group::Staged, _) => Pair::HeadIndex,
+        (scm::Group::Changes, gitfiles::Mark::Untracked) => Pair::NewFile,
+        (scm::Group::Changes, _) => Pair::IndexWorking,
+    };
+    let Some((panel, docs)) = docs_of(app, wid) else { return };
+    if let Some(doc) = docs.find(&entry.path, Some(pair)) {
+        if how == Open::Pin {
+            doc.pin();
+        }
+        show(app, wid, doc.id, focus);
+        return;
+    }
+    let src = DiffSource {
+        pair,
+        top: top.to_path_buf(),
+        rel: entry.rel.clone(),
+        index_mode: entry.mode.clone(),
+    };
+    let doc = Doc::new(
+        app,
+        pane,
+        entry.path.clone(),
+        how == Open::Preview,
+        panel.git.clone(),
+        Mode::Diff(src),
+    );
+    add_doc(app, wid, &docs, doc.clone(), how);
+    doc.load(None, focus);
     app.rebuild_workspace(wid);
     show(app, wid, doc.id, focus);
+}
+
+/// Open the changes of `path` (staged or not) in a diff tab of the
+/// workspace holding `pane`. Looks the file up with `git status` first.
+pub(super) fn open_changes_of(app: &AppRc, pane: PaneId, path: &Path, staged: bool, how: Open) {
+    let Some(wid) = app.inner.borrow().state.workspace_of(pane) else {
+        return;
+    };
+    let dir = path.parent().unwrap_or(path).to_path_buf();
+    let want = path.to_path_buf();
+    let app_weak = app.weak();
+    glib::spawn_future_local(async move {
+        let result = gio::spawn_blocking(move || scm::status(&dir)).await;
+        let Some(app) = app_weak.upgrade() else { return };
+        match result {
+            Ok(Ok(repo)) => match pick_entry(&repo, &want, staged) {
+                Some(entry) => open_diff(&app, wid, &entry, &repo.top, how, true),
+                None => app.toast("This file has no changes."),
+            },
+            Ok(Err(e)) => app.toast(&e.message),
+            Err(_) => app.toast("Git was interrupted."),
+        }
+    });
+}
+
+/// The entry of `path` in `repo`: staged or not as asked, else whichever exists.
+pub(super) fn pick_entry(repo: &scm::Repo, path: &Path, staged: bool) -> Option<scm::Entry> {
+    let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let mine: Vec<&scm::Entry> = repo
+        .entries
+        .iter()
+        .filter(|e| e.path == path || e.path.canonicalize().ok().as_deref() == Some(canonical.as_path()))
+        .collect();
+    let want = if staged { scm::Group::Staged } else { scm::Group::Changes };
+    mine.iter()
+        .find(|e| e.group == want)
+        .or_else(|| mine.iter().find(|e| e.group == scm::Group::Merge))
+        .or_else(|| mine.first())
+        .map(|e| (*e).clone())
+}
+
+/// Theme or `[git]` settings changed: restyle open diff tabs.
+pub(super) fn apply_diff_settings(app: &AppRc) {
+    let (colors, git) = {
+        let i = app.inner.borrow();
+        (i.theme.diff_colors(), i.config.git.clone())
+    };
+    let panels: Vec<_> = app.file_panels.borrow().values().cloned().collect();
+    for p in &panels {
+        p.scm.set_tree(git.default_view == "tree");
+    }
+    for d in panels.iter().flat_map(|p| p.docs.all()).filter_map(|d| d.diff_view()) {
+        d.set_colors(colors);
+        d.set_hide_unchanged(git.hide_unchanged);
+        d.set_ignore_whitespace(git.ignore_whitespace);
+        match git.diff_layout.as_str() {
+            "side-by-side" => d.set_layout(super::diff_view::Layout::SideBySide),
+            "inline" => d.set_layout(super::diff_view::Layout::Inline),
+            _ => d.set_auto_layout(true),
+        }
+    }
+}
+
+/// Git state changed (a stage, commit, checkout…): refresh every diff tab's
+/// left side and the explorer letters.
+pub(super) fn git_changed(app: &AppRc) {
+    let panels: Vec<_> = app.file_panels.borrow().values().cloned().collect();
+    for panel in panels {
+        for doc in panel.docs.all() {
+            doc.refresh_diff_base();
+        }
+        panel.git_changed();
+    }
 }
 
 /// Show file tab `id` of workspace `wid` (switching workspace if needed).

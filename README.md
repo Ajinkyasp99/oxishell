@@ -50,9 +50,12 @@ which agent is active and, when supported by its hooks, whether it is running, w
   or with Ctrl+Shift+P (⌘⇧P on macOS).
   On restart, OxiShell restores layouts and directories. Previous output is optional, and you can
   explicitly resume agent sessions that reported an ID. See [session setup](docs/AGENTS.md#session-resume).
-- **Agent awareness.** See recognized agents in the sidebar. Supported hooks add state updates, pane
-  highlights, workspace badges, and desktop notifications. Codex and Claude Code can also show local
-  usage limits. See [supported agents](#supported-ai-coding-agents).
+- **Source Control and side-by-side diffs.** Stage, discard, commit, pull and push from the right panel, and
+  review every change in a VS Code-style split diff that lines both sides up, marks the changed words, folds
+  unchanged lines and stays editable. See [Source Control and diffs](#source-control-and-diffs).
+- **Agent awareness.** See recognized agents in the sidebar. Supported hooks add a status strip above
+  the terminal, pane highlights, workspace badges, and desktop notifications. Claude Code and Codex
+  show live tool steps in the pane and sidebar, plus local usage limits. See [supported agents](#supported-ai-coding-agents).
 - **Terminal workflow.** Search command history and scrollback, accept inline suggestions, inspect command
   blocks with exit status and duration, open web links, and [open files in editor tabs](#project-explorer-and-editor-tabs) with syntax highlighting.
   Context chips show the active directory, Git branch, and Python environment when available.
@@ -64,8 +67,8 @@ which agent is active and, when supported by its hooks, whether it is running, w
   lists slide open, and new rows fade in (120–160 ms) instead of jumping. A pane that takes focus flashes
   its border once. All motion follows GNOME's "Reduce animation" on Linux and "Reduce motion" on macOS.
   The command palette searches actions, workspaces, themes, and custom commands.
-- **Local developer tools.** Start a Compose stack from the [launcher](#docker-compose-launcher), inspect
-  listening ports and CPU and memory usage in the status bar, or drive the running app with the `oxi` CLI.
+- **Local developer tools.** Start a Compose stack from the [launcher](#docker-compose-launcher), see CPU
+  and memory usage in the status bar, or inspect listening ports with `oxi --json pane list`.
 
 ## Quick start
 
@@ -188,14 +191,43 @@ workspace on API tests and another on a Codex task, then jump back when Codex as
   **U** untracked, **D** deleted, **R** renamed. A dot marks folders with changes inside. Letters refresh when the
   explorer opens or refreshes, after a save, when an agent finishes its turn, and when the window comes back to the
   front. Git never runs in the background.
-- **Diff** in the header of a changed file shows its changes since the last commit, with added and removed lines
-  highlighted. Select it again to return to the editor.
+- **Diff** in the header of a changed file opens its changes in a side-by-side diff tab (see
+  [Source Control and diffs](#source-control-and-diffs)); the editor tab stays open.
 - The editor supports UTF-8 files up to 1 MiB. Autosave writes after one second of inactivity or when
   you leave the editor. Choose **Settings → Editor** to change the delay or turn autosave off.
   **Save**, Ctrl+S on Linux, and Cmd+S on macOS still save immediately and say "Saved" with the file name.
 - When another program changes the file, a clean editor refreshes. An editor with a draft pauses
   autosave and keeps your edits. **Reload from Disk** reads the latest version after confirming any discard.
 - For binaries, images, and larger files, use **Open with Default App** in the path bar.
+
+### Source Control and diffs
+
+- The right panel has two pages: **Explorer** and **Source Control**. The Source Control button shows how many
+  files changed. Open it with Ctrl+Shift+G on Linux or ⇧⌘G on macOS; the cursor lands in the message box.
+- The page shows the branch, its upstream and how far ahead or behind it is (the button pulls, then pushes), a
+  commit message box and a **Commit** button. Ctrl+Enter on Linux and ⌘Enter on macOS commit from the box.
+  The arrow beside **Commit** offers **Commit (Amend)**, **Commit & Push** and **Commit & Sync**; **⋯** has Pull,
+  Push, Fetch, Stash, Pop Stash and Undo Last Commit. With nothing staged, **Commit** asks whether to stage
+  everything first (**Settings → Source Control → Smart commit**: Ask, Always or Never).
+- Changed files are listed in **Merge Changes**, **Staged Changes** and **Changes**, each with its icon, folder
+  and Git letter. Hover a row to open the file, discard its changes or stage (+) and unstage (−) it; a group's
+  header stages, unstages or discards all of it. Space stages, Delete discards and Enter opens; right-click for
+  more. Discarding asks first; untracked files go to the Trash. The list follows commits, checkouts and stages
+  made in a terminal too.
+- A click on a file opens a **diff tab** ("file (Working Tree)", a preview until you keep it): the staged version
+  on the left and the file on disk on the right, side by side. Rows that one side lacks are hatched so unchanged
+  lines stay level, changed words are marked inside changed lines, and long runs of unchanged lines fold into a
+  "hidden lines" bar (**Show 20 more**, **Show all**). A strip on the right edge shows every change; click it to
+  jump. F7 and Shift+F7 (both platforms) or the arrows move between changes. The right side is the real file:
+  edit it, save with Ctrl+S or ⌘S, and the diff updates as you type. Hover a change for **Revert block** and
+  **Stage block**. Files under **Staged Changes** open as "file (Index)", the last commit against the staged
+  version, read-only, with **Unstage block**.
+- **Side by side** or **Inline** switch the layout; narrower than 800 px the tab switches to inline by itself.
+  Colours follow the theme's green and red. **Settings → Source Control** sets the layout, folding, whitespace
+  handling and the list or tree view.
+- Git runs only when something may have changed (the page opens, a file is saved, an agent finishes, the window
+  comes back to the front, Git's index or branches change on disk), never on a timer. A push that needs a password
+  offers **Run in terminal**, which opens a tab running the same command.
 
 ### Docker Compose launcher
 
@@ -282,9 +314,14 @@ The CLI also supports splitting and focusing panes, reading recent output, and p
 | Notifications panel | Ctrl+Shift+I | ⇧⌘I |
 | Jump to latest unread | Ctrl+Shift+U | ⇧⌘U |
 | Settings | Ctrl+, | ⌘, |
+| Show Source Control | Ctrl+Shift+G | ⇧⌘G |
+| Commit (in the message box) | Ctrl+Enter | ⌘Enter |
+| Next / previous change (diff tab) | F7 / Shift+F7 | F7 / Shift+F7 |
 
 **New tab** opens a terminal straight away on both platforms; the **+** button opens the launcher instead.
 **Open folder as workspace** has no Linux default because Ctrl+Shift+O is Split down.
+On macOS, Source Control uses ⇧⌘G (not VS Code's ⌃⇧G) so Ctrl keys stay with the shell. F7 only moves
+between changes while a diff tab is shown; otherwise it reaches the terminal program.
 
 See **Settings → Shortcuts** for the full list of remappable actions and your current bindings.
 [Complete Linux and macOS defaults](src/config.rs) · [Shortcut configuration](docs/CONFIGURATION.md)

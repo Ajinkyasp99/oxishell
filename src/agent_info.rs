@@ -4,6 +4,58 @@
 use crate::agents::AgentState;
 use std::time::Duration;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TurnStatus {
+    Ready,
+    Running,
+    Waiting,
+    Done,
+}
+
+impl TurnStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ready => "Ready",
+            Self::Running => "Working",
+            Self::Waiting => "Needs approval",
+            Self::Done => "Done",
+        }
+    }
+
+    pub fn strip_text(self, step: Option<&str>, message: Option<&str>, summary: Option<&str>) -> String {
+        match (self, step, message, summary) {
+            (Self::Running, Some(step), _, _) => step.to_string(),
+            (Self::Waiting, Some(step), _, _) => format!("{} · {step}", self.label()),
+            (Self::Waiting, None, Some(message), _) => one_line(message).unwrap_or_else(|| self.label().into()),
+            (Self::Done, _, _, Some(summary)) => format!("Done · {summary}"),
+            _ => self.label().to_string(),
+        }
+    }
+
+    pub fn sidebar_text(self, step: Option<&str>, took: Option<Duration>) -> Option<String> {
+        match self {
+            Self::Running => step.map(str::to_owned),
+            Self::Waiting => Some(step.map_or_else(|| "Waiting for you".into(), |step| format!("Waiting: {step}"))),
+            Self::Done => took.map(|took| format!("Done in {}", turn_duration(took))),
+            Self::Ready => None,
+        }
+    }
+}
+
+pub fn turn_clock(elapsed: Duration) -> String {
+    let total = elapsed.as_secs();
+    format!("{}:{:02}", total / 60, total % 60)
+}
+
+pub fn turn_duration(elapsed: Duration) -> String {
+    let total = elapsed.as_secs();
+    if total < 60 {
+        format!("{total}s")
+    } else {
+        format!("{}m {}s", total / 60, total % 60)
+    }
+}
+
 /// Longest summary or prompt line we keep.
 pub const MAX_SUMMARY: usize = 120;
 
@@ -139,6 +191,36 @@ pub fn summary(title: Option<&str>, prompt: Option<&str>, state: Option<AgentSta
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn turn_clock_and_status_text() {
+        let took = Duration::from_secs(134);
+        assert_eq!(turn_clock(Duration::ZERO), "0:00");
+        assert_eq!(turn_clock(took), "2:14");
+        assert_eq!(turn_duration(took), "2m 14s");
+        assert_eq!(turn_duration(Duration::from_secs(5)), "5s");
+        assert_eq!(TurnStatus::Ready.strip_text(None, None, None), "Ready");
+        assert_eq!(TurnStatus::Ready.sidebar_text(None, None), None);
+        assert_eq!(TurnStatus::Running.strip_text(None, None, None), "Working");
+        assert_eq!(TurnStatus::Running.sidebar_text(None, None), None);
+        let step = Some("Running cargo test");
+        assert_eq!(TurnStatus::Running.strip_text(step, None, None), "Running cargo test");
+        assert_eq!(
+            TurnStatus::Waiting.strip_text(step, None, None),
+            "Needs approval · Running cargo test"
+        );
+        assert_eq!(
+            TurnStatus::Waiting.strip_text(None, Some("Choose a color\nDetails"), None),
+            "Choose a color"
+        );
+        assert_eq!(
+            TurnStatus::Waiting.sidebar_text(step, None).as_deref(),
+            Some("Waiting: Running cargo test")
+        );
+        assert_eq!(TurnStatus::Waiting.sidebar_text(None, None).as_deref(), Some("Waiting for you"));
+        assert_eq!(TurnStatus::Done.strip_text(step, None, Some("Fix tests")), "Done · Fix tests");
+        assert_eq!(TurnStatus::Done.sidebar_text(step, Some(took)).as_deref(), Some("Done in 2m 14s"));
+    }
 
     #[test]
     fn title_qualification() {

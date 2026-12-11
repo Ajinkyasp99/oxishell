@@ -20,6 +20,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
+mod steps;
+pub use steps::{sanitize_step, tool_step};
+
 pub const MARKER: &str = "oxishell-hook";
 const CLAUDE_USAGE_MARKER: &str = " # oxishell-hook statusLine=";
 
@@ -198,6 +201,11 @@ pub fn install_nested(settings: &mut Value, agent: &str, cli: &str) -> Result<()
             group["matcher"] = json!(matcher);
         }
         groups.push(group);
+        if *event == "PreToolUse" && matches!(agent, "claude" | "codex") {
+            groups.push(json!({"hooks": [{
+                "type": "command", "command": hook_command(cli, agent, "running"), "timeout": 2
+            }]}));
+        }
     }
     if agent == "claude" {
         install_claude_usage(settings, cli)?;
@@ -490,6 +498,8 @@ pub struct HookInfo {
     pub prompt: Option<String>,
     /// Model id or display name, when the agent reports one.
     pub model: Option<String>,
+    /// A short, display-only tool description. Never used as a notification message.
+    pub step: Option<String>,
     pub event: Option<HookEvent>,
     pub turn: Option<String>,
     pub tool_use: Option<String>,
@@ -503,6 +513,7 @@ pub enum HookEvent {
     Start,
     Prompt,
     ModelRequest,
+    ToolStart,
     ToolResult,
     Input,
     /// A hook ran before the agent displayed a permission or question prompt.
@@ -553,6 +564,7 @@ impl HookEvent {
             ("codex", "PermissionRequest") => Self::ProvisionalInput,
             ("codex", "PreToolUse") if field("tool_name") == Some("request_user_input") => Self::ProvisionalInput,
             ("claude", "PreToolUse") if field("tool_name") == Some("AskUserQuestion") => Self::ProvisionalInput,
+            (_, "PreToolUse") if field("tool_name").is_some_and(|name| !name.is_empty()) => Self::ToolStart,
             ("claude", "Notification")
                 if matches!(
                     field("notification_type"),
@@ -572,7 +584,7 @@ impl HookEvent {
     pub fn state(self) -> AgentState {
         match self {
             Self::Start | Self::Complete => AgentState::Idle,
-            Self::Prompt | Self::ModelRequest | Self::ToolResult => AgentState::Running,
+            Self::Prompt | Self::ModelRequest | Self::ToolStart | Self::ToolResult => AgentState::Running,
             Self::Input | Self::ProvisionalInput | Self::AutoReview => AgentState::Waiting,
             Self::Interrupt | Self::End => AgentState::Ended,
         }
@@ -623,6 +635,15 @@ pub fn codex_uses_auto_review(hook: &Value, root: &Path) -> bool {
 
 /// Extract session id, message, prompt and model from a hook's stdin payload.
 pub fn parse_hook_payload(agent: &str, v: &Value) -> HookInfo {
+    let event = HookEvent::from_payload(agent, v);
+    let tool_start = event == Some(HookEvent::ToolStart);
+    // A command approval's free-form description can repeat the command or
+    // its arguments. The approval alert can use its generic title instead.
+    let command_approval = agent == "codex"
+        && event == Some(HookEvent::ProvisionalInput)
+        && v.get("hook_event_name").or_else(|| v.get("hookEventName")).and_then(Value::as_str) == Some("PermissionRequest")
+        && steps::command_input(&v["tool_input"]).is_some();
+    let omit_message = tool_start || command_approval;
     let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
     let session = s("session_id")
         .or_else(|| s("sessionId"))
@@ -634,13 +655,14 @@ pub fn parse_hook_payload(agent: &str, v: &Value) -> HookInfo {
             .and_then(Value::as_str)
             .map(str::to_string)
     };
-    let message = match agent {
-        "codex" | "claude" => s("last_assistant_message")
+    let message = match (agent, omit_message) {
+        (_, true) => None,
+        ("codex" | "claude", false) => s("last_assistant_message")
             .or_else(|| s("last-assistant-message"))
             .or_else(|| s("message"))
             .or_else(|| v.pointer("/tool_input/description").and_then(Value::as_str).map(str::to_string))
             .or_else(question),
-        "agy" => question().or_else(|| s("error").filter(|e| !e.is_empty())).or_else(|| s("message")),
+        ("agy", false) => question().or_else(|| s("error").filter(|e| !e.is_empty())).or_else(|| s("message")),
         _ => s("message"),
     };
     let model = s("model")
@@ -650,10 +672,18 @@ pub fn parse_hook_payload(agent: &str, v: &Value) -> HookInfo {
     HookInfo {
         session,
         message,
-        prompt: s("prompt").or_else(|| s("lastUserInput")),
+        prompt: if omit_message {
+            None
+        } else {
+            s("prompt").or_else(|| s("lastUserInput"))
+        },
         model,
-        event: HookEvent::from_payload(agent, v),
-        turn: s("turn_id").or_else(|| s("turn-id")).or_else(|| s("executionId")),
+        step: if tool_start { tool_step(agent, v) } else { None },
+        event,
+        turn: s("turn_id")
+            .or_else(|| s("turn-id"))
+            .or_else(|| s("prompt_id"))
+            .or_else(|| s("executionId")),
         tool_use: s("tool_use_id").or_else(|| v.pointer("/toolCall/id").and_then(Value::as_str).map(str::to_string)),
     }
 }
@@ -707,6 +737,16 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("--state waiting"));
+        let pre_tool = v["hooks"]["PreToolUse"].as_array().unwrap();
+        assert_eq!(pre_tool.len(), 2);
+        assert_eq!(pre_tool[0]["matcher"], "^AskUserQuestion$");
+        assert_eq!(pre_tool[0]["hooks"][0]["timeout"], 10);
+        assert!(pre_tool[1].get("matcher").is_none());
+        assert_eq!(pre_tool[1]["hooks"][0]["timeout"], 2);
+        assert_eq!(
+            pre_tool[1]["hooks"][0]["command"],
+            hook_command("/usr/bin/oxi", "claude", "running")
+        );
         uninstall_nested(&mut v);
         assert_eq!(
             v,
@@ -762,13 +802,26 @@ timeout = 20
         let hooks = &doc["hooks"];
         assert_eq!(hooks["Stop"].as_array().unwrap().len(), 2);
         for (event, state) in nested_events("codex") {
-            let group = hooks[event].as_array().unwrap().last().unwrap();
+            let groups = hooks[event].as_array().unwrap();
+            let group = if *event == "PreToolUse" {
+                &groups[0]
+            } else {
+                groups.last().unwrap()
+            };
             let command = group["hooks"][0]["command"].as_str().unwrap();
             assert_eq!(command, hook_command("/my dir/it's/oxi", "codex", state));
             let timeout = group["hooks"][0]["timeout"].as_integer().unwrap();
             assert_eq!(timeout, if matches!(*event, "SessionEnd" | "Interrupt") { 3 } else { 10 });
         }
         assert_eq!(hooks["PreToolUse"][0]["matcher"].as_str(), Some("^request_user_input$"));
+        let pre_tool = hooks["PreToolUse"].as_array().unwrap();
+        assert_eq!(pre_tool.len(), 2);
+        assert!(pre_tool[1].get("matcher").is_none());
+        assert_eq!(pre_tool[1]["hooks"][0]["timeout"].as_integer(), Some(2));
+        assert_eq!(
+            pre_tool[1]["hooks"][0]["command"].as_str(),
+            Some(hook_command("/my dir/it's/oxi", "codex", "running").as_str())
+        );
         let again = install_codex(&t, "/my dir/it's/oxi").unwrap();
         assert_eq!(again, t);
         let removed = uninstall_codex(&t).unwrap();
@@ -779,6 +832,34 @@ timeout = 20
         assert!(install_codex("hooks = false", "oxi").is_err());
         assert!(install_codex("[hooks]\nStop = false", "oxi").is_err());
         assert!(install_codex("{broken", "oxi").is_err());
+    }
+
+    #[test]
+    fn pre_tool_events_distinguish_steps_from_questions() {
+        for (agent, question_tool, turn_key) in [
+            ("claude", "AskUserQuestion", "prompt_id"),
+            ("codex", "request_user_input", "turn_id"),
+        ] {
+            let mut payload = json!({
+                "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_use_id": "call-1",
+                "tool_input": {"command": "cargo test --test private-fixture", "description": "private-fixture"}
+            });
+            payload[turn_key] = json!("turn-1");
+            let hook = parse_hook_payload(agent, &payload);
+            assert_eq!(hook.turn.as_deref(), Some("turn-1"));
+            assert_eq!(hook.event, Some(HookEvent::ToolStart));
+            assert_eq!(hook.step.as_deref(), Some("Running cargo test"));
+            assert_eq!(hook.message, None);
+            assert!(!hook.event.unwrap().notifies());
+            assert_eq!(hook.event.unwrap().state(), AgentState::Running);
+
+            payload["tool_name"] = json!(question_tool);
+            let hook = parse_hook_payload(agent, &payload);
+            assert_eq!(hook.event, Some(HookEvent::ProvisionalInput));
+            assert_eq!(hook.step, None);
+            payload["hook_event_name"] = json!("PostToolUse");
+            assert_eq!(parse_hook_payload(agent, &payload).step, None);
+        }
     }
 
     #[test]
@@ -826,6 +907,32 @@ timeout = 20
             parse_hook_payload("codex", &json!({"tool_input": {"command": "private command"}})),
             HookInfo::default()
         );
+    }
+
+    #[test]
+    fn codex_command_approvals_do_not_carry_free_form_command_text() {
+        for input in [
+            json!({"command": "printf fixture-secret", "description": "Run printf fixture-secret?"}),
+            json!({"command": null, "cmd": ["printf", "fixture-secret"], "description": "Print fixture-secret?"}),
+        ] {
+            let hook = parse_hook_payload(
+                "codex",
+                &json!({"hook_event_name": "PermissionRequest", "tool_name": "Bash", "tool_input": input}),
+            );
+            assert_eq!(hook.event, Some(HookEvent::ProvisionalInput));
+            assert_eq!(hook.message, None);
+        }
+        let hook = parse_hook_payload(
+            "codex",
+            &json!({
+                "hook_event_name": "PermissionRequest", "tool_name": "Bash",
+                "message": "fixture-secret", "prompt": "fixture-secret",
+                "tool_input": {"command": "printf fixture-secret"}
+            }),
+        );
+        assert_eq!(hook.message, None);
+        assert_eq!(hook.prompt, None);
+        assert_eq!(hook.step, None);
     }
 
     #[test]

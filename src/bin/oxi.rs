@@ -387,6 +387,14 @@ fn main() -> ExitCode {
             let mut hook = agents::HookInfo::default();
             if let Some(v) = &payload_v {
                 hook = agents::parse_hook_payload(&agent, v);
+                // The all-tools hook also matches questions. Let the existing
+                // input-only hook own that transition and its grace period.
+                if state.as_deref() == Some("running")
+                    && hook.event == Some(agents::HookEvent::ProvisionalInput)
+                    && v["hook_event_name"] == "PreToolUse"
+                {
+                    return ExitCode::SUCCESS;
+                }
                 if codex_json {
                     hook.event = Some(agents::HookEvent::Complete);
                 } else if matches!(agent.as_str(), "codex" | "claude" | "agy")
@@ -412,14 +420,17 @@ fn main() -> ExitCode {
                 (None, Some(state)) => json!(state),
                 _ => return ExitCode::SUCCESS,
             };
-            let r = call(
-                "agent.event",
-                json!({"pane": pane, "agent": agent, "state": state, "message": message, "session": session,
-                       "prompt": hook.prompt.map(|p| p.chars().take(2000).collect::<String>()),
-                       "model": hook.model.map(|m| m.chars().take(64).collect::<String>()),
-                       "hook_event": hook.event, "turn": hook.turn, "tool_use": hook.tool_use}),
-            );
-            if let Err(e) = r {
+            let tool_start = hook.event == Some(agents::HookEvent::ToolStart);
+            let params = json!({"pane": pane, "agent": agent, "state": state,
+                "message": message.filter(|_| !tool_start), "session": session,
+                "prompt": hook.prompt.map(|p| p.chars().take(2000).collect::<String>()),
+                "model": hook.model.map(|m| m.chars().take(64).collect::<String>()),
+                "step": hook.step, "hook_event": hook.event, "turn": hook.turn, "tool_use": hook.tool_use});
+            if tool_start {
+                // PreToolUse is synchronous. A busy app may miss a cosmetic
+                // update, but must never hold up the tool or answer its prompt.
+                let _ = ipc::call_at_with_timeout(&socket, "agent.event", params, std::time::Duration::from_millis(250));
+            } else if let Err(e) = call("agent.event", params) {
                 if std::env::var_os("OXISHELL_DEBUG").is_some() {
                     eprintln!("oxi agent-event: {e}");
                 }

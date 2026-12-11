@@ -2,6 +2,7 @@
 //! a search bar, and process lifecycle helpers.
 
 use super::{App, AppRc};
+use crate::agent_info::TurnStatus;
 use crate::agents::{AgentState, HookEvent};
 use crate::config::Config;
 use crate::meta::GitInfo;
@@ -9,6 +10,7 @@ use crate::model::{PaneId, WorkspaceId};
 use gtk4::prelude::*;
 use gtk4::{gdk, gio, glib, Orientation};
 use std::cell::Cell;
+use std::collections::HashSet;
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -29,6 +31,8 @@ pub struct TerminalAgent {
     pub group: i32,
     pub turn: Option<String>,
     pub input_tool: Option<String>,
+    /// Tool starts reported for this turn that have yet to finish.
+    pub(super) running_tools: HashSet<Option<String>>,
 }
 
 impl TerminalAgent {
@@ -37,6 +41,7 @@ impl TerminalAgent {
         let finished_turn = matches!(previous, Some(AgentState::Idle | AgentState::Ended)) && self.turn.is_some() && !different_turn;
         match event {
             HookEvent::Start => previous.is_none(),
+            HookEvent::ToolStart => previous == Some(AgentState::Running) && turn == self.turn.as_deref(),
             HookEvent::ModelRequest => {
                 !finished_turn && !(different_turn && matches!(previous, Some(AgentState::Running | AgentState::Waiting)))
             }
@@ -76,10 +81,19 @@ pub struct Pane {
     pub agent: Option<(String, AgentState, Option<String>)>,
     /// The terminal owner of a Claude or Codex hook session.
     pub terminal_agent: Option<TerminalAgent>,
+    /// Foreground ownership for agents with coarse hooks rather than lifecycle events.
+    pub(super) hook_group: Option<i32>,
     pub agent_input_notice: Option<u64>,
     pub(super) pending_agent_input: Option<PendingAgentInput>,
     /// When the agent's current turn started (first Running report).
     pub agent_since: Option<Instant>,
+    pub(super) agent_step: Option<String>,
+    pub(super) turn_started: Option<Instant>,
+    pub(super) turn_took: Option<Duration>,
+    pub(super) turn_waiting: Option<Instant>,
+    pub(super) turn_complete: bool,
+    pub(super) turn_interrupted: bool,
+    pub(super) agent_strip: super::agent_status::Strip,
     /// (agent, session id) reported by hooks, offered for explicit resume.
     pub agent_session: Option<(String, String)>,
     /// Task summary from the terminal title the agent set.
@@ -94,8 +108,7 @@ pub struct Pane {
     /// title and never counts as a summary.
     pub agent_seen_title: Option<String>,
     pub last_bell: Cell<Option<Instant>>,
-    /// When the terminal last changed. A working agent redraws its spinner and
-    /// timer every second, so a long silence means it is waiting for input.
+    /// Time of the last terminal output or matching tool result, for the silence fallback.
     pub last_output: Rc<Cell<Instant>>,
     /// Input sent before the shell finished spawning; flushed once it has.
     pub pending_input: Rc<std::cell::RefCell<Option<Vec<u8>>>>,
@@ -152,7 +165,7 @@ impl Pane {
     /// Drop the live status when the PTY gives control back to the shell or
     /// switches jobs. Keep the session id for the explicit resume action.
     pub fn reconcile_agent(&mut self) -> (bool, Option<u64>) {
-        if self.terminal_agent.is_none() && self.fg_agent_group.is_none() {
+        if self.terminal_agent.is_none() && self.fg_agent_group.is_none() && self.hook_group.is_none() {
             return (false, None);
         }
         let group = self.foreground_job();
@@ -165,8 +178,11 @@ impl Pane {
             }
             changed = true;
         }
-        if self.terminal_agent.as_ref().is_some_and(|agent| Some(agent.group) != group) {
+        if self.terminal_agent.as_ref().is_some_and(|agent| Some(agent.group) != group)
+            || self.hook_group.is_some_and(|owner| Some(owner) != group)
+        {
             self.terminal_agent = None;
+            self.hook_group = None;
             self.agent = None;
             self.agent_since = None;
             self.clear_agent_info();
@@ -202,11 +218,6 @@ impl Pane {
         }
     }
 
-    pub fn agent_label(&self) -> Option<String> {
-        let agent = self.agent_id()?;
-        Some(format!("{} — {}", crate::agents::display_name(agent), self.agent_summary()?))
-    }
-
     /// The live agent in this pane: hook-reported unless ended, else detected.
     pub fn agent_id(&self) -> Option<&str> {
         self.agent_state()
@@ -214,9 +225,8 @@ impl Pane {
             .or(self.fg_agent)
     }
 
-    /// Hook-reported state while the session is live. A "running" agent whose
-    /// terminal has been silent for [`STALL`] is shown as done: hooks do not
-    /// report an interrupted turn (Esc), so it would otherwise run forever.
+    /// Hook-reported state while the session is live. Silence without a tool in
+    /// flight is the fallback for agents that can interrupt without a hook.
     pub fn agent_state(&self) -> Option<AgentState> {
         let state = self.agent.as_ref().map(|(_, s, _)| *s).filter(|s| *s != AgentState::Ended);
         match state {
@@ -226,11 +236,38 @@ impl Pane {
         }
     }
 
-    /// The hooks say running, but nothing has been drawn for [`STALL`].
+    pub(super) fn strip_status(&self) -> Option<TurnStatus> {
+        if self.terminal_agent.is_none() && self.hook_group.is_none() {
+            return None;
+        }
+        match self.agent_state() {
+            Some(AgentState::Running) => Some(TurnStatus::Running),
+            Some(AgentState::Waiting) => Some(TurnStatus::Waiting),
+            Some(AgentState::Idle) if self.turn_complete || self.agent_stalled() => Some(TurnStatus::Done),
+            Some(AgentState::Idle) => Some(TurnStatus::Ready),
+            _ if self.turn_interrupted => Some(TurnStatus::Ready),
+            _ => None,
+        }
+    }
+
+    pub(super) fn clear_agent_turn(&mut self) {
+        self.agent_step = None;
+        if let Some(origin) = &mut self.terminal_agent {
+            origin.running_tools.clear();
+        }
+        self.turn_started = None;
+        self.turn_waiting = None;
+        self.turn_took = None;
+        self.turn_complete = false;
+        self.turn_interrupted = false;
+    }
+
+    /// No tool is in flight, and this agent has been quiet for [`STALL`].
     pub fn agent_stalled(&self) -> bool {
         self.agent
             .as_ref()
             .is_some_and(|(agent, state, _)| *state == AgentState::Running && (agent != "codex" || self.terminal_agent.is_none()))
+            && self.terminal_agent.as_ref().is_none_or(|origin| origin.running_tools.is_empty())
             && self.last_output.get().elapsed() >= STALL
     }
 
@@ -247,6 +284,7 @@ impl Pane {
     /// Forget what the previous agent was doing; the current title stays the
     /// shell's, so it cannot become the next agent's summary.
     pub fn clear_agent_info(&mut self) {
+        self.clear_agent_turn();
         self.pending_agent_input = None;
         self.agent_title = None;
         self.agent_prompt = None;
@@ -504,8 +542,6 @@ impl App {
         super::suggest::attach(self, id, &term, &suggest);
         super::history_panel::attach(self, id, &term);
         let body = gtk4::Box::new(Orientation::Vertical, 0);
-        body.append(&chips_clip);
-        body.append(&overlay);
         // Close button in the pane's top-right corner, level with the chip row.
         // Same path as the context menu's "Close Pane": idle panes close at once,
         // a running program asks first.
@@ -534,6 +570,10 @@ impl App {
         // Compose launcher: button before the drag handle; under the terminal, the
         // clips its bars go into once a stack or `logs` first shows in this pane.
         let compose = super::compose_ui::PaneCompose::new(self, id, &actions);
+        let agent_strip = super::agent_status::Strip::new(&actions);
+        body.append(&chips_clip);
+        body.append(&agent_strip.widget);
+        body.append(&overlay);
         super::compose_ui::watch_input(self, id, &term);
         body.append(&compose.logs_clip);
         body.append(&compose.stack_clip);
@@ -649,8 +689,13 @@ impl App {
                 if let Some(a) = w.upgrade() {
                     // Deferred: the title can change while the model is borrowed.
                     glib::idle_add_local_once(move || {
-                        if let Some(p) = a.inner.borrow_mut().panes.get_mut(&id) {
-                            p.title_changed();
+                        {
+                            let mut i = a.inner.borrow_mut();
+                            let enabled = i.config.agents.status_strip;
+                            if let Some(p) = i.panes.get_mut(&id) {
+                                p.title_changed();
+                                p.agent_strip.sync(p, enabled);
+                            }
                         }
                         super::sidebar::rebuild(&a);
                         super::tabs::sync(&a);
@@ -800,9 +845,17 @@ impl App {
                 fg_program: None,
                 agent: None,
                 terminal_agent: None,
+                hook_group: None,
                 agent_input_notice: None,
                 pending_agent_input: None,
                 agent_since: None,
+                agent_step: None,
+                turn_started: None,
+                turn_took: None,
+                turn_waiting: None,
+                turn_complete: false,
+                turn_interrupted: false,
+                agent_strip,
                 agent_session: None,
                 agent_title: None,
                 agent_prompt: None,
@@ -954,6 +1007,23 @@ fn set_class(w: &impl IsA<gtk4::Widget>, class: &str, on: bool) {
 
 #[cfg(test)]
 mod tests {
+    use super::{AgentState, HookEvent, TerminalAgent};
+
+    #[test]
+    fn tool_start_only_applies_to_the_running_turn() {
+        let agent = TerminalAgent {
+            turn: Some("turn-2".into()),
+            ..Default::default()
+        };
+        assert!(agent.accepts(HookEvent::ToolStart, Some(AgentState::Running), Some("turn-2"), None));
+        assert!(!agent.accepts(HookEvent::ToolStart, Some(AgentState::Running), Some("turn-1"), None));
+        assert!(!agent.accepts(HookEvent::ToolStart, Some(AgentState::Running), None, None));
+        for state in [None, Some(AgentState::Waiting), Some(AgentState::Idle), Some(AgentState::Ended)] {
+            assert!(!agent.accepts(HookEvent::ToolStart, state, Some("turn-2"), None));
+        }
+        assert!(TerminalAgent::default().accepts(HookEvent::ToolStart, Some(AgentState::Running), None, None));
+    }
+
     #[test]
     fn escapes_regex_metacharacters() {
         assert_eq!(super::regex_escape("a.b*(c)"), "a\\.b\\*\\(c\\)");

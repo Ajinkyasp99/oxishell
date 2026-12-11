@@ -5,6 +5,7 @@
 //! support click, drag-to-reorder (within their group) and a context menu.
 //! Same on Linux and macOS.
 
+use super::agent_status::{self, Glyph, GlyphWidget, StepText};
 use super::AppRc;
 use crate::agents::AgentState;
 use crate::model::{PaneId, TabId, WorkspaceId};
@@ -100,115 +101,26 @@ pub fn connect(app: &AppRc) {
     });
     app.sidebar_list.add_controller(dbl);
 
-    // Animate the running spinner (sidebar and tab bars). A still window has
-    // nothing to show, so it costs nothing while unfocused.
+    // Reconcile foreground ownership and refresh the visible turn clocks once a second.
     let w = app.weak();
     let mut stalled: Vec<crate::model::PaneId> = Vec::new();
-    let mut ticks = 0u32;
-    glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
+    glib::timeout_add_local(std::time::Duration::from_secs(1), move || {
         let Some(a) = w.upgrade() else { return glib::ControlFlow::Break };
-        // Once a second: a running agent that went quiet becomes "done" (and
-        // one that resumed becomes "running" again), so rebuild the rows.
-        ticks = ticks.wrapping_add(1);
-        if ticks.is_multiple_of(10) {
-            let detached = a.reconcile_terminal_agents();
-            let mut now: Vec<_> = a
-                .inner
-                .borrow()
-                .panes
-                .iter()
-                .filter(|(_, p)| p.agent_stalled())
-                .map(|(id, _)| *id)
-                .collect();
-            now.sort_unstable();
-            if detached || now != stalled {
-                stalled = now;
-                a.refresh();
-            }
+        let detached = a.reconcile_terminal_agents();
+        let i = a.inner.borrow();
+        let mut now_stalled: Vec<_> = i.panes.iter().filter(|(_, p)| p.agent_stalled()).map(|(id, _)| *id).collect();
+        now_stalled.sort_unstable();
+        let now = std::time::Instant::now();
+        for p in i.panes.values().filter(|p| p.agent_strip.widget.is_mapped()) {
+            p.agent_strip.tick(p, now);
         }
-        if a.window.is_active() {
-            let frame = (glib::monotonic_time() / 100_000) as u64;
-            if let Ok(rows) = a.sidebar_rows.try_borrow() {
-                for row in rows.values() {
-                    row.tick(frame);
-                }
-            }
-            if let Ok(bars) = a.tab_bars.try_borrow() {
-                for bar in bars.values() {
-                    bar.tick(frame);
-                }
-            }
+        drop(i);
+        if detached || now_stalled != stalled {
+            stalled = now_stalled;
+            a.refresh();
         }
         glib::ControlFlow::Continue
     });
-}
-
-/// What the state glyph of a session line (or a workspace) shows.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Glyph {
-    /// Working: a braille spinner.
-    Run,
-    /// Needs the user: a steady question mark (no blinking, so it does not
-    /// nag while you finish something else).
-    Wait,
-    /// Finished its turn: a check.
-    Done,
-    /// An agent is there but reports no state yet.
-    Seen,
-    /// Nothing to show.
-    None,
-}
-
-const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-
-impl Glyph {
-    pub(super) fn of(agent: bool, state: Option<AgentState>) -> Self {
-        match (agent, state) {
-            (false, _) => Self::None,
-            (true, Some(AgentState::Running)) => Self::Run,
-            (true, Some(AgentState::Waiting)) => Self::Wait,
-            (true, Some(AgentState::Idle)) => Self::Done,
-            (true, _) => Self::Seen,
-        }
-    }
-
-    /// Most urgent first: needs input, then working, then done.
-    pub(super) fn rank(self) -> u8 {
-        match self {
-            Self::Wait => 4,
-            Self::Run => 3,
-            Self::Done => 2,
-            Self::Seen => 1,
-            Self::None => 0,
-        }
-    }
-
-    fn text(self, frame: u64) -> &'static str {
-        match self {
-            Self::Run => SPINNER[(frame % SPINNER.len() as u64) as usize],
-            Self::Wait => "?",
-            Self::Done => "✓",
-            Self::Seen => "·",
-            Self::None => "",
-        }
-    }
-
-    /// Show `self` on `label` (colour class and text for `frame`).
-    pub(super) fn apply(self, label: &gtk4::Label, frame: u64) {
-        for (class, on) in [
-            ("dot-running", self == Self::Run),
-            ("dot-waiting", self == Self::Wait),
-            ("dot-done", self == Self::Done),
-            ("dot-detected", self == Self::Seen),
-        ] {
-            if on {
-                label.add_css_class(class);
-            } else {
-                label.remove_css_class(class);
-            }
-        }
-        set_optional_label(label, self.text(frame));
-    }
 }
 
 /// Keep row and button identity across metadata refreshes so an in-flight
@@ -223,8 +135,7 @@ pub(super) struct Row {
     name: gtk4::Label,
     badge: gtk4::Label,
     /// Most urgent state among the workspace's agents.
-    glyph: gtk4::Label,
-    glyph_state: Cell<Glyph>,
+    glyph: GlyphWidget,
     /// One button per pane running an AI agent (a split tab can have several),
     /// under a header per tab when more than one tab has agents.
     sessions: gtk4::Box,
@@ -245,11 +156,12 @@ const MAX_SESSION_LINES: usize = 8;
 /// is not dropped by replacing them.
 struct SessionLine {
     button: gtk4::Button,
-    glyph: gtk4::Label,
-    glyph_state: Cell<Glyph>,
+    glyph: GlyphWidget,
     logo: gtk4::Image,
     summary: gtk4::Label,
     meta: gtk4::Label,
+    step: StepText,
+    step_reveal: gtk4::Revealer,
 }
 
 /// What one session line shows: one agent pane of a tab.
@@ -265,6 +177,7 @@ pub(super) struct SessionInfo {
     pub active: bool,
     pub state: Option<AgentState>,
     pub summary: String,
+    pub step: Option<String>,
     pub model: Option<String>,
     pub ago: Option<String>,
     pub cwd: Option<String>,
@@ -273,7 +186,7 @@ pub(super) struct SessionInfo {
 impl SessionLine {
     fn new(app: &AppRc, pane: PaneId) -> Self {
         let row = gtk4::Box::new(Orientation::Horizontal, 5);
-        let glyph = state_glyph();
+        let glyph = GlyphWidget::new();
         let logo = gtk4::Image::new();
         logo.add_css_class("ws-session-logo");
         logo.set_pixel_size(16);
@@ -285,11 +198,18 @@ impl SessionLine {
         summary.add_css_class("ws-session-summary");
         let meta = gtk4::Label::new(None);
         meta.add_css_class("ws-session-meta");
-        row.append(&glyph);
+        row.append(&glyph.widget);
         row.append(&logo);
         row.append(&summary);
         row.append(&meta);
-        let button = gtk4::Button::builder().child(&row).build();
+        let step = StepText::new();
+        step.widget.add_css_class("ws-session-step");
+        let step_reveal = gtk4::Revealer::builder().child(&step.widget).build();
+        super::motion::reveal(&step_reveal, gtk4::RevealerTransitionType::SlideDown);
+        let lines = gtk4::Box::new(Orientation::Vertical, 0);
+        lines.append(&row);
+        lines.append(&step_reveal);
+        let button = gtk4::Button::builder().child(&lines).build();
         button.add_css_class("flat");
         button.add_css_class("ws-session");
         button.set_focus_on_click(false);
@@ -305,17 +225,29 @@ impl SessionLine {
         Self {
             button,
             glyph,
-            glyph_state: Cell::new(Glyph::None),
             logo,
             summary,
             meta,
+            step,
+            step_reveal,
         }
     }
 
     fn update(&self, s: &SessionInfo) {
         let glyph = Glyph::of(s.agent.is_some(), s.state);
-        self.glyph_state.set(glyph);
-        glyph.apply(&self.glyph, glyph_frame());
+        self.glyph.set(glyph);
+        for candidate in [Glyph::Run, Glyph::Wait, Glyph::Done] {
+            super::set_class(&self.step.widget, candidate.color_class(), glyph == candidate);
+        }
+        if let Some(step) = &s.step {
+            self.step.set(step);
+        }
+        self.step_reveal.set_transition_duration(if agent_status::animate(&self.button) {
+            super::motion::SLIDE_MS
+        } else {
+            0
+        });
+        self.step_reveal.set_reveal_child(s.step.is_some());
         let icon = super::icons::agent(s.agent.as_deref().unwrap_or(""));
         if self.logo.icon_name().as_deref() != Some(icon) {
             self.logo.set_icon_name(Some(icon));
@@ -392,6 +324,10 @@ pub(super) fn session_infos(i: &super::Inner, ws: &crate::model::Workspace) -> V
                     Some(name) if single && !grouped => name.clone(),
                     _ => p.agent_summary().unwrap_or_default(),
                 },
+                step: p
+                    .strip_status()
+                    .filter(|_| i.config.agents.sidebar_step && matches!(agent.as_deref(), Some("claude" | "codex")))
+                    .and_then(|status| status.sidebar_text(p.agent_step.as_deref(), p.turn_took)),
                 model: p.agent_model.as_deref().and_then(crate::agent_info::short_model),
                 ago: p.agent_activity.map(|t| crate::agent_info::time_ago(now.duration_since(t))),
                 cwd: p.cwd.as_deref().map(crate::meta::display_path),
@@ -421,29 +357,7 @@ fn new_tab_header(app: &AppRc, tab: TabId) -> gtk4::Button {
     button
 }
 
-/// One-character monospace state glyph, as the sidebar shows it.
-pub(super) fn state_glyph() -> gtk4::Label {
-    let l = gtk4::Label::builder().width_chars(1).build();
-    l.add_css_class("ws-session-dot");
-    l.add_css_class("ws-glyph");
-    l.set_visible(false);
-    l
-}
-
-/// Animation frame (100 ms steps) shared by every glyph.
-pub(super) fn glyph_frame() -> u64 {
-    (glib::monotonic_time() / 100_000) as u64
-}
-
 impl Row {
-    /// Advance the animated glyphs of this workspace to `frame`.
-    fn tick(&self, frame: u64) {
-        self.glyph_state.get().apply(&self.glyph, frame);
-        for line in self.session_lines.values() {
-            line.glyph_state.get().apply(&line.glyph, frame);
-        }
-    }
-
     fn new(app: &AppRc, id: WorkspaceId) -> Self {
         let widget = gtk4::ListBoxRow::new();
         widget.set_widget_name(&id.to_string());
@@ -453,8 +367,8 @@ impl Row {
         icon.add_css_class("ws-icon");
         icon.set_visible(false);
         top.append(&icon);
-        let glyph = state_glyph();
-        top.append(&glyph);
+        let glyph = GlyphWidget::new();
+        top.append(&glyph.widget);
         let name = gtk4::Label::builder()
             .xalign(0.0)
             .hexpand(true)
@@ -526,7 +440,6 @@ impl Row {
             name,
             badge,
             glyph,
-            glyph_state: Cell::new(Glyph::None),
             sessions,
             sessions_reveal,
             session_lines: HashMap::new(),
@@ -647,8 +560,7 @@ pub fn rebuild(app: &AppRc) {
             .map(|s| Glyph::of(s.agent.is_some(), s.state))
             .max_by_key(|g| g.rank())
             .unwrap_or(Glyph::None);
-        row.glyph_state.set(glyph);
-        glyph.apply(&row.glyph, glyph_frame());
+        row.glyph.set(glyph);
         let shown = listed(&query, show, &ws.name, &infos, glyph, unread);
         if row.widget.is_visible() != shown {
             row.widget.set_visible(shown);
@@ -1563,11 +1475,5 @@ mod tests {
             assert_eq!(GroupInfo::new(None, 1).name, "Other");
         }
         std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn needs_input_glyph_is_steady() {
-        assert!((0..40).all(|f| Glyph::Wait.text(f) == "?"), "needs input does not blink");
-        assert_ne!(Glyph::Run.text(0), Glyph::Run.text(1), "running still spins");
     }
 }

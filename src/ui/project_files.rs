@@ -112,6 +112,21 @@ impl GitMarks {
         self.status.borrow().file(path)
     }
 
+    /// The path (and whether it is a folder) of the explorer row holding `w`.
+    fn path_at(&self, w: &gtk4::Widget) -> Option<(PathBuf, bool)> {
+        let rows = self.rows.borrow();
+        let mut cur = Some(w.clone());
+        while let Some(c) = cur {
+            for (label, path, folder) in rows.iter() {
+                if label.upgrade().and_then(|l| l.parent()).as_ref() == Some(&c) {
+                    return Some((path.clone(), *folder));
+                }
+            }
+            cur = c.parent();
+        }
+        None
+    }
+
     fn paint(&self, label: &gtk4::Label, path: &Path, folder: bool) {
         let status = self.status.borrow();
         for class in gitfiles::CSS_CLASSES.iter().chain(["git-folder"].iter()) {
@@ -322,14 +337,51 @@ pub(super) struct Panel {
     /// The project's files, listed once per root until Refresh.
     files: RefCell<Option<(PathBuf, std::sync::Arc<Vec<PathBuf>>)>>,
     collapse: gtk4::Button,
+    /// "explorer" or "scm".
+    pages: gtk4::Stack,
+    pub(super) scm: Rc<super::scm_panel::ScmPanel>,
+    switch_explorer: gtk4::ToggleButton,
+    switch_scm: gtk4::ToggleButton,
+    badge: gtk4::Label,
 }
 
 impl Panel {
     pub fn new(app: &AppRc, workspace: WorkspaceId, page: &gtk4::Box) -> Rc<Self> {
-        let title = header_label();
-        title.add_css_class("heading");
+        // Explorer | Source Control, with the change count on the second.
+        let switch_explorer = gtk4::ToggleButton::new();
+        let ex_box = gtk4::Box::new(Orientation::Horizontal, 6);
+        ex_box.set_halign(gtk4::Align::Center);
+        ex_box.append(&gtk4::Image::from_icon_name("folder-symbolic"));
+        ex_box.append(&gtk4::Label::new(Some("Explorer")));
+        switch_explorer.set_child(Some(&ex_box));
+        switch_explorer.set_widget_name("panel-switch-explorer");
+        switch_explorer.set_tooltip_text(Some("Project Explorer"));
+        let switch_scm = gtk4::ToggleButton::new();
+        let badge = gtk4::Label::new(None);
+        badge.add_css_class("scm-badge");
+        badge.set_widget_name("scm-badge");
+        badge.set_visible(false);
+        let sc_box = gtk4::Box::new(Orientation::Horizontal, 6);
+        sc_box.set_halign(gtk4::Align::Center);
+        sc_box.append(&gtk4::Image::from_icon_name("vcs-branch-symbolic"));
+        sc_box.append(&gtk4::Label::new(Some("Source Control")));
+        sc_box.append(&badge);
+        switch_scm.set_child(Some(&sc_box));
+        switch_scm.set_widget_name("panel-switch-scm");
+        switch_scm.set_tooltip_text(Some(&crate::config::with_shortcut("Source Control", "source-control")));
+        switch_scm.set_group(Some(&switch_explorer));
+        switch_explorer.set_active(true);
+        for b in [&switch_explorer, &switch_scm] {
+            b.add_css_class("flat");
+            b.set_focus_on_click(false);
+        }
+        let switch_buttons = gtk4::Box::new(Orientation::Horizontal, 0);
+        switch_buttons.set_homogeneous(true);
+        switch_buttons.append(&switch_explorer);
+        switch_buttons.append(&switch_scm);
+        let title = super::motion::segmented(&switch_buttons, &switch_explorer);
+        title.add_css_class("panel-switch");
         title.set_hexpand(true);
-        title.set_label("Project Explorer");
         let path_label = header_label();
         path_label.add_css_class("dim-label");
         path_label.add_css_class("monospace");
@@ -403,13 +455,22 @@ impl Panel {
         body.add_named(&tree_scroll, Some("tree"));
         body.add_named(&results_scroll, Some("results"));
 
+        let explorer_page = gtk4::Box::new(Orientation::Vertical, 0);
+        explorer_page.append(&path_label);
+        explorer_page.append(&tools);
+        explorer_page.append(&body);
+        let scm = super::scm_panel::ScmPanel::new(app, workspace);
+        let pages = gtk4::Stack::new();
+        super::motion::crossfade(&pages);
+        pages.set_vexpand(true);
+        pages.add_named(&explorer_page, Some("explorer"));
+        pages.add_named(&scm.root, Some("scm"));
+
         let panel = gtk4::Box::new(Orientation::Vertical, 0);
         panel.add_css_class("project-files");
         panel.set_size_request(156, -1);
         panel.append(&header);
-        panel.append(&path_label);
-        panel.append(&tools);
-        panel.append(&body);
+        panel.append(&pages);
 
         let terminal_area = gtk4::Overlay::new();
         terminal_area.set_child(Some(page));
@@ -455,6 +516,11 @@ impl Panel {
             search_request: Cell::new(0),
             files: RefCell::new(None),
             collapse,
+            pages,
+            scm,
+            switch_explorer,
+            switch_scm,
+            badge,
         });
         this.connect(app, workspace, &close);
         this
@@ -462,6 +528,59 @@ impl Panel {
 
     fn connect(self: &Rc<Self>, app: &AppRc, workspace: WorkspaceId, close: &gtk4::Button) {
         self.connect_find(app, workspace);
+        // Right-click on a row: Open Changes (changed files), Copy Path.
+        {
+            let menu = gtk4::GestureClick::new();
+            menu.set_button(3);
+            let weak = Rc::downgrade(self);
+            let app_weak = app.weak();
+            menu.connect_pressed(move |_, _, x, y| {
+                let (Some(panel), Some(app)) = (weak.upgrade(), app_weak.upgrade()) else {
+                    return;
+                };
+                let Some(w) = panel.list.pick(x, y, gtk4::PickFlags::DEFAULT) else {
+                    return;
+                };
+                let Some((path, folder)) = panel.git.path_at(&w) else { return };
+                panel.row_menu(&app, workspace, &path, folder, x, y);
+            });
+            self.list.add_controller(menu);
+        }
+        // "Reveal in Explorer" from the Source Control page.
+        {
+            let weak = Rc::downgrade(self);
+            self.scm.set_on_reveal(move |path| {
+                if let Some(panel) = weak.upgrade() {
+                    panel.show_page("explorer");
+                    panel.follow(Some(path));
+                }
+            });
+        }
+        {
+            let weak = Rc::downgrade(self);
+            let app_weak = app.weak();
+            self.switch_scm.connect_toggled(move |b| {
+                let (Some(panel), Some(app)) = (weak.upgrade(), app_weak.upgrade()) else {
+                    return;
+                };
+                let page = if b.is_active() { "scm" } else { "explorer" };
+                panel.pages.set_visible_child_name(page);
+                panel.collapse.set_visible(!b.is_active());
+                panel.refresh.set_visible(!b.is_active());
+                if b.is_active() {
+                    if let Some(dir) = panel.root.borrow().clone().or_else(|| pane_cwd(&app, workspace)) {
+                        panel.scm.set_root(&dir);
+                    }
+                }
+            });
+            let badge = self.badge.downgrade();
+            self.scm.set_on_count(move |count| {
+                if let Some(b) = badge.upgrade() {
+                    b.set_label(&count.unwrap_or(0).to_string());
+                    b.set_visible(count.is_some_and(|c| c > 0));
+                }
+            });
+        }
         {
             let weak = Rc::downgrade(self);
             self.collapse.connect_clicked(move |_| {
@@ -879,10 +998,76 @@ impl Panel {
     /// Refresh git letters if the panel is on screen (after an agent's turn,
     /// or when the window comes back to the front). Hidden panels wait until
     /// they are opened.
+    fn row_menu(self: &Rc<Self>, app: &AppRc, workspace: WorkspaceId, path: &Path, folder: bool, x: f64, y: f64) {
+        let pop = gtk4::Popover::new();
+        pop.set_has_arrow(false);
+        pop.set_pointing_to(Some(&gtk4::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+        let items = gtk4::Box::new(Orientation::Vertical, 0);
+        let item = |label: &str, f: Box<dyn Fn()>| {
+            let b = gtk4::Button::with_label(label);
+            b.add_css_class("flat");
+            if let Some(l) = b.child().and_downcast::<gtk4::Label>() {
+                l.set_xalign(0.0);
+            }
+            let p = pop.downgrade();
+            b.connect_clicked(move |_| {
+                if let Some(p) = p.upgrade() {
+                    p.popdown();
+                }
+                f();
+            });
+            items.append(&b);
+        };
+        if !folder && self.git.mark(path).is_some() {
+            let app_weak = app.weak();
+            let target = path.to_path_buf();
+            item(
+                "Open Changes",
+                Box::new(move || {
+                    let Some(app) = app_weak.upgrade() else { return };
+                    let pane = app.inner.borrow().state.workspace(workspace).map(|w| w.focused());
+                    if let Some(pane) = pane {
+                        editor::open_changes_of(&app, pane, &target, false, editor::Open::Preview);
+                    }
+                }),
+            );
+        }
+        let copy = path.to_path_buf();
+        item(
+            "Copy Path",
+            Box::new(move || {
+                if let Some(d) = gtk4::gdk::Display::default() {
+                    d.clipboard().set_text(&copy.to_string_lossy());
+                }
+            }),
+        );
+        pop.set_child(Some(&items));
+        pop.set_parent(&self.list);
+        super::motion::unparent_closed_popover(&pop);
+        pop.popup();
+    }
+
+    /// Show the explorer ("explorer") or Source Control ("scm") page.
+    pub(super) fn show_page(&self, page: &str) {
+        if page == "scm" {
+            self.switch_scm.set_active(true);
+        } else {
+            self.switch_explorer.set_active(true);
+        }
+    }
+
     pub(super) fn refresh_git_if_shown(self: &Rc<Self>) {
         if (self.reveal.reveals_child() && self.reveal.is_mapped()) || self.docs.shown().is_some() {
             self.refresh_git();
         }
+        if self.reveal.reveals_child() && self.switch_scm.is_active() {
+            self.scm.refresh();
+        }
+    }
+
+    /// Git state changed: repaint the explorer letters and the Source Control page.
+    pub(super) fn git_changed(self: &Rc<Self>) {
+        self.refresh_git_if_shown();
     }
 
     fn open_explorer(self: &Rc<Self>, cwd: Option<PathBuf>, refresh: bool) {
@@ -974,6 +1159,32 @@ pub fn explore(app: &AppRc) {
             panel.open_explorer(pane_cwd(app, workspace), false);
         }
     }
+}
+
+/// Show the Source Control page of the active workspace's panel, with the
+/// cursor in the commit message box.
+pub fn show_source_control(app: &AppRc) {
+    let Some(workspace) = app.inner.borrow().state.active else { return };
+    let Some(panel) = app.file_panels.borrow().get(&workspace).cloned() else {
+        return;
+    };
+    panel.open_explorer(pane_cwd(app, workspace), false);
+    panel.show_page("scm");
+    if let Some(dir) = panel.root.borrow().clone().or_else(|| pane_cwd(app, workspace)) {
+        panel.scm.set_root(&dir);
+    }
+    panel.scm.focus_message();
+}
+
+/// Run a Source Control command (`commit`, `stage-all`, `pull`, `push`) on
+/// the active workspace, showing its Source Control page.
+pub fn scm_command(app: &AppRc, name: &str) {
+    show_source_control(app);
+    let Some(workspace) = app.inner.borrow().state.active else { return };
+    let Some(panel) = app.file_panels.borrow().get(&workspace).cloned() else {
+        return;
+    };
+    panel.scm.run_named(name);
 }
 
 /// Whether the keyboard focus is in the explorer of the active workspace.

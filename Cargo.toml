@@ -1,6 +1,6 @@
 [package]
 name = "oxishell"
-version = "1.0.1"
+version = "1.1.0"
 edition = "2021"
 description = "Native terminal workspace manager for AI coding agents on Linux and macOS, inspired by cmux"
 license = "GPL-3.0-or-later"
@@ -37,6 +37,7 @@ async-channel = "2"
 yaml-rust2 = { version = "0.13", default-features = false }
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 sourceview5 = "0.9"
+similar = "2"
 
 [profile.release]
 lto = true

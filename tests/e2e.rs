@@ -507,6 +507,56 @@ fn terminal_workspaces_splits_notifications_and_restore() {
 }
 
 #[test]
+fn codex_tool_step_ipc_drops_command_arguments_and_times_out_silently() {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::net::UnixListener;
+
+    let e = Env::new("stepwire");
+    std::fs::create_dir_all(e.socket.parent().unwrap()).unwrap();
+    let listener = UnixListener::bind(&e.socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let server = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => panic!("step connection: {e}"),
+            }
+        };
+        stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        // A busy desktop leaves the request unanswered. The hook must close
+        // the connection well before the normal IPC timeout.
+        assert_eq!(reader.read_line(&mut String::new()).unwrap(), 0);
+        line
+    });
+    let mut hooks = json!({});
+    oxishell::agents::install_nested(&mut hooks, "codex", env!("CARGO_BIN_EXE_oxi")).unwrap();
+    let command = hooks["hooks"]["PreToolUse"][1]["hooks"][0]["command"].as_str().unwrap();
+    e.hook(
+        command,
+        Some(1),
+        json!({
+            "hook_event_name": "PreToolUse", "session_id": "s1", "turn_id": "t1", "tool_name": "Bash",
+            "tool_input": {"command": "git status -- fixture-secret", "description": "fixture-secret"},
+            "message": "fixture-secret", "prompt": "fixture-secret"
+        }),
+    );
+    let line = server.join().unwrap();
+    assert!(!line.contains("fixture-secret"));
+    let request: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(request["method"], "agent.event");
+    assert_eq!(request["params"]["hook_event"], "tool_start");
+    assert_eq!(request["params"]["step"], "Running git status");
+    assert!(request["params"]["message"].is_null());
+}
+
+#[test]
 fn codex_hooks_install_lifecycle_and_uninstall() {
     if !have_display() {
         return;
@@ -611,8 +661,18 @@ fn codex_hooks_install_lifecycle_and_uninstall() {
     // Codex can disconnect without SessionEnd. The shell regains the PTY even
     // though the detached thread can still emit hooks with the old pane id.
     send("UserPromptSubmit", json!({"turn_id": "turn-2"}), true);
-    send("PermissionRequest", json!({"turn_id": "turn-2", "tool_name": "Bash"}), true);
-    e.wait_notifications(4);
+    let command = "printf fixture-secret";
+    send(
+        "PermissionRequest",
+        json!({"turn_id": "turn-2", "tool_name": "Bash",
+            "tool_input": {"command": command, "description": format!("Allow {command}?")}}),
+        true,
+    );
+    let notes = e.wait_notifications(4);
+    assert_eq!(notes[3]["title"], "Codex needs input");
+    assert_eq!(notes[3]["body"], "");
+    assert!(!notes.to_string().contains("fixture-secret"));
+    assert!(!e.panes().iter().any(|p| p.to_string().contains("fixture-secret")));
     assert_state("waiting");
     e.ok("pane.send", json!({"pane": pane, "text": "\r"}));
     wait_field(&e, pane, "agent", &Value::Null);

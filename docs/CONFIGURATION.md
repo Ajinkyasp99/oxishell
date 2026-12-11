@@ -40,6 +40,10 @@ command_finished = true  # notify when a long shell command ends in a pane you a
 command_min_seconds = 10 # ... that ran at least this long
 usage_alerts = true      # notify once when Codex/Claude Code passes 80% and 95% of a 5-hour or weekly limit
 
+[agents]                 # Settings → Agents → Workflow (applies immediately)
+status_strip = true      # show the status strip above a foreground agent that reports hooks
+sidebar_step = true      # show Claude Code and Codex live steps and turn results in the sidebar
+
 [usage]                  # Claude Code / Codex limits in the status bar (Settings → Stats & usage)
 status_bar = true        # show the 5-hour limit of each running agent in the status bar, with a popover
 show = "used"            # "used" or "left": what every number and bar in the status bar and popover counts
@@ -54,6 +58,14 @@ command = ""             # used by Open in External Editor for terminal file lin
                          # Empty = $VISUAL, then $EDITOR, then the first of code, zed, codium, subl, kate,
                          # gnome-text-editor, gedit that is installed. Terminal editors open in a new pane.
                          # Ctrl-click (Cmd-click on macOS) opens a built-in editor tab.
+
+[git]                    # Source Control panel and diff tabs (Settings → Source Control)
+smart_commit = "ask"     # Commit with nothing staged: "ask", "always" (stage all and commit) or "never"
+confirm_discard = true   # ask before discarding changes (untracked files go to the Trash)
+diff_layout = "auto"     # "auto" (inline below 800 px), "side-by-side" or "inline"
+hide_unchanged = true    # fold long runs of unchanged lines, keeping 3 lines around each change
+ignore_whitespace = false # lines that differ only in leading/trailing whitespace count as equal
+default_view = "list"    # Changes list: "list" (folder path beside each name) or "tree"
 
 [session]
 restore = true           # restore workspaces, layouts and directories on start

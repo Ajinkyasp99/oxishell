@@ -2,12 +2,14 @@
 //! truth; widgets are (re)built from it.
 
 mod activity;
+mod agent_status;
 mod blocks;
 mod chips;
 pub mod compose_ui;
 mod corner_resize;
 mod desktop_notify;
 mod dialogs;
+mod diff_view;
 mod edge_reveal;
 mod editor;
 mod file_icons;
@@ -22,6 +24,7 @@ mod meta_worker;
 mod motion;
 mod pane;
 mod project_files;
+mod scm_panel;
 mod scroll;
 mod settings;
 mod sidebar;
@@ -84,7 +87,6 @@ pub struct App {
     /// The main window is minimized or suspended (see `window_hidden`).
     hidden: Cell<bool>,
     pub split: gtk4::Paned,
-    pub status: gtk4::Label,
     /// "Ln 12, Col 4 · Rust" while an editor tab is on screen.
     pub editor_position: gtk4::Label,
     pub toasts: adw::ToastOverlay,
@@ -343,26 +345,22 @@ impl App {
         split.set_position(config.appearance.sidebar_width);
         split.set_vexpand(true);
 
-        let status = gtk4::Label::builder()
-            .xalign(0.0)
-            .ellipsize(gtk4::pango::EllipsizeMode::End)
-            .build();
-        status.set_hexpand(true);
-        status.add_css_class("dim-label");
-        // System CPU / memory usage, right-aligned in the status bar.
         let system_status = system_status::new();
         let status_bar = gtk4::Box::new(Orientation::Horizontal, 12);
         status_bar.add_css_class("statusbar");
         // Agent usage first, as in the reference: "Used ✳ 32% ◎ 41%".
         status_bar.append(&usage_footer.button);
-        status_bar.append(&status);
         let editor_position = gtk4::Label::new(None);
         editor_position.add_css_class("dim-label");
         editor_position.add_css_class("status-position");
         editor_position.set_widget_name("status-position");
         editor_position.set_visible(false);
-        status_bar.append(&editor_position);
-        status_bar.append(&system_status.root);
+        let right_status = gtk4::Box::new(Orientation::Horizontal, 12);
+        right_status.set_hexpand(true);
+        right_status.set_halign(gtk4::Align::End);
+        right_status.append(&editor_position);
+        right_status.append(&system_status.root);
+        status_bar.append(&right_status);
 
         // Settings takes the place of the sidebar, terminals and status bar.
         let app_body = gtk4::Box::new(Orientation::Vertical, 0);
@@ -415,7 +413,6 @@ impl App {
             system_status,
             hidden: Cell::new(false),
             split,
-            status,
             editor_position,
             toasts,
             notif_button,
@@ -706,6 +703,17 @@ impl App {
 
     /// Open `dir` as a new workspace named after the folder ("shop", then
     /// "shop 2"…). It joins the sidebar group of its git repository.
+    /// Open the changes of `path` in a diff tab of the active workspace:
+    /// its staged changes (`staged`) or the ones not staged yet. Blocks on
+    /// one `git status`.
+    pub fn open_changes(self: &Rc<Self>, path: &std::path::Path, staged: bool) -> Result<(), String> {
+        let wid = self.inner.borrow().state.active.ok_or("No workspace is open.")?;
+        let repo = crate::scm::status(path.parent().unwrap_or(path)).map_err(|e| e.message)?;
+        let entry = editor::pick_entry(&repo, path, staged).ok_or("This file has no changes.")?;
+        editor::open_diff(self, wid, &entry, &repo.top, editor::Open::Preview, true);
+        Ok(())
+    }
+
     pub fn open_folder(self: &Rc<Self>, dir: &std::path::Path) -> Result<WorkspaceId, String> {
         if !dir.is_dir() {
             return Err(format!("Not a folder: {}", dir.display()));
@@ -1663,6 +1671,7 @@ impl App {
             message,
             prompt,
             model,
+            step,
             event,
             turn,
             tool_use,
@@ -1670,8 +1679,9 @@ impl App {
         let state = event.map_or(state, HookEvent::state);
         let (worked, announce, pending) = {
             let mut i = self.inner.borrow_mut();
+            let strip_enabled = i.config.agents.status_strip;
             let p = i.panes.get_mut(&pane).ok_or(format!("no such pane: {pane}"))?;
-            let mut retired = None;
+            let mut retired;
             // Existing oxi versions send the session id without the event name.
             let terminal_hook = matches!(agent, "claude" | "codex" | "agy") && (event.is_some() || session.is_some());
             if terminal_hook {
@@ -1703,6 +1713,13 @@ impl App {
                     ..Default::default()
                 });
                 let previous = p.agent.as_ref().map(|(_, state, _)| *state);
+                if event == Some(HookEvent::ToolResult)
+                    && turn.as_deref() == origin.turn.as_deref()
+                    && origin.running_tools.remove(&tool_use)
+                {
+                    // A result is activity even when the tool never drew to the PTY.
+                    p.last_output.set(std::time::Instant::now());
+                }
                 let accepted = event.is_none_or(|event| origin.accepts(event, previous, turn.as_deref(), tool_use.as_deref()));
                 if accepted {
                     match event {
@@ -1721,6 +1738,41 @@ impl App {
                     }
                     return Ok(());
                 }
+            } else {
+                if event == Some(HookEvent::ToolStart) {
+                    return Ok(());
+                }
+                (_, retired) = p.reconcile_agent();
+                if state != AgentState::Ended && p.hook_group.is_none() {
+                    // Gemini, Qoder and OpenCode report coarse state. Bind their
+                    // display to the actual PTY job so it clears on exit, too.
+                    p.hook_group = p.foreground_job().filter(|group| crate::meta::agent_at_pid(*group) == Some(agent));
+                }
+            }
+            if event == Some(HookEvent::ToolStart) {
+                let was_stalled = p.agent_stalled();
+                if let Some(origin) = &mut p.terminal_agent {
+                    origin.running_tools.insert(tool_use);
+                }
+                let changed = p.agent_step != step || model.as_ref().is_some_and(|model| p.agent_model.as_ref() != Some(model));
+                p.agent_step = step;
+                if model.is_some() {
+                    p.agent_model = model;
+                }
+                p.agent_activity = Some(std::time::Instant::now());
+                if changed && !was_stalled {
+                    p.agent_strip.sync(p, strip_enabled);
+                }
+                if let Some(id) = retired {
+                    i.notes.mark_read(id);
+                }
+                drop(i);
+                if retired.is_some() || was_stalled {
+                    self.refresh();
+                } else if changed {
+                    sidebar::rebuild(self);
+                }
+                return Ok(());
             }
             let previous = p.agent.as_ref().filter(|(a, _, _)| a == agent);
             let previous_state = previous.map(|(_, state, _)| *state);
@@ -1751,19 +1803,43 @@ impl App {
                 p.agent_started();
                 activity::agent_started(agent);
             }
-            // Time the turn: from the first Running report to the next stop.
+            // Keep the existing notification duration, including for older hooks.
+            let now = std::time::Instant::now();
             let worked = match state {
                 AgentState::Running => {
                     if p.agent_since.is_none() {
-                        p.agent_since = Some(std::time::Instant::now());
+                        p.agent_since = Some(now);
                     }
                     None
                 }
                 AgentState::Waiting => None,
                 AgentState::Idle | AgentState::Ended => p.agent_since.take().map(|t| t.elapsed()),
             };
+            let starts_turn = event == Some(HookEvent::Prompt) || (state == AgentState::Running && p.turn_started.is_none());
+            match (event, state) {
+                (Some(HookEvent::Start), _) => p.clear_agent_turn(),
+                _ if starts_turn => {
+                    p.clear_agent_turn();
+                    p.turn_started = Some(now);
+                }
+                (_, AgentState::Running) => p.turn_waiting = None,
+                (_, AgentState::Waiting) => {
+                    p.turn_waiting.get_or_insert(now);
+                }
+                (_, AgentState::Idle) => {
+                    if let Some(origin) = &mut p.terminal_agent {
+                        origin.running_tools.clear();
+                    }
+                    if let Some(started) = p.turn_started.take() {
+                        p.turn_took = Some(now.duration_since(started));
+                    }
+                    p.turn_waiting = None;
+                    p.turn_complete = true;
+                }
+                (_, AgentState::Ended) => {}
+            }
             p.agent = Some((agent.to_string(), state, message.clone()));
-            p.agent_activity = Some(std::time::Instant::now());
+            p.agent_activity = Some(now);
             let pending = match event {
                 Some(HookEvent::ProvisionalInput) => p.agent_activity.map(PendingAgentInput::GracePeriod),
                 Some(HookEvent::AutoReview) => Some(PendingAgentInput::AutoReview),
@@ -1781,6 +1857,8 @@ impl App {
             }
             if state == AgentState::Ended {
                 p.clear_agent_info();
+                // An interrupted turn leaves the agent in the foreground.
+                p.turn_interrupted = event == Some(HookEvent::Interrupt);
             }
             if let Some(s) = session {
                 p.agent_session = Some((agent.to_string(), s));
@@ -1902,11 +1980,11 @@ impl App {
             p.chips
                 .update(p.python_env.as_deref(), p.cwd.as_deref(), p.git.as_ref(), i.config.appearance.chips);
             compose_ui::sync(p, &i.config);
+            p.agent_strip.sync(p, i.config.agents.status_strip);
         }
         // Desktop notifications go away once their entry has been seen.
         self.desktop.sync(|id| i.notes.is_unread(id));
         self.island.set_unread(i.notes.unread_total());
-        self.status.set_label(&status_text(&i));
         let title = i.state.active_workspace().map(|w| w.name.clone()).unwrap_or_default();
         drop(i);
         self.sync_island();
@@ -2043,6 +2121,7 @@ impl App {
         self.theme_css
             .load_from_string(&(theme.css() + &theme.opacity_css(opacity) + &padding));
         self.inner.borrow_mut().theme = theme;
+        editor::apply_diff_settings(self);
         {
             let w = self.weak();
             // The default theme re-colours terminals when the system switches light/dark.
@@ -2176,6 +2255,16 @@ impl App {
             let key = if key == gdk::Key::ISO_Left_Tab { gdk::Key::Tab } else { key };
             let action = a.inner.borrow().keymap.get(&(key.to_lower().into_glib(), mods)).cloned();
             if let Some(action) = action {
+                if action == "next-change" || action == "prev-change" {
+                    // Only while a diff tab is shown; otherwise F7 reaches the
+                    // terminal program.
+                    let dir = if action == "next-change" { 1 } else { -1 };
+                    return if diff_view::step_shown(&a, dir) {
+                        glib::Propagation::Stop
+                    } else {
+                        glib::Propagation::Proceed
+                    };
+                }
                 if action == "newline" || action == "newline-alt" {
                     // Only in a focused terminal; elsewhere (dialogs, entries)
                     // Shift/Ctrl+Enter keep their own meaning.
@@ -2453,6 +2542,17 @@ impl App {
             }
             "command-palette" => dialogs::command_palette(self),
             "explore-project" => project_files::explore(self),
+            "source-control" => project_files::show_source_control(self),
+            "scm-commit" => project_files::scm_command(self, "commit"),
+            "scm-stage-all" => project_files::scm_command(self, "stage-all"),
+            "scm-pull" => project_files::scm_command(self, "pull"),
+            "scm-push" => project_files::scm_command(self, "push"),
+            "next-change" => {
+                diff_view::step_shown(self, 1);
+            }
+            "prev-change" => {
+                diff_view::step_shown(self, -1);
+            }
             "compose-files" => {
                 if let Some(p) = focused {
                     compose_ui::open_picker(self, p);
@@ -2730,41 +2830,6 @@ fn strongest(a: island::Activity, b: island::Activity) -> island::Activity {
     } else {
         a
     }
-}
-
-fn status_text(i: &Inner) -> String {
-    let Some(ws) = i.state.active_workspace() else {
-        return String::new();
-    };
-    let mut parts = vec![format!("Workspace: {}", ws.name)];
-    if let Some(p) = i.panes.get(&ws.focused()) {
-        if let Some(c) = &p.cwd {
-            parts.push(crate::meta::display_path(c));
-        }
-        if let Some(g) = &p.git {
-            let mut b = format!("Branch: {}", g.branch);
-            if g.ahead > 0 {
-                b.push_str(&format!(" ↑{}", g.ahead));
-            }
-            if g.behind > 0 {
-                b.push_str(&format!(" ↓{}", g.behind));
-            }
-            if g.changes > 0 {
-                b.push_str(&format!(" ●{}", g.changes));
-            }
-            parts.push(b);
-        }
-        if !p.ports.is_empty() {
-            parts.push(format!(
-                "Ports: {}",
-                p.ports.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(", ")
-            ));
-        }
-        parts.push(format!("Agent: {}", p.agent_label().unwrap_or_else(|| "—".into())));
-    }
-    let n = ws.panes().len();
-    parts.push(format!("{n} pane{}", if n == 1 { "" } else { "s" }));
-    parts.join("  |  ")
 }
 
 fn set_class(w: &impl IsA<gtk4::Widget>, class: &str, on: bool) {

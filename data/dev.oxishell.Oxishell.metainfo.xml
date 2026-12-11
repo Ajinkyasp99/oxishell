@@ -60,6 +60,11 @@
     <category>TerminalEmulator</category>
   </categories>
   <releases>
+    <release version="1.1.0" date="2026-12-11">
+      <description>
+        <p>Manage Git changes from the Source Control panel and review them in editable side-by-side diffs.</p>
+      </description>
+    </release>
     <release version="1.0.1" date="2026-12-08">
       <description>
         <p>Keep workspaces grouped under their original project and open folders in tabs.</p>

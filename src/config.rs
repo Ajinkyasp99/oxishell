@@ -16,14 +16,32 @@ pub struct Config {
     pub ipc: Ipc,
     pub session: Session,
     pub notifications: Notifications,
+    pub agents: Agents,
     pub editor: Editor,
     pub updates: Updates,
     pub compose: Compose,
     pub usage: UsageView,
+    pub git: Git,
     /// Action name -> GTK accelerator string (e.g. "<Ctrl><Shift>e").
     pub shortcuts: BTreeMap<String, String>,
     /// Custom project commands shown in the command palette.
     pub commands: Vec<CustomCommand>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Agents {
+    pub status_strip: bool,
+    pub sidebar_step: bool,
+}
+
+impl Default for Agents {
+    fn default() -> Self {
+        Self {
+            status_strip: true,
+            sidebar_step: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -148,6 +166,38 @@ impl Default for UsageView {
             detailed: false,
             claude: true,
             codex: true,
+        }
+    }
+}
+
+/// The Source Control panel and diff tabs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Git {
+    /// Commit with nothing staged: "ask", "always" (stage everything and
+    /// commit) or "never".
+    pub smart_commit: String,
+    /// Ask before discarding changes.
+    pub confirm_discard: bool,
+    /// "auto" (inline below 800 px), "side-by-side" or "inline".
+    pub diff_layout: String,
+    /// Fold long runs of unchanged lines in diffs.
+    pub hide_unchanged: bool,
+    /// Lines that differ only in leading or trailing whitespace are equal.
+    pub ignore_whitespace: bool,
+    /// Changes list: "list" or "tree".
+    pub default_view: String,
+}
+
+impl Default for Git {
+    fn default() -> Self {
+        Self {
+            smart_commit: "ask".into(),
+            confirm_discard: true,
+            diff_layout: "auto".into(),
+            hide_unchanged: true,
+            ignore_whitespace: false,
+            default_view: "list".into(),
         }
     }
 }
@@ -332,6 +382,9 @@ pub const DEFAULT_SHORTCUTS_LINUX: &[(&str, &str, &str)] = &[
     ("prev-tab", "<Ctrl><Shift>Tab", "Previous tab"),
     // Unbound: Ctrl+Shift+O, the usual key, is Split down.
     ("open-folder", "", "Open folder as workspace"),
+    ("source-control", "<Ctrl><Shift>g", "Show Source Control"),
+    ("next-change", "F7", "Next change"),
+    ("prev-change", "<Shift>F7", "Previous change"),
 ];
 
 /// Every bindable action with its default accelerator (macOS: Command-based,
@@ -369,6 +422,9 @@ pub const DEFAULT_SHORTCUTS_MACOS: &[(&str, &str, &str)] = &[
     ("next-tab", "<Ctrl>Tab", "Next tab"),
     ("prev-tab", "<Ctrl><Shift>Tab", "Previous tab"),
     ("open-folder", "<Meta>o", "Open folder as workspace"),
+    ("source-control", "<Meta><Shift>g", "Show Source Control"),
+    ("next-change", "F7", "Next change"),
+    ("prev-change", "<Shift>F7", "Previous change"),
 ];
 
 /// The primary modifier as shown in help texts: Ctrl, or ⌘ on macOS.
@@ -499,6 +555,16 @@ impl Config {
         if !["used", "left"].contains(&self.usage.show.as_str()) {
             return Err(format!("usage.show must be used or left (got {:?})", self.usage.show));
         }
+        let git_choices: [(&str, &str, &[&str]); 3] = [
+            ("git.smart_commit", &self.git.smart_commit, &["ask", "always", "never"]),
+            ("git.diff_layout", &self.git.diff_layout, &["auto", "side-by-side", "inline"]),
+            ("git.default_view", &self.git.default_view, &["list", "tree"]),
+        ];
+        for (key, value, allowed) in git_choices {
+            if !allowed.contains(&value) {
+                return Err(format!("{key} must be {} (got {value:?})", allowed.join(", ")));
+            }
+        }
         if !COMPOSE_ACTIONS.contains(&self.compose.default_action.as_str()) {
             return Err(format!(
                 "compose.default_action must be up, up -d, down or logs -f (got {:?})",
@@ -588,6 +654,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn agent_display_settings_default_and_round_trip() {
+        let defaults: Config = toml::from_str("").unwrap();
+        assert!(defaults.agents.status_strip && defaults.agents.sidebar_step);
+        let partial: Config = toml::from_str("[agents]\nstatus_strip = false").unwrap();
+        assert!(!partial.agents.status_strip && partial.agents.sidebar_step);
+        let configured: Config = toml::from_str("[agents]\nstatus_strip = false\nsidebar_step = false").unwrap();
+        let saved: Config = toml::from_str(&toml::to_string(&configured).unwrap()).unwrap();
+        assert_eq!(saved.agents, configured.agents);
+        assert!(!saved.agents.sidebar_step);
+    }
+
+    #[test]
     fn accel_labels_read_naturally_on_each_platform() {
         assert_eq!(accel_label_for("<Ctrl><Shift>b", false), "Ctrl+Shift+B");
         assert_eq!(accel_label_for("<Ctrl>equal", false), "Ctrl+=");
@@ -597,6 +675,35 @@ mod tests {
         assert_eq!(accel_label_for("<Shift><Meta><Alt>Left", true), "⌥⇧⌘←");
         assert_eq!(accel_label_for("<Meta>comma", true), "⌘,");
         assert_eq!(accel_label_for("<Ctrl>Return", true), "⌃↩");
+    }
+
+    #[test]
+    fn git_section_defaults_and_validation() {
+        let c = Config::parse("").unwrap();
+        assert_eq!(
+            (c.git.smart_commit.as_str(), c.git.diff_layout.as_str(), c.git.default_view.as_str()),
+            ("ask", "auto", "list")
+        );
+        assert!(c.git.confirm_discard && c.git.hide_unchanged && !c.git.ignore_whitespace);
+        assert!(Config::parse("[git]\nsmart_commit = \"maybe\"").is_err());
+        assert!(Config::parse("[git]\ndiff_layout = \"stacked\"").is_err());
+        assert!(Config::parse("[git]\ndefault_view = \"grid\"").is_err());
+        assert!(Config::parse("[git]\nsmartcommit = \"ask\"").is_err());
+        let c = Config::parse("[git]\nsmart_commit = \"always\"\ndiff_layout = \"inline\"\ndefault_view = \"tree\"").unwrap();
+        assert_eq!((c.git.smart_commit.as_str(), c.git.diff_layout.as_str()), ("always", "inline"));
+    }
+
+    #[test]
+    fn source_control_shortcuts_on_each_platform() {
+        fn get(t: &[(&'static str, &'static str, &'static str)], a: &str) -> &'static str {
+            t.iter().find(|(x, _, _)| *x == a).unwrap().1
+        }
+        assert_eq!(get(DEFAULT_SHORTCUTS_LINUX, "source-control"), "<Ctrl><Shift>g");
+        assert_eq!(get(DEFAULT_SHORTCUTS_MACOS, "source-control"), "<Meta><Shift>g");
+        for t in [DEFAULT_SHORTCUTS_LINUX, DEFAULT_SHORTCUTS_MACOS] {
+            assert_eq!(get(t, "next-change"), "F7");
+            assert_eq!(get(t, "prev-change"), "<Shift>F7");
+        }
     }
 
     #[test]
