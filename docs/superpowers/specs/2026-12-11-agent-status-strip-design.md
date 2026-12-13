@@ -47,8 +47,8 @@ terminal title. The user wants to see at a glance, without reading the agent's o
 - **The terminal resizing on every turn.** The agent TUI would redraw each time.
 - **A slower agent.** Claude Code waits for its PreToolUse hook before it runs the tool, so the step
   hook must stay fast and must never block for long when oxishell is unreachable.
-- **CPU cost in the background.** Animations stop when the window is inactive, the same rule the
-  header island's dot follows today.
+- **CPU cost in the background.** The header island's dot stops when the window is inactive. The
+  agent ring stops only when the window is hidden (minimized or suspended): see section 4.
 
 ## Decisions the user made
 
@@ -201,8 +201,10 @@ after an upgrade; the release notes must say it too.
 - **How it's drawn.** A small widget (about 10 px) with a CSS keyframe rotation: GTK 4 supports CSS
   `transform` in keyframes. Or a `DrawingArea` arc driven by the existing 100 ms glyph tick. The builder
   picks whichever is smoother on GTK 4.14. `?`, `✓` and `·` stay as text.
-- **Background.** Rotation stops when the window is inactive (the existing `window-inactive` class)
-  and when GTK animations are off. Reduce Motion on macOS and GNOME "Reduce animation" are already
+- **Background.** Rotation stops while the window is hidden, minimized or suspended (the
+  `window-hidden` class, set by hidden-window mode), and when GTK animations are off. It does not stop
+  when the window is merely inactive: with a second monitor the window is often in plain view while
+  another app has focus, and a frozen ring read as a stalled agent (changed 2026-12-11). Reduce Motion on macOS and GNOME "Reduce animation" are already
   followed through `motion::follow_os`.
 - **Tests.** Existing tests that assert braille frames are updated to the new widget.
 

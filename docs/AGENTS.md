@@ -48,8 +48,10 @@ the tab; the state is the glyph on the tab's left, the same one the sidebar show
 renamed shows its name. All of this is the same on Linux and macOS.
 
 - **State glyph**: a spinning ring while running, a steady amber `?` when it needs input, a green `✓`
-  when done, and a grey `·` when detected without hooks. The ring stays still when another window
-  has focus or system animations are disabled. The same behaviour applies on Linux and macOS.
+  when done, and a grey `·` when detected without hooks. The ring keeps turning while another window
+  (or another monitor) has focus, so a visible oxishell never looks stalled. It stops only while the
+  window is minimized or suspended by the compositor, and when system animations are disabled. The
+  same behaviour applies on Linux and macOS.
   The workspace name carries the same glyph for its most urgent agent (needs input, then running, then done).
 - **Logo**: a small one-colour mark of the agent (Claude, Codex, Gemini, Antigravity; a terminal mark for the others)
   instead of its name. Hover the line for the name. The workspace's folder path is not shown.

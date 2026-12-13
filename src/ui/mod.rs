@@ -2621,14 +2621,17 @@ impl App {
         self.hidden.get()
     }
 
-    /// Enter or leave hidden-window mode: the status strip pauses, and the 3 s
-    /// tick only refreshes running Compose stacks (see `request_hidden_meta`).
+    /// Enter or leave hidden-window mode: the status strip pauses, the agent ring
+    /// stops turning (`window-hidden` class), and the 3 s tick only refreshes
+    /// running Compose stacks (see `request_hidden_meta`).
     /// Becoming visible refreshes the visible workspace at once, ports included.
     pub fn set_hidden(self: &Rc<Self>, hidden: bool) {
         if self.hidden.replace(hidden) == hidden {
             return;
         }
         self.system_status.set_hidden(hidden);
+        // Stops the agent ring's endless rotation while nobody can see it.
+        set_class(&self.window, "window-hidden", hidden);
         if !hidden {
             self.request_meta(true, true);
         }

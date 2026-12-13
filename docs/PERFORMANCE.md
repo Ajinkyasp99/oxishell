@@ -117,6 +117,14 @@ of this change, one run each unless noted. Nothing here was measured on macOS.
   keeps GTK drawing every frame: about 30 points of CPU with software rendering. It now stops while the
   window is behind other windows (`window-inactive` class, set from the window's is-active state; GTK's
   `:backdrop` did not stop the running animation). While the window is in front it still costs the same.
+- **Agent ring (2026-12-11).** The spinning ring on the tab, workspace row and sidebar line no longer
+  stops when the window is merely inactive: on a second monitor the window stays in view, and a frozen
+  ring read as a stalled agent. It stops only in hidden-window mode (minimized or suspended,
+  `window-hidden` class). Cost, measured on Linux under Xvfb with software rendering (release build,
+  1920×1080, three runs): agent working with oxishell unfocused is about 14.6 % CPU, against about
+  1.9 % with no agent running (it was 0.8 % when the ring stopped too). X11 does not report a window
+  covered by other windows as hidden, so there the ring keeps turning; Wayland compositors that send
+  the suspended state stop it. Not measured with GPU rendering or on macOS.
 - **Workspace crossfade was tried and dropped.** It cost about 7 MB of private memory with 5 workspaces
   (125.1 MB without, 132.3 MB with, two runs each), because GTK keeps rendered copies of each page's
   terminals. Workspaces switch at once; the sidebar and the file panel fade instead.
