@@ -413,7 +413,11 @@ window, popover {
   border-radius: 50%;
   animation: agent-ring-spin 800ms linear infinite;
 }
-window.window-inactive .agent-ring {
+/* The ring keeps turning while the window is merely unfocused: it is often in
+   plain view on another monitor, and a frozen ring reads as a stalled agent.
+   It stops only while the window is out of sight (minimized or suspended),
+   via `window-hidden`, set from hidden-window mode (`App::set_hidden`). */
+window.window-hidden .agent-ring {
   animation: none;
 }
 @keyframes agent-ring-spin {

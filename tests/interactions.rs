@@ -5635,11 +5635,21 @@ fn agent_tab_shows_its_task_and_an_animated_state_glyph() {
         wait_for(2_000, || other.is_active() && !h.app.window.is_active());
         assert!(h.app.window.is_mapped() && !h.app.is_hidden());
 
-        pump(250);
+        // Visible but unfocused (another window, or another monitor, has focus):
+        // the agent is still working, so the ring keeps turning.
         let background = pixels();
-        pump(320);
-        assert_eq!(pixels(), background, "the ring is stationary in an inactive window");
+        wait_for(2000, || pixels() != background);
         assert!(other.is_active() && !h.app.window.is_active());
+
+        // Out of sight (minimized or suspended by the compositor) it stops.
+        h.app.set_hidden(true);
+        pump(250);
+        let hidden = pixels();
+        pump(320);
+        assert_eq!(pixels(), hidden, "the ring is stationary while the window is hidden");
+        h.app.set_hidden(false);
+        let shown = pixels();
+        wait_for(2000, || pixels() != shown);
         other.close();
         xdo(&["windowfocus", "--sync", &h.window]);
         let settings = gtk4::Settings::default().unwrap();

@@ -19,7 +19,9 @@
   with `oxi --json pane list`.
 - **Agent status strip.** See an agent's state, model, and turn timer above its terminal. Claude Code
   and Codex show live tool steps there and in the sidebar. Run `oxi hooks install claude codex` again
-  for live steps, restart your agents, and review and trust the Codex hooks in `/hooks`.
+  for live steps, restart your agents, and review and trust the Codex hooks in `/hooks`. The spinning
+  ring keeps turning while you work in another window or on another monitor, and stops only while
+  oxishell is minimized.
 
 ## 1.0.1 — 2026-12-08
 
