@@ -855,6 +855,125 @@ fn claude_hooks_only_alert_for_input_and_completion() {
 }
 
 #[test]
+fn grok_hooks_follow_the_foreground_session() {
+    if !have_display() {
+        return;
+    }
+    let e = Env::new("grok");
+    let grok_home = e.root.join("home/custom-grok");
+    let hook_dir = grok_home.join("hooks");
+    std::fs::create_dir_all(&hook_dir).unwrap();
+    let hook_path = hook_dir.join("oxishell.json");
+    let original = json!({"hooks": {"SessionEnd": [{"hooks": [{"type": "command", "command": "./cleanup.sh"}]}]}});
+    std::fs::write(&hook_path, original.to_string()).unwrap();
+    std::fs::write(hook_dir.join("another.json"), "{}").unwrap();
+    let manage = |action: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_oxi"))
+            .args(["--json", "hooks", action, "grok"])
+            .env("HOME", e.root.join("home"))
+            .env("GROK_HOME", &grok_home)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    assert_eq!(manage("install")["installed"][0]["file"], hook_path.to_str().unwrap());
+    let text = std::fs::read_to_string(&hook_path).unwrap();
+    manage("install");
+    assert_eq!(std::fs::read_to_string(&hook_path).unwrap(), text);
+    assert_eq!(
+        std::fs::read_to_string(hook_path.with_extension("json.oxishell.bak")).unwrap(),
+        original.to_string()
+    );
+    let doc: Value = serde_json::from_str(&text).unwrap();
+
+    let app = e.start();
+    let pane = first_pane(&e);
+    let info = || e.panes().into_iter().find(|p| p["id"] == pane).unwrap();
+    let notes = || e.ok("notification.list", json!({}));
+    let send = |event: &str, extra: Value| {
+        let command = doc["hooks"][event]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|group| group["hooks"][0]["command"].as_str())
+            .find(|command| command.contains("oxishell-hook"))
+            .unwrap();
+        let mut payload = json!({"hook_event_name": event, "sessionId": "grok-session-1", "promptId": "turn-1"});
+        payload.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        e.hook(command, Some(pane), payload);
+    };
+    send("SessionStart", json!({}));
+    assert!(info()["agent"].is_null(), "a Grok hook in the shell must be ignored");
+    e.start_agent_fixture(pane, "grok");
+    wait_field(&e, pane, "detected_agent", &json!("grok"));
+    e.ok("workspace.create", json!({"name": "Other workspace"}));
+    send("SessionStart", json!({"modelId": "grok-4.7"}));
+    assert_eq!(info()["agent"]["agent"], "grok");
+    assert!(notes().as_array().unwrap().is_empty());
+    send("UserPromptSubmit", json!({"prompt": "Fix tests"}));
+    assert_eq!(info()["agent_summary"], "Fix tests");
+    assert_eq!(info()["agent_model"], "grok-4.7");
+    send(
+        "Notification",
+        json!({"notificationType": "permission_prompt", "toolUseId": "tool-1", "message": "private command"}),
+    );
+    assert_eq!(info()["agent"]["state"], "waiting");
+    assert_eq!(notes()[0]["title"], "Grok Build needs input");
+    assert!(!notes()[0]["body"].as_str().unwrap_or_default().contains("private"));
+    send("PostToolUse", json!({"toolUseId": "tool-1"}));
+    assert_eq!(info()["agent"]["state"], "running");
+    assert_eq!(notes()[0]["read"], true);
+    send(
+        "PreToolUse",
+        json!({
+            "toolName": "ask_user_question", "toolUseId": "tool-2",
+            "toolInput": {"questions": [{"question": "Which option?"}]}
+        }),
+    );
+    let question = e.wait_notifications(2);
+    assert_eq!(question[1]["body"], "Which option?");
+    assert_eq!(info()["agent"]["state"], "waiting");
+    send("PostToolUse", json!({"toolUseId": "tool-2"}));
+    assert_eq!(info()["agent"]["state"], "running");
+
+    send("Stop", json!({"subagentType": "explore", "reason": "end_turn"}));
+    send("Stop", json!({"reason": "shutdown"}));
+    assert_eq!(info()["agent"]["state"], "running");
+    send("Notification", json!({"notificationType": "idle_prompt", "promptId": null}));
+    assert_eq!(notes().as_array().unwrap().len(), 2);
+    send("Stop", json!({"reason": "end_turn", "lastAssistantMessage": "Tests passed"}));
+    send("Stop", json!({"reason": "end_turn", "lastAssistantMessage": "Tests passed"}));
+    assert_eq!(info()["agent"]["state"], "idle");
+    assert_eq!(notes().as_array().unwrap().len(), 3);
+    assert_eq!(notes()[2]["title"], "Grok Build finished");
+    assert_eq!(notes()[2]["body"], "Tests passed");
+
+    send("UserPromptSubmit", json!({"promptId": "turn-2"}));
+    send("StopCancelled", json!({"reason": "user_interrupt"}));
+    assert_eq!(info()["agent"]["state"], "running");
+    send("StopFailure", json!({"promptId": "turn-2", "error": "rate_limit"}));
+    assert_eq!(info()["agent"]["state"], "ended");
+    send("Notification", json!({"notificationType": "idle_prompt", "promptId": null}));
+    assert_eq!(notes().as_array().unwrap().len(), 3);
+
+    send("SessionEnd", json!({"promptId": null}));
+    e.ok("pane.send", json!({"pane": pane, "text": "exit-fixture\r"}));
+    wait_field(&e, pane, "agent", &Value::Null);
+    e.stop(app);
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(e.root.join("state/oxishell/session.json")).unwrap()).unwrap();
+    assert_eq!(saved["panes"][pane.to_string()]["agent"], "grok");
+    assert_eq!(saved["panes"][pane.to_string()]["agent_session"], "grok-session-1");
+
+    manage("uninstall");
+    assert_eq!(
+        serde_json::from_str::<Value>(&std::fs::read_to_string(hook_path).unwrap()).unwrap(),
+        original
+    );
+    assert_eq!(std::fs::read_to_string(hook_dir.join("another.json")).unwrap(), "{}");
+}
+
+#[test]
 fn agy_hooks_install_lifecycle_and_uninstall() {
     if !have_display() {
         return;

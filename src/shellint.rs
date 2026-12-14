@@ -244,7 +244,7 @@ pub fn shell_name(shell: &str) -> &str {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Foreground<'a> {
     /// A coding agent (Claude Code, Codex, Gemini CLI, OpenCode, ...).
-    Agent,
+    Agent(&'a str),
     /// The shell itself, at its prompt (its program name, e.g. "bash").
     Shell(&'a str),
     /// Any other program (vim, a REPL, ...).
@@ -256,13 +256,15 @@ pub enum Foreground<'a> {
 ///
 /// - Agents: Ctrl+J (line feed), the newline key of Claude Code, Codex,
 ///   Gemini CLI and OpenCode in every terminal.
+/// - Grok: keep its native bindings because multiline mode changes which keys submit.
 /// - bash/zsh: Ctrl+V Ctrl+J (quoted-insert of a line feed) puts a line break
 ///   into the command being typed; Enter then runs all of it.
 /// - fish: Alt+Enter, fish's own "insert newline" binding.
 /// - Other programs: they get the plain key, as before.
 pub fn newline_input(fg: Foreground) -> Option<&'static [u8]> {
     match fg {
-        Foreground::Agent => Some(b"\n"),
+        Foreground::Agent("grok") => None,
+        Foreground::Agent(_) => Some(b"\n"),
         Foreground::Shell("bash" | "zsh") => Some(b"\x16\n"),
         Foreground::Shell("fish") => Some(b"\x1b\r"),
         Foreground::Shell(_) | Foreground::Program => None,
@@ -275,7 +277,8 @@ mod tests {
 
     #[test]
     fn newline_input_depends_on_what_has_the_keyboard() {
-        assert_eq!(newline_input(Foreground::Agent), Some(&b"\n"[..]));
+        assert_eq!(newline_input(Foreground::Agent("claude")), Some(&b"\n"[..]));
+        assert_eq!(newline_input(Foreground::Agent("grok")), None);
         assert_eq!(newline_input(Foreground::Shell("bash")), Some(&b"\x16\n"[..]));
         assert_eq!(newline_input(Foreground::Shell("zsh")), Some(&b"\x16\n"[..]));
         assert_eq!(newline_input(Foreground::Shell("fish")), Some(&b"\x1b\r"[..]));

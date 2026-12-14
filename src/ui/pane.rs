@@ -31,6 +31,8 @@ pub struct TerminalAgent {
     pub group: i32,
     pub turn: Option<String>,
     pub input_tool: Option<String>,
+    /// An idle notification arrived before the turn's actual result.
+    pub(super) ready: bool,
     /// Tool starts reported for this turn that have yet to finish.
     pub(super) running_tools: HashSet<Option<String>>,
 }
@@ -55,7 +57,8 @@ impl TerminalAgent {
             HookEvent::Input | HookEvent::ProvisionalInput | HookEvent::AutoReview => {
                 !different_turn && previous != Some(AgentState::Ended) && !finished_turn
             }
-            HookEvent::Complete | HookEvent::Interrupt => !different_turn && previous != Some(AgentState::Ended),
+            HookEvent::Complete | HookEvent::Interrupt => !different_turn && (previous != Some(AgentState::Ended) || self.ready),
+            HookEvent::Ready => !different_turn && matches!(previous, Some(AgentState::Running | AgentState::Waiting)),
             HookEvent::Prompt | HookEvent::End => true,
         }
     }
@@ -79,7 +82,7 @@ pub struct Pane {
     pub fg_program: Option<String>,
     /// Last state reported by agent hooks: (agent, state, message).
     pub agent: Option<(String, AgentState, Option<String>)>,
-    /// The terminal owner of a Claude or Codex hook session.
+    /// The terminal owner of a hook session that reports lifecycle events.
     pub terminal_agent: Option<TerminalAgent>,
     /// Foreground ownership for agents with coarse hooks rather than lifecycle events.
     pub(super) hook_group: Option<i32>,
@@ -264,10 +267,9 @@ impl Pane {
 
     /// No tool is in flight, and this agent has been quiet for [`STALL`].
     pub fn agent_stalled(&self) -> bool {
-        self.agent
-            .as_ref()
-            .is_some_and(|(agent, state, _)| *state == AgentState::Running && (agent != "codex" || self.terminal_agent.is_none()))
-            && self.terminal_agent.as_ref().is_none_or(|origin| origin.running_tools.is_empty())
+        self.agent.as_ref().is_some_and(|(agent, state, _)| {
+            *state == AgentState::Running && (!matches!(agent.as_str(), "codex" | "grok") || self.terminal_agent.is_none())
+        }) && self.terminal_agent.as_ref().is_none_or(|origin| origin.running_tools.is_empty())
             && self.last_output.get().elapsed() >= STALL
     }
 

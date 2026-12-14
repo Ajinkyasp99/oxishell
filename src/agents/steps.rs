@@ -22,24 +22,29 @@ pub(super) fn command_input(input: &Value) -> Option<&Value> {
 
 /// Derive a label on the hook side. Only the label crosses IPC.
 pub fn tool_step(agent: &str, payload: &Value) -> Option<String> {
-    if !matches!(agent, "claude" | "codex") {
+    if !matches!(agent, "claude" | "codex" | "grok") {
         return None;
     }
-    let tool = payload["tool_name"].as_str()?;
-    let input = &payload["tool_input"];
+    let (tool, input) = if agent == "grok" {
+        let tool = payload["toolName"].as_str()?;
+        (tool.strip_prefix("GrokBuild:").unwrap_or(tool), &payload["toolInput"])
+    } else {
+        (payload["tool_name"].as_str()?, &payload["tool_input"])
+    };
     let file = || {
         input["file_path"]
             .as_str()
             .or_else(|| input["notebook_path"].as_str())
+            .or_else(|| input["path"].as_str())
             .and_then(basename)
     };
     let step = match tool {
-        "AskUserQuestion" | "request_user_input" => return None,
-        "Bash" | "shell" | "exec_command" | "local_shell" => command_input(input)
+        "AskUserQuestion" | "request_user_input" | "ask_user_question" => return None,
+        "Bash" | "shell" | "exec_command" | "local_shell" | "run_terminal_command" => command_input(input)
             .and_then(command_preview)
             .map_or_else(|| "Running a command".into(), |name| format!("Running {name}")),
-        "Read" | "NotebookRead" => file().map_or_else(|| "Reading a file".into(), |file| format!("Reading {file}")),
-        "Edit" | "MultiEdit" | "Write" | "NotebookEdit" | "apply_patch" => {
+        "Read" | "NotebookRead" | "read_file" => file().map_or_else(|| "Reading a file".into(), |file| format!("Reading {file}")),
+        "Edit" | "MultiEdit" | "Write" | "NotebookEdit" | "apply_patch" | "search_replace" | "write_file" => {
             let file = if tool == "apply_patch" {
                 file().or_else(|| patch_file(input))
             } else {
@@ -47,9 +52,9 @@ pub fn tool_step(agent: &str, payload: &Value) -> Option<String> {
             };
             file.map_or_else(|| "Editing a file".into(), |file| format!("Editing {file}"))
         }
-        "Grep" | "Glob" | "grep" | "glob" | "rg" | "search" | "search_files" | "list_files" => "Searching".into(),
+        "Grep" | "Glob" | "grep" | "glob" | "rg" | "search" | "search_files" | "list_files" | "list_dir" => "Searching".into(),
         "WebFetch" | "WebSearch" | "web_search" => "Searching the web".into(),
-        "Task" | "Agent" | "spawn_agent" => "Running a subagent".into(),
+        "Task" | "Agent" | "spawn_agent" | "spawn_subagent" => "Running a subagent".into(),
         "TodoWrite" | "update_plan" => "Planning".into(),
         other => {
             let name = other

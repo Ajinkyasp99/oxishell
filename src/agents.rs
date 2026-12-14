@@ -12,9 +12,10 @@
 //! | Antigravity | ~/.gemini/config/hooks.json       | SessionStart, PreInvocation, ask_question, Stop   |
 //! | Qoder CLI   | ~/.qoder/settings.json            | Stop, SessionEnd                                  |
 //! | Codex CLI   | ~/.codex/config.toml (`hooks`)    | UserPromptSubmit, PermissionRequest, Stop, ...     |
+//! | Grok Build  | ~/.grok/hooks/oxishell.json       | UserPromptSubmit, Notification, tool hooks, Stop, ... |
 //! | OpenCode    | ~/.config/opencode/plugins/*.js   | session.idle, session.status, permission.*        |
 //!
-//! Event names follow upstream cmux's hook catalog (CLI/CMUXCLI+AgentHookCatalog.swift).
+//! Event names follow the native contracts of each agent.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -63,7 +64,11 @@ impl AgentState {
     }
 }
 
-pub const SUPPORTED: &[&str] = &["claude", "gemini", "agy", "qoder", "codex", "opencode"];
+pub const SUPPORTED: &[&str] = &["claude", "gemini", "agy", "qoder", "codex", "opencode", "grok"];
+
+pub fn uses_lifecycle_hooks(agent: &str) -> bool {
+    matches!(agent, "claude" | "codex" | "agy" | "grok")
+}
 
 fn display(agent: &str) -> &str {
     match agent {
@@ -73,6 +78,7 @@ fn display(agent: &str) -> &str {
         "qoder" => "Qoder CLI",
         "codex" => "Codex",
         "opencode" => "OpenCode",
+        "grok" => "Grok Build",
         other => other,
     }
 }
@@ -110,6 +116,19 @@ fn nested_events(agent: &str) -> &'static [(&'static str, &'static str)] {
             ("Interrupt", "ended"),
             ("SessionEnd", "ended"),
         ],
+        "grok" => &[
+            ("SessionStart", "idle"),
+            ("UserPromptSubmit", "running"),
+            ("Notification", "waiting"),
+            ("PreToolUse", "running"),
+            ("PostToolUse", "running"),
+            ("PostToolUseFailure", "running"),
+            ("PermissionDenied", "running"),
+            ("Stop", "idle"),
+            ("StopFailure", "ended"),
+            ("StopCancelled", "ended"),
+            ("SessionEnd", "ended"),
+        ],
         _ => &[],
     }
 }
@@ -134,6 +153,11 @@ fn settings_path(home: &Path, agent: &str) -> Option<PathBuf> {
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(".config/opencode"))
             .join("plugins/oxishell.js"),
+        "grok" => std::env::var_os("GROK_HOME")
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".grok"))
+            .join("hooks/oxishell.json"),
         _ => return None,
     })
 }
@@ -184,7 +208,9 @@ pub fn install_nested(settings: &mut Value, agent: &str, cli: &str) -> Result<()
     for (event, state) in nested_events(agent) {
         let groups = hooks.entry(event.to_string()).or_insert_with(|| json!([]));
         let groups = groups.as_array_mut().ok_or_else(|| format!("hooks.{event} is not an array"))?;
-        let timeout = if agent == "codex" && matches!(*event, "Interrupt" | "SessionEnd") {
+        let timeout = if agent == "grok" {
+            2
+        } else if agent == "codex" && matches!(*event, "Interrupt" | "SessionEnd") {
             3
         } else {
             10
@@ -195,6 +221,7 @@ pub fn install_nested(settings: &mut Value, agent: &str, cli: &str) -> Result<()
             ("claude", "Notification") => Some("^(permission_prompt|elicitation_dialog|elicitation_url_dialog)$"),
             ("claude", "PreToolUse") => Some("^AskUserQuestion$"),
             ("codex", "PreToolUse") => Some("^request_user_input$"),
+            ("grok", "Notification") => Some("^(permission_prompt|idle_prompt)$"),
             _ => None,
         };
         if let Some(matcher) = matcher {
@@ -505,8 +532,7 @@ pub struct HookInfo {
     pub tool_use: Option<String>,
 }
 
-/// Lifecycle meaning of a Codex or Claude hook, distinct from the state shown
-/// in the pane. Starting and interrupting a session are silent transitions.
+/// Lifecycle meaning of a native hook, distinct from the state shown in the pane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HookEvent {
@@ -522,12 +548,17 @@ pub enum HookEvent {
     AutoReview,
     Complete,
     Interrupt,
+    /// The agent reports it is ready for input without reporting a turn outcome.
+    Ready,
     End,
 }
 
 impl HookEvent {
     pub fn from_payload(agent: &str, v: &Value) -> Option<Self> {
-        if !matches!(agent, "codex" | "claude" | "agy") {
+        if agent == "grok" {
+            return Self::from_grok(v);
+        }
+        if !uses_lifecycle_hooks(agent) {
             return None;
         }
         let field = |name| v.get(name).and_then(Value::as_str);
@@ -581,12 +612,50 @@ impl HookEvent {
         })
     }
 
+    fn from_grok(v: &Value) -> Option<Self> {
+        let field = |name| v.get(name).and_then(Value::as_str);
+        if field("subagentType").is_some_and(|kind| !kind.is_empty()) {
+            return None;
+        }
+        let event = field("hook_event_name").or_else(|| field("hookEventName"))?;
+        Some(match event {
+            "SessionStart" | "session_start" if field("source") != Some("compact") => Self::Start,
+            "UserPromptSubmit" | "user_prompt_submit" => Self::Prompt,
+            "PreToolUse" | "pre_tool_use" => {
+                let tool = field("toolName")?;
+                if matches!(
+                    tool.strip_prefix("GrokBuild:").unwrap_or(tool),
+                    "ask_user_question" | "exit_plan_mode"
+                ) {
+                    Self::ProvisionalInput
+                } else if !tool.is_empty() {
+                    Self::ToolStart
+                } else {
+                    return None;
+                }
+            }
+            "PostToolUse" | "post_tool_use" | "PostToolUseFailure" | "post_tool_use_failure" | "PermissionDenied" | "permission_denied" => {
+                Self::ToolResult
+            }
+            "Notification" | "notification" => match field("notificationType").or_else(|| field("notification_type"))? {
+                "permission_prompt" => Self::Input,
+                "idle_prompt" => Self::Ready,
+                _ => return None,
+            },
+            // Grok can fire Stop during shutdown as well as on turn completion.
+            "Stop" | "stop" if matches!(field("reason"), None | Some("end_turn")) => Self::Complete,
+            "StopFailure" | "stop_failure" | "StopCancelled" | "stop_cancelled" => Self::Interrupt,
+            "SessionEnd" | "session_end" => Self::End,
+            _ => return None,
+        })
+    }
+
     pub fn state(self) -> AgentState {
         match self {
             Self::Start | Self::Complete => AgentState::Idle,
             Self::Prompt | Self::ModelRequest | Self::ToolStart | Self::ToolResult => AgentState::Running,
             Self::Input | Self::ProvisionalInput | Self::AutoReview => AgentState::Waiting,
-            Self::Interrupt | Self::End => AgentState::Ended,
+            Self::Interrupt | Self::Ready | Self::End => AgentState::Ended,
         }
     }
 
@@ -652,6 +721,7 @@ pub fn parse_hook_payload(agent: &str, v: &Value) -> HookInfo {
     let question = || {
         v.pointer("/tool_input/questions/0/question")
             .or_else(|| v.pointer("/toolCall/args/questions/0/question"))
+            .or_else(|| v.pointer("/toolInput/questions/0/question"))
             .and_then(Value::as_str)
             .map(str::to_string)
     };
@@ -663,10 +733,18 @@ pub fn parse_hook_payload(agent: &str, v: &Value) -> HookInfo {
             .or_else(|| v.pointer("/tool_input/description").and_then(Value::as_str).map(str::to_string))
             .or_else(question),
         ("agy", false) => question().or_else(|| s("error").filter(|e| !e.is_empty())).or_else(|| s("message")),
+        // Permission text can repeat the full command. Only surface explicit
+        // questions and the final answer, never approval or error details.
+        ("grok", false) => match event {
+            Some(HookEvent::ProvisionalInput) => question(),
+            Some(HookEvent::Complete) => s("lastAssistantMessage"),
+            _ => None,
+        },
         _ => s("message"),
     };
     let model = s("model")
         .or_else(|| s("modelName"))
+        .or_else(|| s("modelId"))
         .or_else(|| v.pointer("/model/display_name").and_then(Value::as_str).map(str::to_string))
         .or_else(|| v.pointer("/model/id").and_then(Value::as_str).map(str::to_string));
     HookInfo {
@@ -683,8 +761,11 @@ pub fn parse_hook_payload(agent: &str, v: &Value) -> HookInfo {
         turn: s("turn_id")
             .or_else(|| s("turn-id"))
             .or_else(|| s("prompt_id"))
+            .or_else(|| s("promptId"))
             .or_else(|| s("executionId")),
-        tool_use: s("tool_use_id").or_else(|| v.pointer("/toolCall/id").and_then(Value::as_str).map(str::to_string)),
+        tool_use: s("tool_use_id")
+            .or_else(|| s("toolUseId"))
+            .or_else(|| v.pointer("/toolCall/id").and_then(Value::as_str).map(str::to_string)),
     }
 }
 
@@ -700,6 +781,7 @@ pub fn resume_command(agent: &str, session: &str) -> Option<String> {
         "agy" => format!("agy --resume {session}"),
         "qoder" => format!("qodercli --resume {session}"),
         "opencode" => format!("opencode --session {session}"),
+        "grok" if !session.starts_with('-') => format!("grok --resume {session}"),
         _ => return None,
     })
 }
@@ -707,6 +789,43 @@ pub fn resume_command(agent: &str, session: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grok_payloads_keep_turn_ids_and_display_safe_steps() {
+        let step = parse_hook_payload(
+            "grok",
+            &json!({
+                "hookEventName": "pre_tool_use", "sessionId": "grok-session-1", "promptId": "opaque-turn", "toolUseId": "tool-1",
+                "toolName": "run_terminal_command", "toolInput": {"command": "/usr/bin/cargo test --private"},
+                "message": "private", "prompt": "private"
+            }),
+        );
+        assert_eq!(step.event, Some(HookEvent::ToolStart));
+        assert_eq!(step.session.as_deref(), Some("grok-session-1"));
+        assert_eq!(step.turn.as_deref(), Some("opaque-turn"));
+        assert_eq!(step.tool_use.as_deref(), Some("tool-1"));
+        assert_eq!(step.step.as_deref(), Some("Running cargo test"));
+        assert_eq!(step.message, None);
+        assert_eq!(step.prompt, None);
+
+        let question = parse_hook_payload(
+            "grok",
+            &json!({
+                "hook_event_name": "PreToolUse", "toolName": "GrokBuild:ask_user_question",
+                "toolInput": {"questions": [{"question": "Which option?"}]}
+            }),
+        );
+        assert_eq!(question.event, Some(HookEvent::ProvisionalInput));
+        assert_eq!(question.message.as_deref(), Some("Which option?"));
+        assert_eq!(question.step, None);
+
+        assert_eq!(
+            resume_command("grok", "grok-session-1").as_deref(),
+            Some("grok --resume grok-session-1")
+        );
+        assert_eq!(resume_command("grok", "--always-approve"), None);
+        assert_eq!(resume_command("grok", "id; echo private"), None);
+    }
 
     #[test]
     fn hooks_installed_follows_install_and_uninstall() {

@@ -42,7 +42,7 @@ usage_alerts = true      # notify once when Codex/Claude Code passes 80% and 95%
 
 [agents]                 # Settings → Agents → Workflow (applies immediately)
 status_strip = true      # show the status strip above a foreground agent that reports hooks
-sidebar_step = true      # show Claude Code and Codex live steps and turn results in the sidebar
+sidebar_step = true      # show live steps and turn results for agents that report them in the sidebar
 
 [usage]                  # Claude Code / Codex limits in the status bar (Settings → Stats & usage)
 status_bar = true        # show the 5-hour limit of each running agent in the status bar, with a popover

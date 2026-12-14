@@ -1,5 +1,15 @@
 # Release notes
 
+## 1.2.0 — 2026-12-14
+
+- **Grok Build support.** OxiShell detects `grok` sessions in terminals. Start Grok from the tab bar's
+  **+** launcher and optionally choose a model, reasoning effort, and first prompt.
+- **Live status and notifications.** Install hooks with `oxi hooks install grok` or enable Grok Build
+  under **Settings → Notifications → Agent Hooks**, then restart Grok. The pane and sidebar show
+  live tool steps. OxiShell alerts you when Grok needs input or finishes a turn.
+- **Session resume.** After reopening OxiShell, use **Resume Grok Build session** in the pane menu or
+  command palette, then press Enter to resume. Check credits with `/usage` inside Grok.
+
 ## 1.1.0 — 2026-12-11
 
 - **macOS builds are Apple silicon only.** Homebrew no longer ships Intel macOS packages for GTK,

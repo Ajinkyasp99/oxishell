@@ -60,7 +60,7 @@ enum Cmd {
         message: Option<String>,
         #[arg(long)]
         session: Option<String>,
-        /// Read the hook's JSON payload from stdin (Claude Code, Codex, Gemini, Antigravity, Qoder)
+        /// Read the agent hook's JSON payload from stdin
         #[arg(long)]
         stdin_json: bool,
         /// Treat the last argument as a Codex `notify` JSON payload
@@ -215,7 +215,7 @@ enum NotifCmd {
 
 #[derive(Subcommand)]
 enum HooksCmd {
-    /// Install hooks for an agent (claude, codex, gemini, agy, qoder, opencode) or --all found on PATH
+    /// Install hooks for an agent (claude, codex, gemini, agy, qoder, opencode, grok) or --all found on PATH
     Install {
         agent: Option<String>,
         #[arg(long)]
@@ -374,7 +374,8 @@ fn main() -> ExitCode {
                 }
             }
             let Some(pane) = pane else { return ExitCode::SUCCESS };
-            if stdin_json && matches!(agent.as_str(), "codex" | "claude" | "agy") && payload_v.as_ref().is_none_or(|v| !v.is_object()) {
+            let lifecycle = agents::uses_lifecycle_hooks(&agent);
+            if stdin_json && lifecycle && payload_v.as_ref().is_none_or(|v| !v.is_object()) {
                 return ExitCode::SUCCESS;
             }
             if codex_json {
@@ -389,7 +390,8 @@ fn main() -> ExitCode {
                 hook = agents::parse_hook_payload(&agent, v);
                 // The all-tools hook also matches questions. Let the existing
                 // input-only hook own that transition and its grace period.
-                if state.as_deref() == Some("running")
+                if matches!(agent.as_str(), "claude" | "codex")
+                    && state.as_deref() == Some("running")
                     && hook.event == Some(agents::HookEvent::ProvisionalInput)
                     && v["hook_event_name"] == "PreToolUse"
                 {
@@ -397,9 +399,9 @@ fn main() -> ExitCode {
                 }
                 if codex_json {
                     hook.event = Some(agents::HookEvent::Complete);
-                } else if matches!(agent.as_str(), "codex" | "claude" | "agy")
-                    && (v.get("hook_event_name").is_some() || v.get("hookEventName").is_some())
-                    && hook.event.is_none()
+                } else if hook.event.is_none()
+                    && lifecycle
+                    && (agent == "grok" || v.get("hook_event_name").is_some() || v.get("hookEventName").is_some())
                 {
                     return ExitCode::SUCCESS;
                 }
