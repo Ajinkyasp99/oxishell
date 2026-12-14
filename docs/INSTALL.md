@@ -134,7 +134,7 @@ macOS when a new release appears; use the commands above for your install method
 
 1. Remove agent hooks first (they live in your agents' own config files):
    ```bash
-   oxi hooks uninstall claude     # repeat for codex, gemini, qoder, opencode as installed
+   oxi hooks uninstall claude     # repeat for codex, gemini, agy, qoder, opencode, grok as installed
    ```
    A one-time backup of each original file was saved next to it as `*.oxishell.bak`.
 2. Remove the package:

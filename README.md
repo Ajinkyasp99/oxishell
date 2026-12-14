@@ -44,7 +44,7 @@ which agent is active and, when supported by its hooks, whether it is running, w
   Drag a tab along the bar to reorder it (<kbd>Esc</kbd> puts it back). The tab bar's **+** opens a launcher:
   start a terminal, split right, open a folder in a new tab in the same workspace, or browse Compose files.
   This lets a workspace hold tabs for different microservice folders. Search for a tab or select an
-  agent to choose its model, effort (Claude Code: `--effort`; Codex: `model_reasoning_effort`) and first
+  agent to choose its model, effort, and first
   prompt in the launcher before starting a new tab. A
   closed tab fades out while the others slide into its place. Open the command palette from the main menu
   or with Ctrl+Shift+P (⌘⇧P on macOS).
@@ -54,8 +54,8 @@ which agent is active and, when supported by its hooks, whether it is running, w
   review every change in a VS Code-style split diff that lines both sides up, marks the changed words, folds
   unchanged lines and stays editable. See [Source Control and diffs](#source-control-and-diffs).
 - **Agent awareness.** See recognized agents in the sidebar. Supported hooks add a status strip above
-  the terminal, pane highlights, workspace badges, and desktop notifications. Claude Code and Codex
-  show live tool steps in the pane and sidebar, plus local usage limits. See [supported agents](#supported-ai-coding-agents).
+  the terminal, pane highlights, workspace badges, and desktop notifications. Claude Code, Codex, and
+  Grok Build show live tool steps in the pane and sidebar. See [supported agents](#supported-ai-coding-agents).
 - **Terminal workflow.** Search command history and scrollback, accept inline suggestions, inspect command
   blocks with exit status and duration, open web links, and [open files in editor tabs](#project-explorer-and-editor-tabs) with syntax highlighting.
   Context chips show the active directory, Git branch, and Python environment when available.
@@ -140,6 +140,7 @@ After launch, [set up your first workspace](#getting-started-with-ai-agents).
 | --- | :---: | :---: | :---: |
 | Claude Code | Yes | Yes | Yes |
 | OpenAI Codex CLI with lifecycle hooks | Yes | Yes | Yes |
+| Grok Build CLI (`grok`) | Yes | Yes | Yes |
 | Antigravity CLI (`agy`) | Yes | Yes | Yes |
 | Gemini CLI | Yes | — | Yes |
 | Qoder CLI | — | — | Yes |

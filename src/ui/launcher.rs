@@ -17,7 +17,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 /// Agents the launcher offers, in menu order.
-const AGENTS: &[&str] = &["claude", "codex", "gemini", "agy", "opencode", "qoder"];
+const AGENTS: &[&str] = &["claude", "codex", "gemini", "agy", "opencode", "qoder", "grok"];
 
 /// Model choices for agents whose CLI takes stable model aliases: (label,
 /// value for the agent's model flag; `None` keeps its default).
@@ -29,12 +29,13 @@ fn models(agent: &str) -> &'static [(&'static str, Option<&'static str>)] {
             ("Sonnet", Some("sonnet")),
             ("Haiku", Some("haiku")),
         ],
+        "grok" => &[("Default", None), ("Grok 4.7", Some("grok-4.7")), ("Grok 4.6", Some("grok-4.6"))],
         _ => &[],
     }
 }
 
 /// Effort levels for agents whose CLI takes one: (label, value; `None`
-/// keeps the agent's own setting). Claude Code & Antigravity: `--effort`;
+/// keeps the agent's own setting). Claude Code, Antigravity and Grok: `--effort`;
 /// Codex: its `model_reasoning_effort` setting through `-c`.
 fn efforts(agent: &str) -> &'static [(&'static str, Option<&'static str>)] {
     match agent {
@@ -52,13 +53,20 @@ fn efforts(agent: &str) -> &'static [(&'static str, Option<&'static str>)] {
             ("Medium", Some("medium")),
             ("High", Some("high")),
         ],
+        "grok" => &[
+            ("Default", None),
+            ("Low", Some("low")),
+            ("Medium", Some("medium")),
+            ("High", Some("high")),
+            ("XHigh", Some("xhigh")),
+        ],
         _ => &[],
     }
 }
 
 /// Whether the agent's CLI takes a first prompt on its command line.
 fn takes_prompt(agent: &str) -> bool {
-    matches!(agent, "claude" | "codex" | "gemini" | "agy")
+    matches!(agent, "claude" | "codex" | "gemini" | "agy" | "grok")
 }
 
 /// The shell command that starts `agent` with `model`, `effort` and a first
@@ -71,7 +79,7 @@ pub fn command(agent: &str, model: Option<&str>, effort: Option<&str>, prompt: &
     }
     if let Some(e) = effort.filter(|e| efforts(agent).iter().any(|(_, v)| *v == Some(*e))) {
         match agent {
-            "claude" | "agy" => {
+            "claude" | "agy" | "grok" => {
                 cmd.push_str(" --effort ");
                 cmd.push_str(&crate::agents::shell_quote(e));
             }
@@ -87,6 +95,8 @@ pub fn command(agent: &str, model: Option<&str>, effort: Option<&str>, prompt: &
         // Gemini and Antigravity only stay interactive with their prompt behind -i.
         if matches!(agent, "gemini" | "agy") {
             cmd.push_str(" -i");
+        } else if agent == "grok" {
+            cmd.push_str(" --");
         }
         cmd.push(' ');
         cmd.push_str(&crate::agents::shell_quote(prompt));
@@ -602,6 +612,12 @@ mod tests {
         assert_eq!(command("codex", None, None, "it's done?"), "codex 'it'\\''s done?'");
         assert_eq!(command("gemini", None, None, "hi"), "gemini -i hi");
         assert_eq!(command("agy", None, None, "hi"), "agy -i hi");
+        assert_eq!(command("grok", None, None, ""), "grok");
+        assert_eq!(
+            command("grok", Some("grok-4.7"), Some("xhigh"), " review the tests "),
+            "grok --model grok-4.7 --effort xhigh -- 'review the tests'"
+        );
+        assert_eq!(command("grok", None, Some("max"), "--always-approve"), "grok -- --always-approve");
         // No model aliases or first prompt known for these: started plain.
         assert_eq!(command("codex", Some("opus"), None, ""), "codex");
         assert_eq!(command("qoder", None, None, "hi"), "qodercli");
@@ -642,6 +658,7 @@ mod tests {
         );
         assert_eq!(items("agy", &tabs), vec![Item::Agent("agy")]);
         assert_eq!(items("antigrav", &tabs), vec![Item::Agent("agy")]);
+        assert_eq!(items("grok build", &tabs), vec![Item::Agent("grok")]);
         assert!(items("nothing here", &tabs).is_empty());
     }
 }

@@ -108,7 +108,7 @@ pub fn short_model(model: &str) -> Option<String> {
             return Some(family.to_string());
         }
     }
-    for prefix in ["gpt-", "gemini-"] {
+    for prefix in ["gpt-", "gemini-", "grok-"] {
         if lower.starts_with(prefix) {
             let parts: Vec<&str> = lower.splitn(3, '-').collect();
             if parts.len() >= 2 && !parts[1].is_empty() {
@@ -126,6 +126,7 @@ pub fn short_agent(agent: &str) -> String {
         "codex" => "Codex",
         "gemini" => "Gemini",
         "agy" => "Antigravity",
+        "grok" => "Grok",
         "qoder" => "Qoder",
         "opencode" => "OpenCode",
         "cursor" => "Cursor",

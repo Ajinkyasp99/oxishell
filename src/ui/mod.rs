@@ -1683,7 +1683,7 @@ impl App {
             let p = i.panes.get_mut(&pane).ok_or(format!("no such pane: {pane}"))?;
             let mut retired;
             // Existing oxi versions send the session id without the event name.
-            let terminal_hook = matches!(agent, "claude" | "codex" | "agy") && (event.is_some() || session.is_some());
+            let terminal_hook = crate::agents::uses_lifecycle_hooks(agent) && (event.is_some() || session.is_some());
             if terminal_hook {
                 let Some(group) = p.foreground_job() else { return Ok(()) };
                 let owner = crate::meta::agent_at_pid(group);
@@ -1722,6 +1722,7 @@ impl App {
                 }
                 let accepted = event.is_none_or(|event| origin.accepts(event, previous, turn.as_deref(), tool_use.as_deref()));
                 if accepted {
+                    origin.ready = event == Some(HookEvent::Ready);
                     match event {
                         Some(HookEvent::Start) => origin.turn = None,
                         Some(HookEvent::Prompt) => origin.turn = turn,
@@ -1826,7 +1827,7 @@ impl App {
                 (_, AgentState::Waiting) => {
                     p.turn_waiting.get_or_insert(now);
                 }
-                (_, AgentState::Idle) => {
+                (Some(HookEvent::Ready), _) | (_, AgentState::Idle) => {
                     if let Some(origin) = &mut p.terminal_agent {
                         origin.running_tools.clear();
                     }
@@ -1834,7 +1835,8 @@ impl App {
                         p.turn_took = Some(now.duration_since(started));
                     }
                     p.turn_waiting = None;
-                    p.turn_complete = true;
+                    p.turn_complete = event != Some(HookEvent::Ready);
+                    p.turn_interrupted = event == Some(HookEvent::Ready);
                 }
                 (_, AgentState::Ended) => {}
             }
@@ -1855,7 +1857,7 @@ impl App {
             if model.is_some() {
                 p.agent_model = model;
             }
-            if state == AgentState::Ended {
+            if state == AgentState::Ended && event != Some(HookEvent::Ready) {
                 p.clear_agent_info();
                 // An interrupted turn leaves the agent in the foreground.
                 p.turn_interrupted = event == Some(HookEvent::Interrupt);
@@ -2451,13 +2453,8 @@ impl App {
             let agent = crate::meta::foreground_pgrp(p.pty_fd())
                 .filter(|pg| *pg > 0)
                 .and_then(|pg| crate::meta::comm(pg).and_then(|c| crate::meta::agent_for_process(&c, &crate::meta::cmdline(pg))))
-                .or(p.fg_agent)
-                .is_some();
-            if agent {
-                crate::shellint::Foreground::Agent
-            } else {
-                crate::shellint::Foreground::Program
-            }
+                .or(p.fg_agent);
+            agent.map_or(crate::shellint::Foreground::Program, crate::shellint::Foreground::Agent)
         } else {
             crate::shellint::Foreground::Shell(&p.shell)
         };

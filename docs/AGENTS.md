@@ -3,7 +3,7 @@
 Any terminal agent runs in an oxishell pane like any other program. What the integration adds:
 
 1. **Identification (no setup)** — the foreground process name is matched against known agents
-   (`claude`, `codex`, `opencode`, `gemini`, `agy`, `qodercli`, `cursor-agent`, `amp`, `aider`). The sidebar then
+   (`claude`, `codex`, `opencode`, `gemini`, `agy`, `grok`, `qodercli`, `cursor-agent`, `amp`, `aider`). The sidebar then
    lists the agent with a grey dot. This only says which program is in the foreground; it does not
    claim to know whether the agent is thinking or waiting.
 2. **State and notifications (hooks)** — agents that offer hooks report real events. oxishell shows
@@ -18,7 +18,7 @@ turn time when a start was reported. It stays in place between turns and clears 
 The clock pauses on an approval or question and shows the total elapsed time when the turn finishes.
 Qoder reports completion without a start, so its strip shows the result without a duration.
 
-Claude Code and Codex also show live tool steps in the strip and under the corresponding sidebar
+Claude Code, Codex, and Grok Build also show live tool steps in the strip and under the corresponding sidebar
 session. A shell step shows the program and a recognized subcommand, such as `Running cargo test`.
 A file step shows the file name. Command arguments and directory paths are excluded, and step text
 stays in memory. It is excluded from notifications, notification history, logs, and saved sessions.
@@ -81,6 +81,7 @@ oxi hooks uninstall claude
 | Antigravity (`agy`) | `~/.gemini/config/hooks.json` | SessionStart → idle, PreInvocation → running, `ask_question` PreToolUse → waiting, `ask_question` PostToolUse → running, Stop → done (or ended when canceled) |
 | Qoder CLI | `~/.qoder/settings.json` | Stop → done, SessionEnd → ended |
 | Codex CLI | `~/.codex/config.toml` (or `$CODEX_HOME/config.toml`, inline `hooks`) | UserPromptSubmit / PreModelRequest / PostToolUse → running, PermissionRequest / request_user_input PreToolUse → waiting, Stop → done, Interrupt / SessionEnd → ended |
+| Grok Build | `~/.grok/hooks/oxishell.json` (or `$GROK_HOME/hooks/oxishell.json`) | UserPromptSubmit → running, permission prompts and questions → waiting, Stop → done, cancellation or failure → ready, SessionEnd → ended |
 | OpenCode | `~/.config/opencode/plugins/oxishell.js` | session.status busy → running, session.idle → done, permission → waiting |
 
 Event names use each agent's native hook system. Notes:
@@ -94,13 +95,13 @@ Event names use each agent's native hook system. Notes:
   oxishell-managed `notify` entry with lifecycle hooks to avoid duplicate completion alerts.
 - The hook command exits 0 silently when not running inside oxishell, or if the app is not reachable, so
   hooks never break the agent.
-- On Linux and macOS, Claude, Codex, and Antigravity hook events follow the foreground agent in the pane. When its
+- On Linux and macOS, Claude, Codex, Antigravity, and Grok hook events follow the foreground agent in the pane. When its
   terminal returns to the shell, the live status clears and the session id stays available for resume.
   Duplicate input and completion reports are coalesced. Resolved input alerts remain in history,
   marked read, and OxiShell withdraws their freedesktop and GTK notifications. Claude idle and
   informational notices are skipped. Antigravity's `oxishell` entry in `~/.gemini/config/hooks.json`
   is managed alongside any existing named hooks, and subagent events (`parentConversationId`) are ignored.
-- Claude and Codex have an all-tools `PreToolUse` hook with a two-second timeout for live steps.
+- Claude, Codex, and Grok have an all-tools `PreToolUse` hook with a two-second timeout for live steps.
   The existing question hooks still report requests for input. The step hook produces no stdout.
 - Run `oxi hooks install claude codex` again after upgrading to enable live steps. Restart your agents
   and review and trust the new Codex hooks in `/hooks`.
@@ -143,6 +144,18 @@ If you already have a notify program, keep it and call
 `oxi agent-event --agent codex --codex-json "$1"` from that script. The legacy JSON argument format
 remains supported. CLI/GTK lifecycle tests use hook fixtures; a live authenticated Codex conversation
 is still a manual check.
+
+### Grok Build setup
+
+Install the [Grok Build CLI](https://docs.grok.com/build/overview) and make `grok` available on your
+shell's PATH. Run `oxi hooks install grok` or enable Grok Build in **Settings → Notifications →
+Agent Hooks**. Restart Grok and open `/hooks` to review the installed hooks. You can start Grok from
+the tab bar's **+** launcher with an optional model, reasoning effort, and first prompt.
+
+OxiShell reports tool approvals and Grok's question or plan prompts. The pane returns to Ready after
+an interrupted or failed turn and shows Done only after a completion event. Review approvals in the
+Grok terminal and use Grok's `/usage` command to check credits.
+Grok handles its own prompt shortcuts, including Alt+Enter in its default input mode.
 
 ## Session resume
 
