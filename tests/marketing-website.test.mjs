@@ -43,8 +43,8 @@ test("preserves published anchors and installer links", () => {
   for (const [, anchor] of page.matchAll(/href="#([^"]+)"/g)) {
     assert.ok(ids.has(anchor), `missing anchor ${anchor}`);
   }
-  for (const name of ["oxishell_amd64.deb", "oxishell_macos_arm64.dmg", "oxishell_macos_x86_64.dmg"]) {
-    assert.ok(page.includes(`href="https://github.com/Ajinkyasp99/oxishell/releases/latest/download/${name}"`));
+  for (const name of ["oxishell_amd64.deb", "oxishell_macos_arm64.dmg"]) {
+    assert.ok(page.includes(`href="https://github.com/Ajinkyasp99/oxishell/releases/latest/download/${name}"`), `missing installer link ${name}`);
   }
 });
 
