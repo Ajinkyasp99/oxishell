@@ -209,6 +209,7 @@ pub(super) struct Doc {
     pub root: gtk4::Box,
     view: sourceview5::View,
     buffer: sourceview5::Buffer,
+    find: std::cell::OnceCell<FindBar>,
     content: gtk4::Stack,
     status_title: gtk4::Label,
     status: gtk4::Label,
@@ -406,6 +407,7 @@ impl Doc {
             root,
             view,
             buffer,
+            find: Default::default(),
             content,
             status_title,
             status,
@@ -1751,6 +1753,161 @@ pub fn paste_text(app: &AppRc) -> bool {
         return false;
     };
     view.buffer().paste_clipboard(&view.clipboard(), None, true);
+    true
+}
+
+#[derive(Clone, Copy)]
+enum FindStep {
+    Incremental,
+    Next,
+    Previous,
+}
+
+struct FindBar {
+    row: gtk4::Box,
+    entry: gtk4::Entry,
+    context: sourceview5::SearchContext,
+}
+
+impl FindBar {
+    fn new(doc: &Rc<Doc>) -> Self {
+        let settings = sourceview5::SearchSettings::builder()
+            .wrap_around(true)
+            .case_sensitive(false)
+            .build();
+        let context = sourceview5::SearchContext::new(&doc.buffer, Some(&settings));
+        let row = gtk4::Box::new(Orientation::Horizontal, 4);
+        row.add_css_class("toolbar");
+        let entry = gtk4::Entry::builder()
+            .placeholder_text("Find in file")
+            .hexpand(true)
+            .width_chars(10)
+            .build();
+        entry.set_widget_name("editor-find");
+        let count = gtk4::Label::new(None);
+        count.add_css_class("dim-label");
+        row.append(&entry);
+        row.append(&count);
+        context.connect_occurrences_count_notify(move |ctx| {
+            let n = ctx.occurrences_count();
+            if n < 0 || ctx.settings().search_text().is_none() {
+                count.set_label("");
+            } else if n == 0 {
+                count.set_label("No matches");
+            } else if n == 1 {
+                count.set_label("1 match");
+            } else {
+                count.set_label(&format!("{n} matches"));
+            }
+        });
+        let weak = Rc::downgrade(doc);
+        entry.connect_changed(move |entry| {
+            let Some(doc) = weak.upgrade() else { return };
+            let query = entry.text();
+            settings.set_search_text((!query.is_empty()).then_some(query.as_str()));
+            if !query.is_empty() {
+                doc.find_match(FindStep::Incremental);
+            } else if let Some((start, _)) = doc.buffer.selection_bounds() {
+                doc.buffer.place_cursor(&start);
+            }
+        });
+        for (icon, tooltip, backwards) in [
+            ("go-up-symbolic", "Previous match (Shift+Enter)", true),
+            ("go-down-symbolic", "Next match (Enter)", false),
+        ] {
+            let button = bar_button(icon, tooltip, if backwards { "find-previous" } else { "find-next" });
+            let weak = Rc::downgrade(doc);
+            button.connect_clicked(move |_| {
+                if let Some(doc) = weak.upgrade() {
+                    doc.find_match(if backwards { FindStep::Previous } else { FindStep::Next });
+                }
+            });
+            row.append(&button);
+        }
+        let close = bar_button("window-close-symbolic", "Close search (Esc)", "find-close");
+        let weak = Rc::downgrade(doc);
+        close.connect_clicked(move |_| {
+            if let Some(doc) = weak.upgrade() {
+                doc.close_find();
+            }
+        });
+        row.append(&close);
+        let keys = gtk4::EventControllerKey::new();
+        keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        let weak = Rc::downgrade(doc);
+        keys.connect_key_pressed(move |_, key, _, state| {
+            use gtk4::gdk::{Key, ModifierType};
+            let Some(doc) = weak.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            let Some(find) = doc.find.get().filter(|f| f.row.is_visible()) else {
+                return glib::Propagation::Proceed;
+            };
+            let mods = state & gtk4::accelerator_get_default_mod_mask();
+            if key == Key::Escape && mods.is_empty() {
+                doc.close_find();
+            } else if matches!(key, Key::Return | Key::KP_Enter)
+                && (mods.is_empty() || mods == ModifierType::SHIFT_MASK)
+                && find.entry.focus_child().is_some()
+            {
+                doc.find_match(if mods.is_empty() { FindStep::Next } else { FindStep::Previous });
+            } else {
+                return glib::Propagation::Proceed;
+            }
+            glib::Propagation::Stop
+        });
+        doc.root.add_controller(keys);
+        doc.root.insert_child_after(&row, doc.root.first_child().as_ref());
+        Self { row, entry, context }
+    }
+}
+
+impl Doc {
+    fn find_match(&self, step: FindStep) {
+        let Some(find) = self.find.get() else { return };
+        let cursor = self.buffer.iter_at_mark(&self.buffer.get_insert());
+        let (start, end) = self.buffer.selection_bounds().unwrap_or((cursor, cursor));
+        let hit = match step {
+            FindStep::Previous => find.context.backward(&start),
+            FindStep::Next => find.context.forward(&end),
+            // Keep the current occurrence while the query is being refined.
+            FindStep::Incremental => find.context.forward(&start),
+        };
+        if let Some((mut start, end, _)) = hit {
+            self.buffer.select_range(&end, &start);
+            self.view.scroll_to_iter(&mut start, 0.1, false, 0.0, 0.0);
+        } else if matches!(step, FindStep::Incremental) {
+            self.buffer.place_cursor(&start);
+        }
+    }
+
+    fn close_find(&self) {
+        if let Some(find) = self.find.get() {
+            find.row.set_visible(false);
+            find.context.settings().set_search_text(None);
+            self.view.grab_focus();
+        }
+    }
+}
+
+/// Single-click previews leave keyboard focus in Explorer.
+pub fn find_in_file(app: &AppRc) -> bool {
+    let Some((_, doc)) = shown(app) else { return false };
+    if doc.diff.is_some()
+        || doc.content.visible_child_name().as_deref() != Some("text")
+        || !(has_focus(app) || super::project_files::has_focus(app))
+    {
+        return false;
+    }
+    let find = doc.find.get_or_init(|| FindBar::new(&doc));
+    find.row.set_visible(true);
+    find.entry.grab_focus();
+    find.entry.select_region(0, -1);
+    let query = find.entry.text();
+    if !query.is_empty() {
+        find.context.settings().set_search_text(Some(&query));
+        doc.find_match(FindStep::Incremental);
+    }
     true
 }
 

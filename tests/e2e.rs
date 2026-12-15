@@ -557,6 +557,58 @@ fn codex_tool_step_ipc_drops_command_arguments_and_times_out_silently() {
 }
 
 #[test]
+fn codex_sessions_report_to_their_own_panes() {
+    if !have_display() {
+        return;
+    }
+    let e = Env::new("codex-panes");
+    let home = e.root.join("home");
+    let cli = env!("CARGO_BIN_EXE_oxi");
+    let settings = oxishell::agents::install_codex("", cli).unwrap();
+    std::fs::create_dir_all(home.join(".codex")).unwrap();
+    std::fs::write(home.join(".codex/config.toml"), &settings).unwrap();
+    let hooks: toml::Table = toml::from_str(&settings).unwrap();
+    let hook = |event: &str| hooks["hooks"][event][0]["hooks"][0]["command"].as_str().unwrap();
+    std::fs::write(home.join(".bashrc"), "export PATH=\"$HOME:$PATH\"\n").unwrap();
+    let bin = home.join("codex");
+    std::fs::write(
+        &bin,
+        format!(
+            r#"#!/bin/bash
+if [[ $1 == --help ]]; then echo '  --no-daemon'; exit; fi
+[[ $1 == --no-daemon ]] || exit 1
+printf '{{"hook_event_name":"UserPromptSubmit","session_id":"session-%s","turn_id":"1"}}' "$OXISHELL_PANE_ID" | {}
+echo fixture-running
+read -r
+printf '{{"hook_event_name":"Stop","session_id":"session-%s","turn_id":"1"}}' "$OXISHELL_PANE_ID" | {}
+echo fixture-done
+read -r
+"#,
+            hook("UserPromptSubmit"),
+            hook("Stop")
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let app = e.start();
+    let first = first_pane(&e);
+    let second = e.ok("pane.split", json!({"pane": first, "direction": "right"}))["pane"]
+        .as_u64()
+        .unwrap();
+    let state = |pane: u64| e.panes().into_iter().find(|p| p["id"] == pane).unwrap()["agent"]["state"].clone();
+    for (pane, command) in [(first, "codex"), (second, "codex resume session-2")] {
+        e.ok("pane.send", json!({"pane": pane, "text": format!("{command}\r")}));
+        e.wait_text(pane, "fixture-running");
+        assert_eq!(state(pane), "running");
+    }
+    e.ok("pane.send", json!({"pane": first, "text": "\r"}));
+    e.wait_text(first, "fixture-done");
+    assert_eq!(state(first), "idle");
+    assert_eq!(state(second), "running");
+    e.stop(app);
+}
+
+#[test]
 fn codex_hooks_install_lifecycle_and_uninstall() {
     if !have_display() {
         return;

@@ -1870,6 +1870,64 @@ fn project_editor_autosaves_and_preserves_external_edits() {
 }
 
 #[test]
+fn project_editor_find_searches_the_preview_without_editing_it() {
+    if !have_input() {
+        return;
+    }
+    gtk4::test_synced(|| {
+        let h = Harness::new("project-find");
+        let repo = h.root.join("project");
+        std::fs::create_dir(&repo).unwrap();
+        let contents = "One two ONE\n";
+        std::fs::write(repo.join("example.txt"), contents).unwrap();
+        let (_, pane) = h.app.new_workspace(Some("find"), Some(repo)).unwrap();
+        let page = h.app.stack.visible_child().unwrap();
+        let tree = named_widget(&page, "project-tree");
+        h.app.run_action("explore-project");
+        assert!(wait_until(&|| label_texts(&tree).iter().any(|t| t == "example.txt"), 3));
+        let row = widgets(&tree)
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk4::Label>().ok())
+            .find(|label| label.label() == "example.txt")
+            .unwrap();
+        click_widget(&h, &row);
+        assert!(wait_until(&|| shown_editor(&page).is_some_and(|t| preview_text(&t) == contents), 3));
+        let view = shown_editor(&page).unwrap();
+        let selected = || view.buffer().selection_bounds().map(|(start, end)| (start.offset(), end.offset()));
+        xdo(&["key", "ctrl+f"]);
+        pump(100);
+        let doc = shown_doc(&page);
+        let find = named_widget(&doc, "editor-find");
+        assert!(find.is_mapped());
+        xdo(&["type", "one"]);
+        assert!(wait_until(&|| label_texts(&doc).iter().any(|t| t == "2 matches"), 2));
+        assert_eq!(selected(), Some((0, 3)));
+        for (key, offset) in [("Return", 8), ("Return", 0), ("shift+Return", 8)] {
+            xdo(&["key", key]);
+            assert!(wait_until(&|| selected() == Some((offset, offset + 3)), 2), "{key} to {offset}");
+        }
+        xdo(&["key", "Escape"]);
+        assert!(wait_until(&|| view.has_focus() && !find.is_mapped(), 2));
+        xdo(&["key", "ctrl+f"]);
+        pump(100);
+        xdo(&["type", "missing"]);
+        assert!(wait_until(&|| label_texts(&doc).iter().any(|t| t == "No matches"), 2));
+        assert_eq!(preview_text(&view), contents);
+        assert!(!view.buffer().is_modified());
+        assert_eq!(file_tabs(&page), [("example.txt".to_string(), true)]);
+        assert_eq!(selected(), None);
+        let scrollback = h.app.inner.borrow().panes[&pane].search.clone();
+        assert!(!scrollback.is_search_mode());
+        xdo(&["key", "Escape"]);
+        assert!(wait_until(&|| view.has_focus(), 2));
+        h.app.focus_pane(pane);
+        assert!(wait_until(&|| shown_editor(&page).is_none(), 2));
+        xdo(&["key", "ctrl+shift+f"]);
+        assert!(wait_until(&|| scrollback.is_search_mode(), 2));
+    });
+}
+
+#[test]
 fn project_explorer_opens_files_in_editor_tabs_that_edit_and_save() {
     if !have_input() {
         return;

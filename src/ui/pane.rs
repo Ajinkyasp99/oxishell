@@ -748,6 +748,9 @@ impl App {
             env.push("OXISHELL_BLOCKS=1".to_string());
         }
         let shell_name = crate::shellint::shell_name(&argv[0]).to_string();
+        if crate::agents::hooks_installed(&crate::paths::home(), "codex") {
+            env.push("OXISHELL_CODEX_HOOKS=1".to_string());
+        }
         if shell_name == "bash" {
             env.push(format!("PROMPT_COMMAND={}", crate::shellint::BASH_PROMPT_COMMAND));
         }
