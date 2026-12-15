@@ -77,6 +77,37 @@ pub fn read_new_commands(path: &Path, offset: &mut u64) -> Vec<String> {
     parse_hist_log(&String::from_utf8_lossy(&buf[..=end]))
 }
 
+// A shared Codex server runs hooks with the environment of the pane that
+// started it, even after that pane closes. Keep interactive sessions local.
+// Install after the user's startup files, and only probe the CLI on invocation.
+macro_rules! codex_pane_hook {
+    () => {
+        r#"
+if [[ ${OXISHELL_CODEX_HOOKS-} == 1 && -z ${__oxishell_codex_checked-} ]]; then
+  __oxishell_codex_checked=1
+  if command -v codex >/dev/null && ! alias codex >/dev/null 2>&1 && ! typeset -f codex >/dev/null; then
+    function codex {
+      local __oxi_arg
+      for __oxi_arg in "$@"; do
+        case "$__oxi_arg" in
+          --no-daemon|--remote|--remote=*|--help|-h|--version|-V|queue|remote-control|app-server|exec|e|review|\
+          agents|login|logout|mcp|plugin|completion|update|doctor|sandbox|debug|archive|delete|\
+          migrate-rollouts|migrate-nfs-db|unarchive|exec-server|features|help)
+            command codex "$@"; return $? ;;
+          --) break ;;
+        esac
+      done
+      if [[ $(command codex --help </dev/null 2>/dev/null) == *--no-daemon* ]]; then
+        set -- --no-daemon "$@"
+      fi
+      command codex "$@"
+    }
+  fi
+fi
+"#
+    };
+}
+
 /// bash: run at every prompt (shell builtins only, no extra process on bash 5+;
 /// bash 4 and older, such as macOS's `/bin/bash` 3.2, fork one subshell to read
 /// the history, see below).
@@ -94,6 +125,7 @@ pub fn read_new_commands(path: &Path, offset: &mut u64) -> Vec<String> {
 /// tells oxishell when a command finished, and the status how.
 pub const BASH_PROMPT_COMMAND: &str = concat!(
     r#"__oxishell_status=$?; "#,
+    codex_pane_hook!(),
     // Every command bash adds to its history is appended to the pane's log.
     // The first prompt only records the history number, so the previous
     // session's last command is not logged again; Enter on an empty line and
@@ -120,13 +152,13 @@ pub fn snippet(shell: &str) -> Option<String> {
             "# oxishell context chips (already automatic unless your config sets PROMPT_COMMAND)\nPROMPT_COMMAND='{}'\"${{PROMPT_COMMAND:+; $PROMPT_COMMAND}}\"\n",
             BASH_PROMPT_COMMAND.replace('\'', r"'\''")
         ),
-        "zsh" => r#"# oxishell context chips and compact prompt — add to ~/.zshrc
+        "zsh" => concat!(r#"# oxishell context chips and compact prompt — add to ~/.zshrc
 if [[ -n "$OXISHELL_ENV_FILE" ]]; then
   # Every command line zsh runs is appended to the pane's history log.
   _oxishell_preexec() { __oxishell_cmd=$1 }
   _oxishell_precmd() {
     local s=$?
-    if [[ -n "$__oxishell_cmd" && "$__oxishell_cmd" != *$'\n'* ]]; then
+"#, codex_pane_hook!(), r#"    if [[ -n "$__oxishell_cmd" && "$__oxishell_cmd" != *$'\n'* ]]; then
       builtin print -r -- "$HISTCMD"$'\t '"$__oxishell_cmd" >>|"${OXISHELL_ENV_FILE%.env}.hist" 2>/dev/null
     fi
     __oxishell_cmd=
@@ -139,10 +171,29 @@ if [[ -n "$OXISHELL_ENV_FILE" ]]; then
   # Typed command in bold cyan (zsh draws the input line itself).
   [[ "$OXISHELL_COMPACT_PROMPT" == 1 && "$OXISHELL_HIGHLIGHT_CMD" == 1 ]] && zle_highlight=(default:fg=cyan,bold)
 fi
-"#
+"#)
         .to_string(),
         "fish" => r#"# oxishell context chips and compact prompt — add to ~/.config/fish/config.fish
 if set -q OXISHELL_ENV_FILE
+    if test "$OXISHELL_CODEX_HOOKS" = 1; and type -q codex; and not functions -q codex
+        function codex
+            for arg in $argv
+                switch "$arg"
+                    case --no-daemon --remote '--remote=*' --help -h --version -V queue remote-control app-server exec e review \
+                         agents login logout mcp plugin completion update doctor sandbox debug archive delete \
+                         migrate-rollouts migrate-nfs-db unarchive exec-server features help
+                        command codex $argv
+                        return $status
+                    case --
+                        break
+                end
+            end
+            if command codex --help </dev/null 2>/dev/null | string match -q -- '*--no-daemon*'
+                set argv --no-daemon $argv
+            end
+            command codex $argv
+        end
+    end
     # Every command fish runs is appended to the pane's history log.
     function _oxishell_postexec --on-event fish_postexec
         set -g __oxishell_cmd $argv[1]
@@ -294,6 +345,47 @@ mod tests {
             .output()
             .unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout), "one\ntwo\n");
+    }
+
+    #[test]
+    fn codex_pane_hook_preserves_arguments_and_respects_existing_launchers() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("oxishell-codex-shell-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let bin = dir.join("codex");
+        std::fs::write(
+            &bin,
+            r#"#!/bin/sh
+if [ "$1" = --help ]; then echo "$SUPPORTED"; else printf '<%s>' "$@"; fi
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for shell in ["bash", "zsh"] {
+            if shell == "zsh" && std::process::Command::new(shell).arg("--version").output().is_err() {
+                continue;
+            }
+            let run = |setup: &str, args: &str| {
+                let command = format!("PATH=$FIXTURE_DIR\n{setup}\n{}\ncodex {args}", codex_pane_hook!());
+                let out = std::process::Command::new(shell)
+                    .args(["-fc", &command])
+                    .env("FIXTURE_DIR", &dir)
+                    .env("OXISHELL_CODEX_HOOKS", "1")
+                    .env("SUPPORTED", "--no-daemon")
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "{shell}: {out:?}");
+                String::from_utf8(out.stdout).unwrap()
+            };
+            assert_eq!(run("", "resume 'a b'"), "<--no-daemon><resume><a b>");
+            assert_eq!(run("", "--no-daemon"), "<--no-daemon>");
+            assert_eq!(run("", "--remote ws://localhost"), "<--remote><ws://localhost>");
+            assert_eq!(run("", "queue 'a b'"), "<queue><a b>");
+            assert_eq!(run("unset SUPPORTED", "resume"), "<resume>");
+            assert_eq!(run("unset OXISHELL_CODEX_HOOKS", "resume"), "<resume>");
+            assert_eq!(run("function codex { printf custom; }", ""), "custom");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// A zsh pane runs the user's own startup files and reports to the env file.

@@ -2250,6 +2250,9 @@ impl App {
                 }
                 return glib::Propagation::Proceed;
             }
+            if mods == primary_mask() && key.to_lower() == gdk::Key::f && editor::find_in_file(&a) {
+                return glib::Propagation::Stop;
+            }
             if mods == primary_mask() && key.to_lower() == gdk::Key::s && editor::save_focused(&a) {
                 return glib::Propagation::Stop;
             }
