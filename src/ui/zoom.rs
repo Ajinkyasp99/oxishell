@@ -35,7 +35,7 @@ pub fn add_key_aliases(map: &mut HashMap<(u32, gdk::ModifierType), String>, conf
     }
 }
 
-fn scroll_action(state: gdk::ModifierType, dy: f64) -> Option<&'static str> {
+pub(super) fn scroll_action(state: gdk::ModifierType, dy: f64) -> Option<&'static str> {
     if state != super::primary_mask() || !dy.is_finite() || dy == 0.0 {
         return None;
     }

@@ -1,5 +1,20 @@
 # Release notes
 
+## Unreleased
+
+- **Image previews.** Open images up to 64 MiB in a tab. Fit the image to the tab, view it at
+  100%, or zoom with the toolbar, keyboard shortcuts or Ctrl/⌘ + scroll wheel. A checkerboard
+  shows transparent areas. Animated GIFs show the first frame.
+- **CSV and TSV tables.** Browse rows with the first row as column headers. For UTF-8 files up
+  to 1 MiB, switch to **Text** to edit, then save and switch back to **Table**.
+- **Spreadsheet previews.** Browse Excel and OpenDocument workbooks (`.xlsx`, `.xlsm`, `.xls`,
+  `.ods`) in read-only tabs for each sheet. The viewer shows cell values and omits formulas,
+  formatting and charts. Tables support files up to 50 MiB and show up to 10,000 rows per sheet.
+- **Automatic refresh.** When another app or agent rewrites a file, the viewer reloads it and
+  keeps your zoom, scroll position and selected sheet. New and changed rows briefly light up.
+- **Open with Default App.** For unsupported files such as PDFs and archives, check the file type
+  and size, then open the file in your system's default app.
+
 ## 1.2.0 — 2026-12-14
 
 - **Grok Build support.** OxiShell detects `grok` sessions in terminals. Start Grok from the tab bar's

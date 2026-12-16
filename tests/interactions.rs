@@ -1900,7 +1900,7 @@ fn project_editor_find_searches_the_preview_without_editing_it() {
         let find = named_widget(&doc, "editor-find");
         assert!(find.is_mapped());
         xdo(&["type", "one"]);
-        assert!(wait_until(&|| label_texts(&doc).iter().any(|t| t == "2 matches"), 2));
+        assert!(wait_until(&|| label_texts(&doc).iter().any(|t| t == "1 of 2"), 2));
         assert_eq!(selected(), Some((0, 3)));
         for (key, offset) in [("Return", 8), ("Return", 0), ("shift+Return", 8)] {
             xdo(&["key", key]);
@@ -1924,6 +1924,89 @@ fn project_editor_find_searches_the_preview_without_editing_it() {
         assert!(wait_until(&|| shown_editor(&page).is_none(), 2));
         xdo(&["key", "ctrl+shift+f"]);
         assert!(wait_until(&|| scrollback.is_search_mode(), 2));
+    });
+}
+
+#[test]
+fn project_editor_replace_one_and_all_are_file_local_and_undoable() {
+    if !have_input() {
+        return;
+    }
+    gtk4::test_synced(|| {
+        let h = Harness::new("project-replace");
+        h.app.inner.borrow_mut().config.editor.autosave = false;
+        let repo = h.root.join("project");
+        std::fs::create_dir(&repo).unwrap();
+        let file = repo.join("a.txt");
+        let other = repo.join("b.txt");
+        let contents = "One two ONE one\n";
+        std::fs::write(&file, contents).unwrap();
+        std::fs::write(&other, contents).unwrap();
+        h.app.new_workspace(Some("replace"), Some(repo)).unwrap();
+        let page = h.app.stack.visible_child().unwrap();
+        let tree = named_widget(&page, "project-tree").downcast::<gtk4::ListView>().unwrap();
+        h.app.run_action("explore-project");
+        assert!(wait_until(&|| label_texts(&tree).iter().any(|l| l == "a.txt"), 3));
+        tree.emit_by_name::<()>("activate", &[&0u32]);
+        assert!(wait_until(&|| shown_editor(&page).is_some_and(|t| t.is_editable()), 3));
+        let view = shown_editor(&page).unwrap();
+        view.grab_focus();
+        let doc = shown_doc(&page);
+        xdo(&["key", "ctrl+f"]);
+        pump(120);
+        let replace = named_widget(&doc, "editor-replace");
+        assert!(!replace.is_mapped());
+        xdo(&["type", "one"]);
+        assert!(wait_until(&|| label_texts(&doc).iter().any(|t| t == "1 of 3"), 2));
+        click_widget(&h, &named_widget(&doc, "toggle-replace"));
+        assert!(replace.is_mapped());
+        xdo(&["type", "three"]);
+        pump(150);
+        screenshot(&h.app.window, "editor-replace");
+        click_widget(&h, &named_widget(&doc, "replace-one"));
+        assert_eq!(preview_text(&view), "three two ONE one\n");
+        assert_eq!(view.buffer().selection_bounds().unwrap().0.offset(), 10);
+        click_widget(&h, &named_widget(&doc, "replace-all"));
+        assert_eq!(preview_text(&view), "three two three three\n");
+        assert_eq!(file_tabs(&page), [("a.txt".to_string(), false)]);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), contents);
+        xdo(&["key", "Escape"]);
+        assert!(wait_until(&|| view.has_focus(), 2));
+        xdo(&["key", "ctrl+z"]);
+        assert!(wait_until(&|| preview_text(&view) == "three two ONE one\n", 2));
+        view.buffer().place_cursor(&view.buffer().start_iter());
+        xdo(&["key", "ctrl+h"]);
+        assert!(wait_until(&|| replace.is_mapped() && replace.focus_child().is_some(), 2));
+        assert!(
+            wait_until(&|| label_texts(&doc).iter().any(|t| t == "1 of 2"), 2),
+            "{:?}",
+            label_texts(&doc)
+        );
+        xdo(&["key", "ctrl+a", "BackSpace"]);
+        pump(100);
+        assert!(replace.clone().downcast::<gtk4::Entry>().unwrap().text().is_empty());
+        xdo(&["key", "Return"]);
+        assert!(
+            wait_until(&|| preview_text(&view) == "three two  one\n", 2),
+            "{:?}",
+            preview_text(&view)
+        );
+        xdo(&["key", "ctrl+alt+Return"]);
+        assert!(wait_until(&|| preview_text(&view) == "three two  \n", 2));
+        assert!(!named_widget(&doc, "replace-all").is_sensitive());
+        xdo(&["key", "ctrl+alt+Return", "ctrl+s"]);
+        assert!(wait_until(&|| std::fs::read_to_string(&file).unwrap() == "three two  \n", 3));
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), contents);
+
+        // Even a short replacement can push an otherwise editable file over the limit.
+        let large = "one ".repeat(1024);
+        view.buffer().set_text(&large);
+        assert!(wait_until(&|| named_widget(&doc, "replace-all").is_sensitive(), 2));
+        replace.downcast::<gtk4::Entry>().unwrap().set_text(&"x".repeat(1024));
+        click_widget(&h, &named_widget(&doc, "replace-all"));
+        assert_eq!(preview_text(&view), large);
+        assert!(label_texts(&doc).iter().any(|label| label == "Over 1 MiB"));
+        view.buffer().set_modified(false);
     });
 }
 
@@ -6350,6 +6433,37 @@ fn scm_row_button(page: &gtk4::Widget, group: &str, rel: &str, name: &str) -> Op
 }
 
 #[test]
+fn source_control_file_menu_stays_open_until_selection() {
+    if !have_input() {
+        return;
+    }
+    gtk4::test_synced(|| {
+        let h = Harness::new("scm-menu");
+        let repo = test_repo(&h, "scmproj", &[("a.txt", "before\n")], &[("a.txt", "after\n")]);
+        h.app.new_workspace(Some("scmproj"), Some(repo.clone())).unwrap();
+        let page = h.app.stack.visible_child().unwrap();
+        h.app.run_action("source-control");
+        assert!(wait_until(&|| scm_rows(&page, "scm-group-changes") == ["a.txt"], 5));
+        pump(400); // Let the panel slide into place before aiming the pointer.
+        let row = named_widget(&page, "scm-row-a.txt");
+        let (x, y) = window_point(&h, &row);
+        xdo(&["mousemove", "--window", &h.window, &x.to_string(), &y.to_string()]);
+        pump(80);
+        xdo(&["click", "3"]);
+        let stage = || button_with(&row, "flat", "Stage Changes").filter(|b| b.is_mapped());
+        assert!(wait_until(&|| stage().is_some(), 2), "file menu did not open");
+        // Leave the menu idle beyond the one-second popover cleanup delay.
+        pump(1300);
+        click_widget(&h, &stage().expect("file menu closed before selection"));
+        assert!(wait_until(
+            &|| git_out(&repo, &["diff", "--cached", "--name-only"]).trim() == "a.txt",
+            3
+        ));
+        assert!(stage().is_none());
+    });
+}
+
+#[test]
 fn source_control_lists_groups_stages_and_opens_diffs() {
     if !have_input() {
         return;
@@ -6723,5 +6837,213 @@ fn a_failed_commit_keeps_the_message() {
             label_texts(&error)
         );
         assert_eq!(preview_text(&message), "Keep me", "the message stays for another try");
+    });
+}
+
+#[test]
+fn file_viewers_show_images_tables_and_reload_from_disk() {
+    if !have_input() {
+        return;
+    }
+    gtk4::test_synced(|| {
+        let h = Harness::new("file-viewers");
+        let repo = h.root.join("viewers");
+        std::fs::create_dir(&repo).unwrap();
+        let pixels = glib::Bytes::from_owned(vec![200u8; 40 * 20 * 4]);
+        let png = gtk4::gdk::MemoryTexture::new(40, 20, gtk4::gdk::MemoryFormat::R8g8b8a8, &pixels, 40 * 4);
+        std::fs::write(repo.join("photo.png"), png.save_to_png_bytes()).unwrap();
+        let csv = repo.join("sales.csv");
+        std::fs::write(&csv, b"date;region\n2026-11-01;Caf\xe9\n2026-11-02;North\n2026-11-03;South\n").unwrap();
+        let workbook = {
+            let mut book = rust_xlsxwriter::Workbook::new();
+            let summary = book.add_worksheet().set_name("Summary").unwrap();
+            summary.write(0, 0, "Region").unwrap();
+            summary.write(1, 0, "North").unwrap();
+            let notes = book.add_worksheet().set_name("Notes").unwrap();
+            notes.write(0, 0, "Item").unwrap();
+            book.save_to_buffer().unwrap()
+        };
+        let xlsx = repo.join("report.xlsx");
+        std::fs::write(&xlsx, &workbook).unwrap();
+        std::fs::write(repo.join("brochure.pdf"), b"%PDF-1.4\n\0binary").unwrap();
+
+        h.app.new_workspace(Some("viewers"), Some(repo.clone())).unwrap();
+        let page = h.app.stack.visible_child().unwrap();
+        let tree = named_widget(&page, "project-tree").downcast::<gtk4::ListView>().unwrap();
+        h.app.run_action("explore-project");
+        assert!(wait_until(&|| label_texts(&tree).iter().any(|l| l == "sales.csv"), 3));
+        let open = |name: &str| {
+            let position = label_texts(&tree)
+                .iter()
+                .filter(|l| l.contains('.'))
+                .position(|l| l == name)
+                .unwrap_or_else(|| panic!("{name} in {:?}", label_texts(&tree)));
+            tree.emit_by_name::<()>("activate", &[&(position as u32)]);
+            assert!(wait_until(&|| file_tabs(&page).iter().any(|(t, _)| t == name), 3));
+            pump(500); // let the tab crossfade finish, so only the new tab is mapped
+            shown_doc(&page)
+        };
+        let label = |root: &gtk4::Widget, name: &str| named_widget(root, name).downcast::<gtk4::Label>().unwrap().label();
+        let columns = |doc: &gtk4::Widget| -> Vec<String> {
+            let view = named_widget(doc, "table-view").downcast::<gtk4::ColumnView>().unwrap();
+            let columns = view.columns();
+            (1..columns.n_items())
+                .filter_map(|i| columns.item(i).and_downcast::<gtk4::ColumnViewColumn>())
+                .filter_map(|c| c.title().map(|t| t.to_string()))
+                .collect()
+        };
+        let rows = |doc: &gtk4::Widget| {
+            named_widget(doc, "table-view")
+                .downcast::<gtk4::ColumnView>()
+                .unwrap()
+                .model()
+                .map_or(0, |m| m.n_items())
+        };
+
+        // An image: fitted, then 100%, then the zoom keys zoom it.
+        let doc = open("photo.png");
+        let picture = named_widget(&doc, "image-view");
+        assert!(wait_until(
+            &|| picture.is_mapped() && label(&doc, "image-zoom-label").starts_with("Fit"),
+            3
+        ));
+        assert!(label(&doc, "viewer-meta").starts_with("40 × 20"), "{}", label(&doc, "viewer-meta"));
+        screenshot(&h.app.window, "file-viewers-image");
+        click_widget(&h, &named_widget(&doc, "image-actual"));
+        assert_eq!(label(&doc, "image-zoom-label"), "100%");
+        picture.grab_focus();
+        xdo(&["key", "ctrl+equal"]);
+        assert!(
+            wait_until(&|| label(&doc, "image-zoom-label") == "150%", 2),
+            "{}",
+            label(&doc, "image-zoom-label")
+        );
+
+        std::fs::write(repo.join("photo.png"), b"broken").unwrap();
+        let viewer = named_widget(&doc, "file-viewer");
+        assert!(wait_until(&|| named_widget(&viewer, "card-default-app").is_mapped(), 3));
+        assert_eq!(label(&doc, "viewer-status"), "Couldn't decode this image.");
+        std::fs::write(repo.join("photo.png"), png.save_to_png_bytes()).unwrap();
+        assert!(wait_until(&|| picture.is_mapped() && label(&doc, "image-zoom-label") == "150%", 3));
+
+        // A CSV: a table with its header; a write on disk reloads it with a chip.
+        let doc = open("sales.csv");
+        assert!(wait_until(&|| named_widget(&doc, "table-view").is_mapped() && rows(&doc) == 3, 3));
+        assert_eq!(columns(&doc), ["date", "region"]);
+        assert!(wait_until(&|| label_texts(&doc).iter().any(|text| text == "Café"), 2));
+        let text_mode = named_widget(&doc, "csv-mode-text");
+        assert!(!text_mode.is_sensitive());
+        assert!(!named_widget(&doc, "project-save").is_visible());
+        assert!(label(&doc, "viewer-meta").starts_with("3 rows"), "{}", label(&doc, "viewer-meta"));
+        let chip = named_widget(&doc, "viewer-chip");
+        assert!(!chip.is_visible());
+        std::fs::write(
+            &csv,
+            "date;region\n2026-11-01;Café\n2026-11-02;North\n2026-11-03;South\n2026-11-04;West\n",
+        )
+        .unwrap();
+        assert!(wait_until(&|| rows(&doc) == 4 && chip.is_visible(), 3));
+        assert!(text_mode.is_sensitive());
+        assert_eq!(label(&doc, "viewer-chip"), "Reloaded from disk");
+        assert!(wait_until(
+            &|| widgets(&doc).iter().any(|w| w.has_css_class("changed") && w.is_mapped()),
+            2
+        ));
+        screenshot(&h.app.window, "file-viewers-csv-reloaded");
+
+        // Text mode is the editor; unsaved edits keep it out of the table.
+        click_widget(&h, &named_widget(&doc, "csv-mode-text"));
+        assert!(wait_until(&|| shown_editor(&page).is_some_and(|t| t.is_editable()), 3));
+        let text = shown_editor(&page).unwrap();
+        assert!(preview_text(&text).contains("Café"));
+        assert!(!chip.is_visible());
+        assert!(!named_widget(&doc, "viewer-meta").is_visible());
+        let table = named_widget(&doc, "csv-mode-table");
+        text.grab_focus();
+        text.buffer().place_cursor(&text.buffer().start_iter());
+        text.buffer().insert_at_cursor("x");
+        assert!(wait_until(&|| !table.is_sensitive(), 2), "unsaved edits keep Table off");
+        let save = named_widget(&doc, "project-save");
+        if save.is_sensitive() {
+            click_widget(&h, &save);
+        }
+        assert!(wait_until(&|| table.is_sensitive() && !text.buffer().is_modified(), 4));
+        assert!(
+            wait_until(&|| columns(&doc) == ["xdate", "region"], 3),
+            "save refreshes the hidden table"
+        );
+        click_widget(&h, &table);
+        assert!(wait_until(
+            &|| named_widget(&doc, "table-view").is_mapped() && columns(&doc) == ["xdate", "region"],
+            3
+        ));
+
+        // Deleted, then written again: says so, then shows it again.
+        std::fs::remove_file(&csv).unwrap();
+        assert!(wait_until(&|| label(&doc, "viewer-status") == "This file no longer exists.", 3));
+        std::fs::write(&csv, "date;region\n2026-12-01;East\n").unwrap();
+        assert!(wait_until(&|| named_widget(&doc, "table-view").is_mapped() && rows(&doc) == 1, 3));
+
+        // A large UTF-8 export stays read-only, with the scroll position kept on reload.
+        let export = format!("date;region\n{}", "2026-12-01;East\n".repeat(80_000));
+        std::fs::write(&csv, &export).unwrap();
+        assert!(wait_until(&|| rows(&doc) == 10_000, 5));
+        assert!(!text_mode.is_sensitive());
+        assert_eq!(label(&doc, "table-banner"), "Showing the first 10,000 of 80,000 rows");
+        let view = named_widget(&doc, "table-view").downcast::<gtk4::ColumnView>().unwrap();
+        let scroll = view.vadjustment().unwrap();
+        assert!(wait_until(&|| scroll.upper() > 5000.0, 3));
+        scroll.set_value(1200.0);
+        pump(150);
+        let offset = scroll.value();
+        assert!(offset > 0.0);
+        std::fs::write(&csv, format!("{export}2026-12-02;West\n")).unwrap();
+        assert!(wait_until(&|| label(&doc, "table-banner").contains("80,001"), 5));
+        assert!(wait_until(&|| !chip.is_visible(), 5));
+        assert!(!view.has_css_class("highlighting"));
+        std::fs::write(&csv, format!("{export}2026-12-02;West\n")).unwrap();
+        pump(400);
+        assert!(!chip.is_visible(), "identical bytes do not flash");
+        assert!(
+            (scroll.value() - offset).abs() < 2.0,
+            "scroll moved from {offset} to {}",
+            scroll.value()
+        );
+
+        // A workbook: sheet tabs; a half-written file never flashes an error.
+        let doc = open("report.xlsx");
+        assert!(wait_until(
+            &|| named_widget(&doc, "table-view").is_mapped() && columns(&doc) == ["Region"],
+            3
+        ));
+        let tabs = named_widget(&doc, "sheet-tabs");
+        assert!(tabs.is_visible());
+        click_widget(&h, &named_widget(&doc, "sheet-1"));
+        assert!(wait_until(&|| columns(&doc) == ["Item"], 2));
+        let viewer = named_widget(&doc, "file-viewer").downcast::<gtk4::Stack>().unwrap();
+        std::fs::write(&xlsx, b"PK\x03\x04 half written").unwrap();
+        pump(250); // Let the debounced read see the invalid archive.
+        let mut updated = rust_xlsxwriter::Workbook::new();
+        updated.add_worksheet().set_name("Notes").unwrap().write(0, 0, "Updated").unwrap();
+        updated.add_worksheet().set_name("Summary").unwrap().write(0, 0, "Region").unwrap();
+        std::fs::write(&xlsx, updated.save_to_buffer().unwrap()).unwrap();
+        let until = Instant::now() + Duration::from_millis(1500);
+        while Instant::now() < until {
+            assert_ne!(
+                viewer.visible_child_name().as_deref(),
+                Some("status"),
+                "no error flash on a rewrite"
+            );
+            pump(25);
+        }
+        assert_eq!(columns(&doc), ["Updated"], "the open sheet is kept by name");
+        screenshot(&h.app.window, "file-viewers-workbook");
+
+        // Anything else: its type and the default app.
+        let doc = open("brochure.pdf");
+        let button = named_widget(&doc, "card-default-app");
+        assert!(wait_until(&|| button.is_mapped(), 3));
+        assert!(label(&doc, "file-preview-status").contains("binary"));
+        screenshot(&h.app.window, "file-viewers-other");
     });
 }

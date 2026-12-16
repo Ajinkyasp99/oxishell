@@ -58,6 +58,7 @@ which agent is active and, when supported by its hooks, whether it is running, w
   Grok Build show live tool steps in the pane and sidebar. See [supported agents](#supported-ai-coding-agents).
 - **Terminal workflow.** Search command history and scrollback, accept inline suggestions, inspect command
   blocks with exit status and duration, open web links, and [open files in editor tabs](#project-explorer-and-editor-tabs) with syntax highlighting.
+  Images, CSV/TSV and Excel/LibreOffice spreadsheets open in read-only viewer tabs that reload when the file changes.
   Context chips show the active directory, Git branch, and Python environment when available.
 - **Appearance and navigation.** Pick from 41 bundled Warp themes, import a theme, adjust the font,
   cursor, line spacing and padding, and remap shortcuts. Settings fills the window under the header, with
@@ -198,7 +199,22 @@ workspace on API tests and another on a Codex task, then jump back when Codex as
   **Save**, Ctrl+S on Linux, and Cmd+S on macOS still save immediately and say "Saved" with the file name.
 - When another program changes the file, a clean editor refreshes. An editor with a draft pauses
   autosave and keeps your edits. **Reload from Disk** reads the latest version after confirming any discard.
-- For binaries, images, and larger files, use **Open with Default App** in the path bar.
+- **Images** (PNG, JPEG, GIF, BMP, ICO, TIFF, SVG, WebP) open in a viewer tab fitted to the tab. Zoom with
+  **−** / **+**, **Fit** and **100%** in the path bar, the zoom keys (Ctrl+= / Ctrl+− / Ctrl+0 on Linux,
+  ⌘= / ⌘− / ⌘0 on macOS, while the image has the focus) or Ctrl/⌘ + wheel. Transparent areas show a checkerboard.
+  Animated GIFs show their first frame.
+- **CSV and TSV** files open as a read-only table: the first row is the header, numbers are right-aligned.
+  UTF-8, UTF-16 and Windows-1252 files open, and semicolon-separated "CSV" from European Excel is detected.
+  For UTF-8 text up to 1 MiB, use **Table | Text** in the path bar to edit the file. Save before switching back.
+- **Spreadsheets** (`.xlsx`, `.xlsm`, `.xls`, `.ods`) open as read-only tables with a tab per sheet at the bottom.
+  Cells show their values (not formulas, formatting or charts).
+- Tables show up to 10,000 rows per sheet (the banner says how many there are) from files up to 50 MiB;
+  images up to 64 MiB.
+- Viewer tabs reload by themselves when another program rewrites the file (an agent, Excel, an export script).
+  Zoom, scroll position and the open sheet stay; **Reloaded from disk** shows in the path bar and new or
+  changed rows are tinted for three seconds. A deleted file says so and comes back when the file does.
+- Any other file that isn't UTF-8 text (PDF, archives, video…) shows its type and size with
+  **Open with Default App**. Files over the editor's 1 MiB limit offer the same button.
 
 ### Source Control and diffs
 
@@ -320,6 +336,7 @@ The CLI also supports splitting and focusing panes, reading recent output, and p
 
 **New tab** opens a terminal straight away on both platforms; the **+** button opens the launcher instead.
 **Open folder as workspace** has no Linux default because Ctrl+Shift+O is Split down.
+The font zoom keys (Ctrl+= / Ctrl+− / Ctrl+0, ⌘ on macOS) zoom an image instead while an image tab has the focus.
 On macOS, Source Control uses ⇧⌘G (not VS Code's ⌃⇧G) so Ctrl keys stay with the shell. F7 only moves
 between changes while a diff tab is shown; otherwise it reaches the terminal program.
 

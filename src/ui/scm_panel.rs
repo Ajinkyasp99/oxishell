@@ -542,6 +542,10 @@ impl ScmPanel {
             };
             match result {
                 Ok(Ok(repo)) => {
+                    // Rebuilding identical rows dismisses their open context menus.
+                    if p.repo.borrow().as_ref() == Some(&repo) {
+                        return;
+                    }
                     p.watch(&repo.top);
                     p.repo.replace(Some(repo));
                     p.show_repo();
@@ -931,7 +935,7 @@ impl ScmPanel {
         );
         pop.set_child(Some(&items));
         pop.set_parent(at);
-        super::motion::unparent_closed_popover(&pop);
+        pop.connect_closed(super::motion::unparent_closed_popover);
         pop.popup();
     }
 

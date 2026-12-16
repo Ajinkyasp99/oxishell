@@ -13,6 +13,7 @@ mod diff_view;
 mod edge_reveal;
 mod editor;
 mod file_icons;
+mod file_view;
 mod fonts;
 mod history_panel;
 mod icons;
@@ -2250,7 +2251,10 @@ impl App {
                 }
                 return glib::Propagation::Proceed;
             }
-            if mods == primary_mask() && key.to_lower() == gdk::Key::f && editor::find_in_file(&a) {
+            if mods == primary_mask()
+                && matches!(key.to_lower(), gdk::Key::f | gdk::Key::h)
+                && editor::find_in_file(&a, key.to_lower() == gdk::Key::h)
+            {
                 return glib::Propagation::Stop;
             }
             if mods == primary_mask() && key.to_lower() == gdk::Key::s && editor::save_focused(&a) {
@@ -2572,6 +2576,7 @@ impl App {
                 }
             }
             "notifications" => self.notif_button.popup(),
+            "zoom-in" | "zoom-out" | "zoom-reset" if editor::zoom_shown(self, action) => {}
             "zoom-in" | "zoom-out" | "zoom-reset" => {
                 {
                     let mut i = self.inner.borrow_mut();
