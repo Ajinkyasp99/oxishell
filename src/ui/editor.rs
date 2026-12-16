@@ -6,20 +6,21 @@
 //! Ctrl+S on Linux and ⌘S on macOS.
 
 use super::diff_view::{DiffView, Pair};
+use super::file_view::FileView;
 use super::links::{self, FileTarget};
 use super::project_files::GitMarks;
 use super::AppRc;
 use crate::gitfiles::{self, DiffLine};
 use crate::model::{PaneId, WorkspaceId};
 use crate::scm;
+use crate::viewers::{self, Kind};
 use gtk4::prelude::*;
 use gtk4::{gio, glib, Orientation};
 use libadwaita as adw;
 use libadwaita::prelude::AdwDialogExt;
 use sourceview5::prelude::*;
 use std::cell::{Cell, RefCell};
-use std::io::{self, Read};
-use std::os::unix::fs::OpenOptionsExt;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Mutex;
@@ -27,7 +28,7 @@ use std::time::Duration;
 
 pub(super) const MAX_PREVIEW_BYTES: u64 = 1024 * 1024;
 const DISK_CHANGED: &str = "The file changed on disk. Your edits are still here. Reload from disk to use the latest version.";
-const WATCH_DELAY: Duration = Duration::from_millis(100);
+pub(super) const WATCH_DELAY: Duration = Duration::from_millis(100);
 /// A load faster than this never shows "Loading…", so it does not flash.
 const LOADING_DELAY: Duration = Duration::from_millis(150);
 
@@ -42,8 +43,8 @@ fn next_id() -> DocId {
 pub(super) enum PreviewError {
     Io(io::Error),
     SpecialFile,
-    TooLarge,
-    Binary,
+    TooLarge(u64),
+    Binary(u64),
 }
 
 impl From<io::Error> for PreviewError {
@@ -58,8 +59,8 @@ impl PreviewError {
             Self::Io(err) if err.kind() == io::ErrorKind::NotFound => "This file no longer exists.".into(),
             Self::Io(err) => format!("Couldn't read file: {err}"),
             Self::SpecialFile => "Only regular files can be opened.".into(),
-            Self::TooLarge => "This file exceeds the 1 MiB editor limit.".into(),
-            Self::Binary => "This file is binary or uses an encoding other than UTF-8.".into(),
+            Self::TooLarge(_) => "This file exceeds the 1 MiB editor limit.".into(),
+            Self::Binary(_) => "oxishell can't show this file: it is binary or uses an encoding other than UTF-8.".into(),
         }
     }
 
@@ -69,28 +70,18 @@ impl PreviewError {
 }
 
 fn read_text(path: &Path) -> Result<String, PreviewError> {
-    if !std::fs::metadata(path)?.is_file() {
-        return Err(PreviewError::SpecialFile);
-    }
-    // Recheck the opened file. A path replaced with a FIFO between the stat
-    // and open must not block the worker.
-    let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path)?;
-    let meta = file.metadata()?;
-    if !meta.is_file() {
-        return Err(PreviewError::SpecialFile);
-    }
-    if meta.len() > MAX_PREVIEW_BYTES {
-        return Err(PreviewError::TooLarge);
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_PREVIEW_BYTES + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_PREVIEW_BYTES {
-        return Err(PreviewError::TooLarge);
-    }
+    use viewers::ReadError;
+    let bytes = viewers::read_capped(path, MAX_PREVIEW_BYTES).map_err(|error| match error {
+        ReadError::Missing => PreviewError::Io(io::ErrorKind::NotFound.into()),
+        ReadError::Io(err) => PreviewError::Io(err),
+        ReadError::TooLarge(size) => PreviewError::TooLarge(size),
+        ReadError::NotRegular => PreviewError::SpecialFile,
+    })?;
+    let size = bytes.len() as u64;
     if bytes.contains(&0) {
-        return Err(PreviewError::Binary);
+        return Err(PreviewError::Binary(size));
     }
-    String::from_utf8(bytes).map_err(|_| PreviewError::Binary)
+    String::from_utf8(bytes).map_err(|_| PreviewError::Binary(size))
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -151,6 +142,20 @@ fn save_text(path: &Path, original: &LoadedText, text: &str) -> Result<(), Strin
     })
 }
 
+pub(super) fn default_app_button(action: &gtk4::Button) -> gtk4::Button {
+    let button = gtk4::Button::with_label("Open with Default App");
+    button.set_widget_name("card-default-app");
+    button.add_css_class("suggested-action");
+    button.set_halign(gtk4::Align::Start);
+    let weak = action.downgrade();
+    button.connect_clicked(move |_| {
+        if let Some(action) = weak.upgrade().filter(|b| b.is_sensitive()) {
+            action.emit_clicked();
+        }
+    });
+    button
+}
+
 fn bar_button(icon_name: &str, tooltip: &str, name: &str) -> gtk4::Button {
     let button = gtk4::Button::builder()
         .icon_name(icon_name)
@@ -194,6 +199,13 @@ pub(super) struct DiffSource {
 pub(super) enum Mode {
     Edit,
     Diff(DiffSource),
+}
+
+/// What a file tab with a viewer shows: the viewer, or the text editor (CSV Text mode).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ViewMode {
+    Viewer,
+    Text,
 }
 
 /// One open file: its tab's state and the editor shown under the tab bar.
@@ -243,6 +255,13 @@ pub(super) struct Doc {
     announce_save: Cell<bool>,
     /// Tells the tab bar that the title, preview or dirty state changed.
     on_change: RefCell<Option<Rc<dyn Fn()>>>,
+    /// Image or table viewer of an image, CSV/TSV or spreadsheet file.
+    viewer: Option<Rc<FileView>>,
+    view_mode: Cell<ViewMode>,
+    /// The Table | Text switch of a CSV/TSV tab.
+    mode_buttons: Option<(gtk4::ToggleButton, gtk4::ToggleButton)>,
+    /// "Open with Default App" on the card of a file that can't be shown.
+    card_default_app: gtk4::Button,
 }
 
 /// "~ / proj / src / <b>main.rs</b>": the folders muted, the file name in bold.
@@ -299,11 +318,49 @@ impl Doc {
             },
             "project-save",
         );
+        let kind = match mode {
+            Mode::Edit => viewers::kind(&path),
+            Mode::Diff(_) => Kind::Text,
+        };
+        let viewer = (kind != Kind::Text).then(|| FileView::new(kind, path.clone(), &default_app));
+        let mode_buttons = (kind == Kind::Delimited).then(|| {
+            let table = gtk4::ToggleButton::builder()
+                .label("Table")
+                .active(true)
+                .focus_on_click(false)
+                .tooltip_text("Show as a table")
+                .build();
+            table.set_widget_name("csv-mode-table");
+            let text = gtk4::ToggleButton::builder()
+                .label("Text")
+                .group(&table)
+                .focus_on_click(false)
+                .tooltip_text("Edit as text")
+                .build();
+            text.set_widget_name("csv-mode-text");
+            (table, text)
+        });
         let bar = gtk4::Box::new(Orientation::Horizontal, 2);
         bar.add_css_class("editor-bar");
         bar.append(&path_label);
+        if let Some(v) = &viewer {
+            bar.append(&v.meta);
+            bar.append(&v.chip);
+        }
         bar.append(&edit_status);
         bar.append(&diff_button);
+        if let Some((table, text)) = &mode_buttons {
+            let switch = gtk4::Box::new(Orientation::Horizontal, 0);
+            switch.add_css_class("linked");
+            switch.add_css_class("viewer-mode");
+            switch.set_valign(gtk4::Align::Center);
+            switch.append(table);
+            switch.append(text);
+            bar.append(&switch);
+        }
+        if let Some(v) = &viewer {
+            bar.append(&v.controls);
+        }
         bar.append(&reload);
         bar.append(&default_app);
         bar.append(&save);
@@ -383,6 +440,9 @@ impl Doc {
         card.append(&status_title);
         card.append(&status);
         card.append(&retry);
+        let card_default_app = default_app_button(&default_app);
+        card_default_app.set_visible(false);
+        card.append(&card_default_app);
 
         let content = gtk4::Stack::new();
         super::motion::crossfade(&content);
@@ -390,6 +450,9 @@ impl Doc {
         content.add_named(&gtk4::Box::new(Orientation::Vertical, 0), Some("blank"));
         content.add_named(&card, Some("status"));
         content.add_named(&text_page, Some("text"));
+        if let Some(v) = &viewer {
+            content.add_named(&v.root, Some("viewer"));
+        }
         content.set_visible_child_name("blank");
 
         let root = gtk4::Box::new(Orientation::Vertical, 0);
@@ -436,6 +499,10 @@ impl Doc {
             toasts: app.toasts.clone(),
             announce_save: Cell::new(false),
             on_change: RefCell::new(None),
+            viewer,
+            view_mode: Cell::new(ViewMode::Viewer),
+            mode_buttons,
+            card_default_app,
         });
         doc.connect(app);
         doc
@@ -485,6 +552,29 @@ impl Doc {
         if let (Some(d), Mode::Diff(src)) = (&self.diff, &self.mode) {
             self.connect_diff(app, d, src.clone());
         }
+        if let Some(v) = &self.viewer {
+            let weak = Rc::downgrade(self);
+            let app_weak = app.weak();
+            v.set_on_change(Rc::new(move || {
+                if let Some(doc) = weak.upgrade() {
+                    doc.sync_viewer_actions();
+                    doc.changed();
+                }
+                if let Some(app) = app_weak.upgrade() {
+                    sync_position(&app);
+                }
+            }));
+        }
+        if let Some((table, text)) = &self.mode_buttons {
+            for (button, mode) in [(table, ViewMode::Viewer), (text, ViewMode::Text)] {
+                let weak = Rc::downgrade(self);
+                button.connect_toggled(move |b| {
+                    if let Some(doc) = weak.upgrade().filter(|_| b.is_active()) {
+                        doc.set_view_mode(mode);
+                    }
+                });
+            }
+        }
         {
             let weak = Rc::downgrade(self);
             self.save.connect_clicked(move |_| {
@@ -518,6 +608,9 @@ impl Doc {
             let weak = Rc::downgrade(self);
             self.buffer.connect_changed(move |_| {
                 if let Some(doc) = weak.upgrade() {
+                    if let Some(find) = doc.find.get() {
+                        find.current.set(None);
+                    }
                     doc.schedule_autosave();
                 }
             });
@@ -586,7 +679,10 @@ impl Doc {
 
     /// Put the cursor in the editor once it is on screen.
     pub fn focus(&self) {
-        let target: gtk4::Widget = if self.content.visible_child_name().as_deref() == Some("text") {
+        let page = self.content.visible_child_name();
+        let target: gtk4::Widget = if let Some(v) = self.viewer.as_ref().filter(|_| page.as_deref() == Some("viewer")) {
+            v.focus_widget()
+        } else if page.as_deref() == Some("text") {
             if let Some(d) = &self.diff {
                 d.grab_focus();
                 return;
@@ -630,7 +726,52 @@ impl Doc {
         }
         self.status.set_label(message);
         self.retry.set_visible(retry);
+        self.card_default_app.set_visible(false);
         self.content.set_visible_child_name("status");
+    }
+
+    /// The card for a file that didn't load. A binary file, or one too large
+    /// for the editor, names its type and size and offers the default app.
+    fn show_error(&self, error: &PreviewError) {
+        match error {
+            PreviewError::Binary(size) | PreviewError::TooLarge(size) => {
+                let (content_type, _) = gio::content_type_guess(Some(&self.path), &[]);
+                let description = gio::content_type_get_description(&content_type);
+                let title = format!("{description} · {}", viewers::format_size(*size));
+                self.show_status(Some(&title), &error.message(), false);
+                self.card_default_app.set_visible(true);
+            }
+            _ => self.show_status(Some("Unable to load file"), &error.message(), true),
+        }
+    }
+
+    fn sync_viewer_actions(&self) {
+        let Some(viewer) = &self.viewer else { return };
+        let showing = self.view_mode.get() == ViewMode::Viewer;
+        viewer.meta.set_visible(showing);
+        if showing {
+            self.default_app.set_sensitive(viewer.can_open.get());
+        }
+        if let Some((_, text)) = &self.mode_buttons {
+            let enabled = !showing || viewer.can_edit.get();
+            text.set_sensitive(enabled);
+            text.set_tooltip_text(Some(if enabled {
+                "Edit as text"
+            } else {
+                "Too large or not UTF-8 for the text editor"
+            }));
+        }
+    }
+
+    /// Switch a CSV/TSV tab between its table and the text editor.
+    fn set_view_mode(self: &Rc<Self>, mode: ViewMode) {
+        if self.viewer.is_none() || self.view_mode.replace(mode) == mode {
+            return;
+        }
+        if mode == ViewMode::Viewer {
+            self.close_find();
+        }
+        self.load(None, true);
     }
 
     fn set_text(&self, text: &str) {
@@ -662,6 +803,22 @@ impl Doc {
         if matches!(&self.mode, Mode::Diff(_)) && !self.path.exists() {
             self.load_deleted(focus);
             return;
+        }
+        if let Some(v) = &self.viewer {
+            if self.view_mode.get() == ViewMode::Viewer {
+                self.set_text("");
+                v.load();
+                self.content.set_visible_child_name("viewer");
+                self.sync_viewer_actions();
+                self.sync_edit_actions();
+                self.changed();
+                if focus {
+                    self.focus();
+                }
+                return;
+            }
+            v.stop();
+            self.sync_viewer_actions();
         }
         self.default_app.set_sensitive(false);
         let request = self.file_request.get();
@@ -702,7 +859,7 @@ impl Doc {
                         doc.focus();
                     }
                 }
-                Err(err) => doc.show_status(Some("Unable to load file"), &err.message(), true),
+                Err(err) => doc.show_error(&err),
             }
             doc.sync_edit_actions();
             doc.changed();
@@ -859,6 +1016,12 @@ impl Doc {
             .set_visible(self.mode == Mode::Edit && self.mark().is_some() && !modified && loaded);
         self.save.set_visible(editing);
         self.save.set_sensitive(modified && !self.saving.get());
+        if let Some((table, _)) = &self.mode_buttons {
+            // Edits not yet saved would be lost behind the table.
+            let unsaved = modified || self.saving.get();
+            table.set_sensitive(!unsaved || self.view_mode.get() == ViewMode::Viewer);
+            table.set_tooltip_text(Some(if unsaved { "Save your edits first" } else { "Show as a table" }));
+        }
         self.reload.set_visible(true);
         self.reload.set_sensitive(!self.saving.get());
         let error = self.save_error.borrow();
@@ -938,6 +1101,9 @@ impl Doc {
                     doc.loaded.replace(Some(document));
                     buffer.set_modified(modified);
                     doc.queue_disk_check();
+                    if let Some(viewer) = &doc.viewer {
+                        viewer.refresh_after_save();
+                    }
                     if doc.announce_save.replace(false) {
                         doc.announce_saved();
                     }
@@ -966,6 +1132,10 @@ impl Doc {
 
     fn reload_file(self: &Rc<Self>, app: &AppRc) {
         if self.saving.get() {
+            return;
+        }
+        if let Some(v) = self.viewer.as_ref().filter(|_| self.view_mode.get() == ViewMode::Viewer) {
+            v.load();
             return;
         }
         if !self.buffer.is_modified() {
@@ -1075,7 +1245,7 @@ impl Doc {
                 Err(error) => {
                     self.loaded.borrow_mut().take();
                     self.set_text("");
-                    self.show_status(Some("Unable to load file"), &error.message(), true);
+                    self.show_error(&error);
                 }
             }
         }
@@ -1273,6 +1443,9 @@ impl Doc {
     /// Stop timers and watches before the tab goes away.
     fn dispose(&self) {
         self.reset();
+        if let Some(v) = &self.viewer {
+            v.stop();
+        }
         self.on_change.borrow_mut().take();
         if let Some(stack) = self.root.parent().and_downcast::<gtk4::Stack>() {
             stack.remove(&self.root);
@@ -1708,6 +1881,9 @@ pub(super) fn sync_position(app: &AppRc) {
 
 impl Doc {
     fn position_text(&self) -> Option<String> {
+        if let Some(v) = self.viewer.as_ref().filter(|_| self.view_mode.get() == ViewMode::Viewer) {
+            return v.status_text();
+        }
         self.loaded.borrow().as_ref()?;
         let at = self.buffer.iter_at_mark(&self.buffer.get_insert());
         let column = self.view.visual_column(&at) + 1;
@@ -1764,9 +1940,14 @@ enum FindStep {
 }
 
 struct FindBar {
-    row: gtk4::Box,
+    row: gtk4::Grid,
     entry: gtk4::Entry,
+    toggle: gtk4::ToggleButton,
+    replacement: gtk4::Entry,
+    actions: gtk4::Box,
+    count: gtk4::Label,
     context: sourceview5::SearchContext,
+    current: Cell<Option<(i32, i32)>>,
 }
 
 impl FindBar {
@@ -1776,28 +1957,78 @@ impl FindBar {
             .case_sensitive(false)
             .build();
         let context = sourceview5::SearchContext::new(&doc.buffer, Some(&settings));
-        let row = gtk4::Box::new(Orientation::Horizontal, 4);
-        row.add_css_class("toolbar");
-        let entry = gtk4::Entry::builder()
-            .placeholder_text("Find in file")
-            .hexpand(true)
-            .width_chars(10)
+        let row = gtk4::Grid::builder()
+            .column_spacing(4)
+            .row_spacing(4)
+            .halign(gtk4::Align::End)
             .build();
+        row.add_css_class("editor-find-bar");
+        let toggle = gtk4::ToggleButton::builder()
+            .icon_name("pan-end-symbolic")
+            .tooltip_text("Toggle Replace")
+            .focus_on_click(false)
+            .build();
+        toggle.add_css_class("flat");
+        toggle.set_widget_name("toggle-replace");
+        row.attach(&toggle, 0, 0, 1, 2);
+        let entry = gtk4::Entry::builder().placeholder_text("Find in file").width_chars(22).build();
         entry.set_widget_name("editor-find");
-        let count = gtk4::Label::new(None);
+        row.attach(&entry, 1, 0, 1, 1);
+        let nav = gtk4::Box::new(Orientation::Horizontal, 2);
+        let count = gtk4::Label::builder().width_chars(9).build();
         count.add_css_class("dim-label");
-        row.append(&entry);
-        row.append(&count);
-        context.connect_occurrences_count_notify(move |ctx| {
-            let n = ctx.occurrences_count();
-            if n < 0 || ctx.settings().search_text().is_none() {
-                count.set_label("");
-            } else if n == 0 {
-                count.set_label("No matches");
-            } else if n == 1 {
-                count.set_label("1 match");
+        nav.append(&count);
+        row.attach(&nav, 2, 0, 1, 1);
+
+        let replacement = gtk4::Entry::builder().placeholder_text("Replace").visible(false).build();
+        replacement.set_widget_name("editor-replace");
+        row.attach(&replacement, 1, 1, 1, 1);
+        let actions = gtk4::Box::new(Orientation::Horizontal, 4);
+        actions.set_visible(false);
+        actions.set_sensitive(false);
+        row.attach(&actions, 2, 1, 1, 1);
+        for (label, name, tooltip, all) in [
+            ("Replace", "replace-one", "Replace (Enter)", false),
+            ("Replace All", "replace-all", "Replace All (Ctrl+Alt+Enter)", true),
+        ] {
+            let button = gtk4::Button::builder()
+                .label(label)
+                .tooltip_text(tooltip)
+                .focus_on_click(false)
+                .build();
+            button.set_widget_name(name);
+            let weak = Rc::downgrade(doc);
+            button.connect_clicked(move |_| {
+                if let Some(doc) = weak.upgrade() {
+                    doc.replace_matches(all);
+                }
+            });
+            actions.append(&button);
+        }
+        let weak = Rc::downgrade(doc);
+        toggle.connect_toggled(move |toggle| {
+            let Some(doc) = weak.upgrade() else { return };
+            let Some(find) = doc.find.get() else { return };
+            let open = toggle.is_active();
+            toggle.set_icon_name(if open { "pan-down-symbolic" } else { "pan-end-symbolic" });
+            find.replacement.set_visible(open);
+            find.actions.set_visible(open);
+            if open && !find.entry.text().is_empty() {
+                find.replacement.grab_focus();
             } else {
-                count.set_label(&format!("{n} matches"));
+                find.entry.grab_focus();
+            }
+        });
+        let weak = Rc::downgrade(doc);
+        context.connect_occurrences_count_notify(move |_| {
+            if let Some(doc) = weak.upgrade() {
+                doc.update_find_count();
+            }
+        });
+        let weak = Rc::downgrade(doc);
+        doc.buffer.connect_cursor_position_notify(move |_| {
+            if let Some(doc) = weak.upgrade() {
+                doc.update_find_count();
             }
         });
         let weak = Rc::downgrade(doc);
@@ -1807,8 +2038,12 @@ impl FindBar {
             settings.set_search_text((!query.is_empty()).then_some(query.as_str()));
             if !query.is_empty() {
                 doc.find_match(FindStep::Incremental);
-            } else if let Some((start, _)) = doc.buffer.selection_bounds() {
-                doc.buffer.place_cursor(&start);
+            } else if let Some(find) = doc.find.get() {
+                if let Some((start, _)) = find.bounds(&doc.buffer) {
+                    doc.buffer.place_cursor(&start);
+                }
+                find.current.set(None);
+                doc.update_find_count();
             }
         });
         for (icon, tooltip, backwards) in [
@@ -1822,7 +2057,7 @@ impl FindBar {
                     doc.find_match(if backwards { FindStep::Previous } else { FindStep::Next });
                 }
             });
-            row.append(&button);
+            nav.append(&button);
         }
         let close = bar_button("window-close-symbolic", "Close search (Esc)", "find-close");
         let weak = Rc::downgrade(doc);
@@ -1831,7 +2066,7 @@ impl FindBar {
                 doc.close_find();
             }
         });
-        row.append(&close);
+        nav.append(&close);
         let keys = gtk4::EventControllerKey::new();
         keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
         let weak = Rc::downgrade(doc);
@@ -1846,11 +2081,18 @@ impl FindBar {
             let mods = state & gtk4::accelerator_get_default_mod_mask();
             if key == Key::Escape && mods.is_empty() {
                 doc.close_find();
-            } else if matches!(key, Key::Return | Key::KP_Enter)
-                && (mods.is_empty() || mods == ModifierType::SHIFT_MASK)
-                && find.entry.focus_child().is_some()
-            {
-                doc.find_match(if mods.is_empty() { FindStep::Next } else { FindStep::Previous });
+            } else if matches!(key, Key::Return | Key::KP_Enter) {
+                let in_find = find.entry.focus_child().is_some();
+                let in_replace = find.replacement.focus_child().is_some();
+                if (in_find || in_replace) && find.toggle.is_active() && mods == (ModifierType::CONTROL_MASK | ModifierType::ALT_MASK) {
+                    doc.replace_matches(true);
+                } else if in_replace && mods.is_empty() {
+                    doc.replace_matches(false);
+                } else if in_find && (mods.is_empty() || mods == ModifierType::SHIFT_MASK) {
+                    doc.find_match(if mods.is_empty() { FindStep::Next } else { FindStep::Previous });
+                } else {
+                    return glib::Propagation::Proceed;
+                }
             } else {
                 return glib::Propagation::Proceed;
             }
@@ -1858,21 +2100,115 @@ impl FindBar {
         });
         doc.root.add_controller(keys);
         doc.root.insert_child_after(&row, doc.root.first_child().as_ref());
-        Self { row, entry, context }
+        Self {
+            row,
+            entry,
+            toggle,
+            replacement,
+            actions,
+            count,
+            context,
+            current: Cell::new(None),
+        }
+    }
+
+    fn bulk_edit_fits(&self, buffer: &sourceview5::Buffer, inserted: u64) -> bool {
+        let (mut cursor, end) = buffer.bounds();
+        let original = buffer.text(&cursor, &end, true);
+        let mut bytes = original.len() as u64 + inserted;
+        if bytes > MAX_PREVIEW_BYTES && original.is_ascii() && self.entry.text().is_ascii() {
+            let removed = self.context.occurrences_count() as u64 * self.entry.text().len() as u64;
+            return bytes - removed <= MAX_PREVIEW_BYTES;
+        }
+        while bytes > MAX_PREVIEW_BYTES {
+            let Some((start, stop, false)) = self.context.forward(&cursor) else {
+                return false;
+            };
+            bytes -= buffer.text(&start, &stop, true).len() as u64;
+            cursor = stop;
+        }
+        true
+    }
+
+    // On X11, selecting text in an entry can take the primary selection
+    // away from the editor. Keep the match only while its caret stays put.
+    fn bounds(&self, buffer: &sourceview5::Buffer) -> Option<(gtk4::TextIter, gtk4::TextIter)> {
+        buffer.selection_bounds().or_else(|| {
+            let (start, end) = self.current.get()?;
+            (buffer.cursor_position() == end).then(|| (buffer.iter_at_offset(start), buffer.iter_at_offset(end)))
+        })
     }
 }
 
 impl Doc {
+    fn update_find_count(&self) {
+        let Some(find) = self.find.get().filter(|f| f.row.is_visible()) else {
+            return;
+        };
+        find.count.set_tooltip_text(None);
+        let total = find.context.occurrences_count();
+        find.actions.set_sensitive(total > 0 && self.view.is_editable());
+        if total < 0 || find.entry.text().is_empty() {
+            find.count.set_label("");
+        } else if total == 0 {
+            find.count.set_label("No matches");
+        } else {
+            let position = find
+                .bounds(&self.buffer)
+                .map_or(0, |(a, b)| find.context.occurrence_position(&a, &b));
+            find.count.set_label(&format!("{} of {total}", position.max(0)));
+        }
+    }
+
+    fn replace_matches(&self, all: bool) {
+        let Some(find) = self.find.get() else { return };
+        let total = find.context.occurrences_count();
+        if !self.view.is_editable() || !self.editing() || self.reloading.get() || total <= 0 || find.entry.text().is_empty() {
+            return;
+        }
+        let text = find.replacement.text();
+        let result = if all {
+            // Avoid building an oversized buffer. Case-insensitive matches can
+            // differ in UTF-8 length, so measure actual matches near the limit.
+            let inserted = total as u64 * text.len() as u64;
+            if inserted > MAX_PREVIEW_BYTES || !find.bulk_edit_fits(&self.buffer, inserted) {
+                find.count.set_label("Over 1 MiB");
+                find.count
+                    .set_tooltip_text(Some("Replace All would exceed the 1 MiB editor limit."));
+                return;
+            }
+            find.context.replace_all(&text)
+        } else {
+            // The user may have moved the caret or selected unrelated text.
+            let Some((mut start, mut end)) = find
+                .bounds(&self.buffer)
+                .filter(|(a, b)| find.context.occurrence_position(a, b) > 0)
+            else {
+                self.find_match(FindStep::Incremental);
+                return;
+            };
+            find.context.replace(&mut start, &mut end, &text).map(|()| {
+                self.buffer.place_cursor(&end);
+                self.find_match(FindStep::Next);
+            })
+        };
+        if let Err(error) = result {
+            find.count.set_label("Replace failed");
+            find.count.set_tooltip_text(Some(&error.to_string()));
+        }
+    }
+
     fn find_match(&self, step: FindStep) {
         let Some(find) = self.find.get() else { return };
         let cursor = self.buffer.iter_at_mark(&self.buffer.get_insert());
-        let (start, end) = self.buffer.selection_bounds().unwrap_or((cursor, cursor));
+        let (start, end) = find.bounds(&self.buffer).unwrap_or((cursor, cursor));
         let hit = match step {
             FindStep::Previous => find.context.backward(&start),
             FindStep::Next => find.context.forward(&end),
             // Keep the current occurrence while the query is being refined.
             FindStep::Incremental => find.context.forward(&start),
         };
+        find.current.set(hit.map(|(start, end, _)| (start.offset(), end.offset())));
         if let Some((mut start, end, _)) = hit {
             self.buffer.select_range(&end, &start);
             self.view.scroll_to_iter(&mut start, 0.1, false, 0.0, 0.0);
@@ -1883,6 +2219,7 @@ impl Doc {
 
     fn close_find(&self) {
         if let Some(find) = self.find.get() {
+            find.current.set(None);
             find.row.set_visible(false);
             find.context.settings().set_search_text(None);
             self.view.grab_focus();
@@ -1891,7 +2228,7 @@ impl Doc {
 }
 
 /// Single-click previews leave keyboard focus in Explorer.
-pub fn find_in_file(app: &AppRc) -> bool {
+pub fn find_in_file(app: &AppRc, replace: bool) -> bool {
     let Some((_, doc)) = shown(app) else { return false };
     if doc.diff.is_some()
         || doc.content.visible_child_name().as_deref() != Some("text")
@@ -1901,14 +2238,29 @@ pub fn find_in_file(app: &AppRc) -> bool {
     }
     let find = doc.find.get_or_init(|| FindBar::new(&doc));
     find.row.set_visible(true);
-    find.entry.grab_focus();
-    find.entry.select_region(0, -1);
+    find.toggle.set_active(replace);
+    if replace && !find.entry.text().is_empty() {
+        find.replacement.grab_focus();
+        find.replacement.select_region(0, -1);
+    } else {
+        find.entry.grab_focus();
+        find.entry.select_region(0, -1);
+    }
     let query = find.entry.text();
     if !query.is_empty() {
         find.context.settings().set_search_text(Some(&query));
         doc.find_match(FindStep::Incremental);
     }
     true
+}
+
+/// Zoom keys (Ctrl on Linux, ⌘ on macOS) with the focus in an image tab
+/// zoom the image instead of the terminal font.
+pub(super) fn zoom_shown(app: &AppRc, action: &str) -> bool {
+    focused(app)
+        .filter(|d| d.view_mode.get() == ViewMode::Viewer)
+        .and_then(|d| d.viewer.clone())
+        .is_some_and(|v| v.zoom(action))
 }
 
 /// Ctrl+S (⌘S on macOS) with the focus in an editor tab.

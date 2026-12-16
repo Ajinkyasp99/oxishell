@@ -38,8 +38,15 @@ yaml-rust2 = { version = "0.13", default-features = false }
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 sourceview5 = "0.9"
 similar = "2"
+calamine = "0.35.0"
+csv = "1.4.0"
+encoding_rs = "=0.8.35"
+image = { version = "=0.25.9", default-features = false, features = ["webp"] }
 
 [profile.release]
 lto = true
 codegen-units = 1
 strip = true
+
+[dev-dependencies]
+rust_xlsxwriter = "0.96.0"

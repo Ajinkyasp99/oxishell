@@ -11,6 +11,7 @@
  │ sidebar.rs  project groups of workspace cards, agent lines, reorder, menu    │
  │ tabs.rs     tab bar (terminal + file tabs) and stack of tab pages, reorder   │
  │ editor.rs   editor + diff tabs: GtkSourceView, save/autosave, preview/pin    │
+ │ file_view.rs image + read-only table viewers in file tabs, auto-reload       │
  │ diff_view.rs side-by-side/inline diff: aligned views, folds, ruler, blocks   │
  │ project_files.rs right panel: explorer tree, Find files, Source Control page │
  │ scm_panel.rs Source Control: branch/sync, commit box, groups, row actions    │
@@ -82,6 +83,11 @@
   `pixels-above-lines` tags, so the right buffer is exactly the file and both scrollers share one vertical
   adjustment. An overlay above each view hatches the fillers; fold bars are real buttons placed on scroll.
   A diff tab is an `editor::Doc` in diff mode, so load, save, autosave and tabs are the editor's own.
+- File viewers: `viewers.rs` (GTK-free) picks the view by extension and parses CSV/TSV (`csv`, `encoding_rs`)
+  and spreadsheets (`calamine`), keeping 10,000 rows per sheet. `ui/file_view.rs` draws images in a small
+  zoomable widget (GTK decodes via gdk-pixbuf; WebP via the `image` crate) and tables in a `GtkColumnView`.
+  A viewer is one more page of an `editor::Doc`, so tabs, preview/pin and Open with Default App are shared;
+  it watches its file with `gio::FileMonitor` and keeps the last good content while a rewrite is half done.
 - Refresh never polls: the Source Control page watches `.git/index`, `.git/HEAD` and `.git/refs` with
   `gio::FileMonitor` (inotify on Linux, FSEvents/kqueue on macOS) besides the explorer's triggers.
 

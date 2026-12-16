@@ -28,3 +28,4 @@ pub mod ui;
 pub mod update_check;
 pub mod usage;
 pub mod usage_alerts;
+pub mod viewers;
