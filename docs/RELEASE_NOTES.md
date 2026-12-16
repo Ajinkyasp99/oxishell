@@ -1,6 +1,6 @@
 # Release notes
 
-## Unreleased
+## 1.3.0 — 2026-12-16
 
 - **Image previews.** Open images up to 64 MiB in a tab. Fit the image to the tab, view it at
   100%, or zoom with the toolbar, keyboard shortcuts or Ctrl/⌘ + scroll wheel. A checkerboard

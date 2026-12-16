@@ -60,6 +60,11 @@
     <category>TerminalEmulator</category>
   </categories>
   <releases>
+    <release version="1.3.0" date="2026-12-16">
+      <description>
+        <p>Image previews, CSV and TSV editing, spreadsheet viewers and automatic file refresh.</p>
+      </description>
+    </release>
     <release version="1.2.0" date="2026-12-14">
       <description>
         <p>Launch and resume Grok Build sessions with live tool steps and notifications.</p>
