@@ -19,7 +19,7 @@ const FILTER: &str = "oxishell-filter-symbolic";
 const FILTER_FALLBACK: &str = "view-sort-descending-symbolic";
 
 /// Sidebar logos of AI agents (one colour, recoloured by CSS).
-const AGENT_ICONS: [(&str, &str, &[u8]); 5] = [
+const AGENT_ICONS: [(&str, &str, &[u8]); 6] = [
     (
         "claude",
         "oxishell-agent-claude-symbolic",
@@ -39,6 +39,11 @@ const AGENT_ICONS: [(&str, &str, &[u8]); 5] = [
         "agy",
         "oxishell-agent-agy-symbolic",
         include_bytes!("../../data/icons/oxishell-agent-agy-symbolic.svg"),
+    ),
+    (
+        "grok",
+        "oxishell-agent-grok-symbolic",
+        include_bytes!("../../data/icons/oxishell-agent-grok-symbolic.svg"),
     ),
     (
         "",

@@ -1709,6 +1709,7 @@ impl App {
                     p.clear_agent_info();
                     retired = p.agent_input_notice.take().or(retired);
                 }
+                let was_quiet = event == Some(HookEvent::ToolResult) && p.agent_stalled();
                 let mut origin = p.terminal_agent.take().unwrap_or_else(|| pane::TerminalAgent {
                     group,
                     ..Default::default()
@@ -1733,8 +1734,11 @@ impl App {
                 }
                 p.terminal_agent = Some(origin);
                 if !accepted {
+                    let resumed = was_quiet && !p.agent_stalled();
                     if let Some(id) = retired {
                         i.notes.mark_read(id);
+                    }
+                    if resumed || retired.is_some() {
                         drop(i);
                         self.refresh();
                     }
@@ -1761,7 +1765,9 @@ impl App {
                 if model.is_some() {
                     p.agent_model = model;
                 }
-                p.agent_activity = Some(std::time::Instant::now());
+                let now = std::time::Instant::now();
+                p.agent_activity = Some(now);
+                p.last_output.set(now);
                 if changed && !was_stalled {
                     p.agent_strip.sync(p, strip_enabled);
                 }
@@ -1843,6 +1849,9 @@ impl App {
             }
             p.agent = Some((agent.to_string(), state, message.clone()));
             p.agent_activity = Some(now);
+            if state == AgentState::Running || event == Some(HookEvent::AutoReview) {
+                p.last_output.set(now);
+            }
             let pending = match event {
                 Some(HookEvent::ProvisionalInput) => p.agent_activity.map(PendingAgentInput::GracePeriod),
                 Some(HookEvent::AutoReview) => Some(PendingAgentInput::AutoReview),

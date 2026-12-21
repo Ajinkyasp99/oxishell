@@ -111,7 +111,7 @@ pub struct Pane {
     /// title and never counts as a summary.
     pub agent_seen_title: Option<String>,
     pub last_bell: Cell<Option<Instant>>,
-    /// Time of the last terminal output or matching tool result, for the silence fallback.
+    /// Time of the last terminal output or accepted work event, for the silence fallback.
     pub last_output: Rc<Cell<Instant>>,
     /// Input sent before the shell finished spawning; flushed once it has.
     pub pending_input: Rc<std::cell::RefCell<Option<Vec<u8>>>>,
@@ -223,18 +223,22 @@ impl Pane {
 
     /// The live agent in this pane: hook-reported unless ended, else detected.
     pub fn agent_id(&self) -> Option<&str> {
-        self.agent_state()
-            .map(|_| self.agent.as_ref().unwrap().0.as_str())
+        self.agent
+            .as_ref()
+            .filter(|(_, state, _)| *state != AgentState::Ended)
+            .map(|(agent, _, _)| agent.as_str())
             .or(self.fg_agent)
     }
 
-    /// Hook-reported state while the session is live. Silence without a tool in
-    /// flight is the fallback for agents that can interrupt without a hook.
+    /// Display state. A quiet lifecycle session keeps its identity and live
+    /// turn, but has no confirmed state until activity resumes.
     pub fn agent_state(&self) -> Option<AgentState> {
         let state = self.agent.as_ref().map(|(_, s, _)| *s).filter(|s| *s != AgentState::Ended);
+        if let Some(status) = self.silence_status() {
+            return (status == TurnStatus::Done).then_some(AgentState::Idle);
+        }
         match state {
             Some(AgentState::Waiting) if self.pending_agent_input.is_some() => Some(AgentState::Running),
-            Some(AgentState::Running) if self.agent_stalled() => Some(AgentState::Idle),
             s => s,
         }
     }
@@ -243,10 +247,13 @@ impl Pane {
         if self.terminal_agent.is_none() && self.hook_group.is_none() {
             return None;
         }
+        if let Some(status) = self.silence_status() {
+            return Some(status);
+        }
         match self.agent_state() {
             Some(AgentState::Running) => Some(TurnStatus::Running),
             Some(AgentState::Waiting) => Some(TurnStatus::Waiting),
-            Some(AgentState::Idle) if self.turn_complete || self.agent_stalled() => Some(TurnStatus::Done),
+            Some(AgentState::Idle) if self.turn_complete => Some(TurnStatus::Done),
             Some(AgentState::Idle) => Some(TurnStatus::Ready),
             _ if self.turn_interrupted => Some(TurnStatus::Ready),
             _ => None,
@@ -265,17 +272,34 @@ impl Pane {
         self.turn_interrupted = false;
     }
 
-    /// No tool is in flight, and this agent has been quiet for [`STALL`].
     pub fn agent_stalled(&self) -> bool {
-        self.agent.as_ref().is_some_and(|(agent, state, _)| {
-            *state == AgentState::Running && (!matches!(agent.as_str(), "codex" | "grok") || self.terminal_agent.is_none())
-        }) && self.terminal_agent.as_ref().is_none_or(|origin| origin.running_tools.is_empty())
-            && self.last_output.get().elapsed() >= STALL
+        self.silence_status().is_some()
+    }
+
+    /// A missing Stop or tool result must not animate forever. Allow more
+    /// silence for tools and automatic reviews. Never time out a human prompt.
+    fn silence_status(&self) -> Option<TurnStatus> {
+        let (agent, state, _) = self.agent.as_ref()?;
+        let reviewing = self.pending_agent_input == Some(PendingAgentInput::AutoReview);
+        if *state != AgentState::Running && !reviewing {
+            return None;
+        }
+        let (limit, status) = match (&self.terminal_agent, agent.as_str()) {
+            (Some(origin), "codex" | "claude" | "grok") => {
+                let busy = reviewing || !origin.running_tools.is_empty();
+                (Duration::from_secs(if busy { 300 } else { 60 }), TurnStatus::Quiet)
+            }
+            _ => (STALL, TurnStatus::Done),
+        };
+        (self.last_output.get().elapsed() >= limit).then_some(status)
     }
 
     /// What the live agent is doing (title, else prompt, else state).
     pub fn agent_summary(&self) -> Option<String> {
         self.agent_id()?;
+        if self.agent_title.is_none() && self.agent_prompt.is_none() && self.silence_status() == Some(TurnStatus::Quiet) {
+            return Some(TurnStatus::Quiet.label().to_string());
+        }
         Some(crate::agent_info::summary(
             self.agent_title.as_deref(),
             self.agent_prompt.as_deref(),

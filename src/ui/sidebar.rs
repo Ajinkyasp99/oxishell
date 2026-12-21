@@ -326,7 +326,7 @@ pub(super) fn session_infos(i: &super::Inner, ws: &crate::model::Workspace) -> V
                 },
                 step: p
                     .strip_status()
-                    .filter(|_| i.config.agents.sidebar_step && matches!(agent.as_deref(), Some("claude" | "codex")))
+                    .filter(|_| i.config.agents.sidebar_step && matches!(agent.as_deref(), Some("claude" | "codex" | "grok")))
                     .and_then(|status| status.sidebar_text(p.agent_step.as_deref(), p.turn_took)),
                 model: p.agent_model.as_deref().and_then(crate::agent_info::short_model),
                 ago: p.agent_activity.map(|t| crate::agent_info::time_ago(now.duration_since(t))),

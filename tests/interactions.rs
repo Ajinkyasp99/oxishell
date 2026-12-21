@@ -5533,6 +5533,82 @@ fn ctrl_tab_cycles_tabs_and_ctrl_shift_t_opens_one() {
 }
 
 #[test]
+fn lifecycle_rings_follow_activity_and_grok_uses_its_own_logo() {
+    if !have_input() {
+        return;
+    }
+    gtk4::test_synced(|| {
+        use oxishell::agents::{AgentState, HookEvent, HookInfo};
+        use std::os::unix::fs::PermissionsExt;
+
+        let h = Harness::new("agentquiet");
+        let pane = h.app.focused_pane().unwrap();
+        let terminal = h.app.inner.borrow().panes[&pane].term.clone();
+        let output = h.app.inner.borrow().panes[&pane].last_output.clone();
+        for agent in ["codex", "claude", "grok"] {
+            let fixture = h.root.join(agent);
+            std::fs::write(&fixture, "#!/bin/bash\nread -r line\n").unwrap();
+            std::fs::set_permissions(&fixture, std::fs::Permissions::from_mode(0o700)).unwrap();
+            terminal.feed_child(format!("{}\r", oxishell::agents::shell_quote(fixture.to_str().unwrap())).as_bytes());
+            wait_for(3000, || {
+                h.app.inner.borrow().panes[&pane]
+                    .foreground_job()
+                    .and_then(oxishell::meta::agent_at_pid)
+                    == Some(agent)
+            });
+            let send = |event: HookEvent| {
+                let info = HookInfo {
+                    event: Some(event),
+                    turn: Some("turn".into()),
+                    step: (event == HookEvent::ToolStart).then(|| "Running cargo test".into()),
+                    ..Default::default()
+                };
+                h.app.agent_event(pane, agent, event.state(), info).unwrap();
+            };
+            send(HookEvent::Prompt);
+            pump(400); // Let VTE finish drawing the fixture command before simulating silence.
+            wait_for(2000, || by_class(&h, "agent-ring").len() == 4);
+            output.set(Instant::now() - Duration::from_secs(65));
+            wait_for(2500, || by_class(&h, "agent-ring").is_empty());
+            assert_eq!(h.app.inner.borrow().panes[&pane].agent_id(), Some(agent));
+            assert_eq!(h.app.inner.borrow().panes[&pane].agent_summary().as_deref(), Some("Quiet"));
+            assert!(by_class(&h, "strip-done").is_empty());
+            send(HookEvent::ToolStart);
+            wait_for(2000, || by_class(&h, "agent-ring").len() == 4);
+            output.set(Instant::now() - Duration::from_secs(90));
+            assert_eq!(h.app.inner.borrow().panes[&pane].agent_state(), Some(AgentState::Running));
+            if agent == "grok" {
+                let name = "oxishell-agent-grok-symbolic";
+                let theme = gtk4::IconTheme::for_display(&gtk4::prelude::WidgetExt::display(&h.app.window));
+                assert!(theme.has_icon(name));
+                assert!(theme
+                    .lookup_icon(name, &[], 16, 1, gtk4::TextDirection::Ltr, gtk4::IconLookupFlags::empty())
+                    .is_symbolic());
+                let mut images = Vec::new();
+                all_of_type::<gtk4::Image>(h.app.sidebar_list.upcast_ref(), &mut images);
+                assert!(images.iter().any(|image| image.icon_name().as_deref() == Some(name)));
+                wait_for(2000, || {
+                    by_class(&h, "ws-session-step")
+                        .iter()
+                        .any(|w| widget_text(w).contains("Running cargo test"))
+                });
+            }
+            output.set(Instant::now() - Duration::from_secs(301));
+            h.app.refresh();
+            assert!(by_class(&h, "agent-ring").is_empty());
+            send(HookEvent::ToolResult);
+            wait_for(2000, || by_class(&h, "agent-ring").len() == 4);
+            send(HookEvent::Complete);
+            wait_for(2000, || {
+                by_class(&h, "agent-ring").is_empty() && !by_class(&h, "strip-done").is_empty()
+            });
+            terminal.feed_child(b"\r");
+            wait_for(3000, || h.app.inner.borrow().panes[&pane].agent_id().is_none());
+        }
+    });
+}
+
+#[test]
 fn agent_status_strip_tracks_hook_steps_waiting_and_exit() {
     if !have_input() {
         return;

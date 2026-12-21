@@ -6,6 +6,7 @@ use std::time::Duration;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum TurnStatus {
+    Quiet,
     Ready,
     Running,
     Waiting,
@@ -15,6 +16,7 @@ pub enum TurnStatus {
 impl TurnStatus {
     pub fn label(self) -> &'static str {
         match self {
+            Self::Quiet => "Quiet",
             Self::Ready => "Ready",
             Self::Running => "Working",
             Self::Waiting => "Needs approval",
@@ -37,7 +39,7 @@ impl TurnStatus {
             Self::Running => step.map(str::to_owned),
             Self::Waiting => Some(step.map_or_else(|| "Waiting for you".into(), |step| format!("Waiting: {step}"))),
             Self::Done => took.map(|took| format!("Done in {}", turn_duration(took))),
-            Self::Ready => None,
+            Self::Ready | Self::Quiet => None,
         }
     }
 }

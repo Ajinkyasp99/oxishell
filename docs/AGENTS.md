@@ -15,6 +15,9 @@ Any terminal agent runs in an oxishell pane like any other program. What the int
 
 The strip above the terminal shows the foreground agent's state, model when reported, and elapsed
 turn time when a start was reported. It stays in place between turns and clears when the agent exits.
+If Codex, Claude Code, or Grok Build stops reporting activity without a completion hook, the strip shows Quiet
+and the rings switch to dots after one minute of silence, or five minutes during a tool or automatic
+review. Output or a new work event resumes the rings. Quiet never sends a completion notification.
 The clock pauses on an approval or question and shows the total elapsed time when the turn finishes.
 Qoder reports completion without a start, so its strip shows the result without a duration.
 
@@ -53,7 +56,7 @@ renamed shows its name. All of this is the same on Linux and macOS.
   window is minimized or suspended by the compositor, and when system animations are disabled. The
   same behaviour applies on Linux and macOS.
   The workspace name carries the same glyph for its most urgent agent (needs input, then running, then done).
-- **Logo**: a small one-colour mark of the agent (Claude, Codex, Gemini, Antigravity; a terminal mark for the others)
+- **Logo**: a small one-colour mark of the agent (Claude, Codex, Gemini, Antigravity, Grok Build; a terminal mark for the others)
   instead of its name. Hover the line for the name. The workspace's folder path is not shown.
 - **Summary**: the terminal title the agent sets (Claude Code sets a short task title), with spinner
   glyphs removed. A title that was already there when the agent started is the shell's own and is never
