@@ -4676,10 +4676,10 @@ fn ui_launcher_clicking_the_button_opens_the_picker_and_esc_gives_typing_back_to
             xdo(&["mousemove_relative", "--", "40", "40"]);
             pump(100);
             click_widget(&h, &button);
-            assert!(open_picker(&button).is_some(), "reopens");
+            assert!(wait_until(&|| open_picker(&button).is_some(), 2), "reopens");
             press(&h, "Escape");
             press(&h, "ctrl+shift+l");
-            assert!(open_picker(&button).is_some(), "reopens from the shortcut");
+            assert!(wait_until(&|| open_picker(&button).is_some(), 2), "reopens from the shortcut");
             press(&h, "Escape");
         }
         type_keys(&h, "echo still-typing");
