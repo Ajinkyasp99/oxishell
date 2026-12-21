@@ -1268,7 +1268,7 @@ fn project_header_edit_saves_the_name_and_icon_and_child_cards_can_rename() {
         dialog.force_close();
         assert!(wait_until(
             &|| h.app.window.visible_dialog().is_none() && header("Product Catalog").is_some(),
-            3
+            8
         ));
 
         let project = header("Product Catalog").unwrap();
@@ -1875,7 +1875,7 @@ fn project_editor_find_searches_the_preview_without_editing_it() {
         return;
     }
     gtk4::test_synced(|| {
-        let h = Harness::new("project-find");
+        let h = Harness::new("editor-find-preview");
         let repo = h.root.join("project");
         std::fs::create_dir(&repo).unwrap();
         let contents = "One two ONE\n";

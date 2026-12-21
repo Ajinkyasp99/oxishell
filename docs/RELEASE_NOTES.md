@@ -1,5 +1,14 @@
 # Release notes
 
+## 1.4.0 — 2026-12-21
+
+- **Agent status.** If Codex, Claude Code, or Grok Build goes silent without reporting completion,
+  the spinner changes to a dot and the pane shows **Quiet** after one minute, or five minutes
+  during a tool run or automatic review. Activity restarts the spinner. Quiet does not trigger
+  a completion notification or dismiss a request for input.
+- **Grok Build.** A dedicated icon follows your theme in the sidebar, tabs, and launcher.
+  With Grok hooks enabled, live tool steps now appear in the sidebar as well as the pane.
+
 ## 1.3.0 — 2026-12-16
 
 - **Image previews.** Open images up to 64 MiB in a tab. Fit the image to the tab, view it at
