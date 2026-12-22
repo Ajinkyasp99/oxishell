@@ -3328,6 +3328,201 @@ fn command_block_headers_stay_put_when_output_passes_the_scrollback_limit() {
     });
 }
 
+/// Every block header on screen is on an empty row right above a prompt, and
+/// there are `commands` of them.
+#[track_caller]
+fn check_block_headers(term: &vte4::Terminal, headers: &[(f64, String)], pad: f64, commands: usize, what: &str) {
+    let text = term.text_format(vte4::Format::Text).unwrap().to_string();
+    let cols = term.column_count() as usize;
+    // The text joins wrapped rows; split them again.
+    let mut lines: Vec<String> = Vec::new();
+    for line in text.split('\n') {
+        let chars: Vec<char> = line.chars().collect();
+        lines.extend(chars.chunks(cols).map(String::from_iter));
+        if chars.is_empty() {
+            lines.push(String::new());
+        }
+    }
+    let ch = term.char_height() as f64;
+    let rows: Vec<usize> = headers
+        .iter()
+        .filter(|(y, _)| *y >= 0.0 && *y < term.height() as f64 - ch)
+        .map(|(y, _)| ((y - pad) / ch).round() as usize)
+        .collect();
+    for r in &rows {
+        assert!(
+            lines[*r].trim().is_empty() && lines[r + 1].starts_with('❯'),
+            "{what}: header on row {r} covers text; headers {rows:?}\n{text}"
+        );
+    }
+    assert_eq!(rows.len(), commands, "{what}: headers {rows:?}\n{text}");
+}
+
+/// A new width (window resize, split, zoom) wraps long lines to another number
+/// of rows: headers must move with their commands.
+#[test]
+fn command_block_headers_follow_their_commands_when_the_width_changes() {
+    if !have_input() {
+        return;
+    }
+    gtk4::test_synced(|| {
+        let h = Harness::new("blocks-resize");
+        let pane = h.app.focused_pane().unwrap();
+        let (term, blocks) = {
+            let i = h.app.inner.borrow();
+            (i.panes[&pane].term.clone(), i.panes[&pane].blocks.clone())
+        };
+        let pad = f64::from(h.app.inner.borrow().config.terminal.padding);
+        let check = |commands: usize, what: &str| check_block_headers(&term, &blocks.visible_headers(), pad, commands, what);
+        let run = |cmd: &str| {
+            xdo(&["type", "--delay", "15", cmd]);
+            xdo(&["key", "Return"]);
+            pump(1000);
+        };
+        let zoom = |scale: f64| {
+            let before = term.column_count();
+            term.set_font_scale(scale);
+            pump(800);
+            assert_ne!(term.column_count(), before);
+        };
+        pump(2500);
+        h.point(&term);
+        xdo(&["click", "1"]);
+        pump(200);
+        run("echo same");
+        run("printf 'x%.0s' {1..150}; echo");
+        run("echo same");
+        check(3, "before");
+        zoom(1.3);
+        check(3, "narrower");
+        zoom(0.7);
+        check(3, "wider");
+        // While a program runs, and with rows in the scrollback.
+        run("seq 1 60; printf 'y%.0s' {1..150}; echo; sleep 4");
+        zoom(1.0);
+        term.vadjustment().unwrap().set_value(0.0);
+        pump(200);
+        check(4, "scrolled up while a program runs");
+        pump(4000);
+        run("echo last");
+        zoom(1.2);
+        check(1, "after the program ended");
+        // A resize while a full-screen program is open is made up for after it.
+        xdo(&["type", "--delay", "15", "printf '\\033[?1049h'; sleep 3; printf '\\033[?1049l'"]);
+        pump(300);
+        xdo(&["key", "Return"]);
+        pump(1000);
+        zoom(0.8);
+        pump(3500);
+        assert!(!blocks.visible_headers().is_empty(), "headers are back");
+        run("echo end");
+        let n = blocks.visible_headers().iter().filter(|(y, _)| *y >= 0.0).count();
+        check(n, "after a full-screen program");
+        assert_eq!(n, 3);
+    });
+}
+
+/// Text copied with its line break and pasted at the prompt: the shell only
+/// inserts it, the command runs on Enter. The line break used to start a block
+/// of its own, and Enter a second one whose header covered the command.
+#[test]
+fn pasted_and_multi_line_commands_get_one_header_on_the_empty_row_above() {
+    if !have_input() {
+        return;
+    }
+    gtk4::test_synced(|| {
+        let h = Harness::new("blocks-paste");
+        let pane = h.app.focused_pane().unwrap();
+        let (term, blocks) = {
+            let i = h.app.inner.borrow();
+            (i.panes[&pane].term.clone(), i.panes[&pane].blocks.clone())
+        };
+        let pad = f64::from(h.app.inner.borrow().config.terminal.padding);
+        pump(2500);
+        h.point(&term);
+        xdo(&["click", "1"]);
+        pump(200);
+        let check = |commands: usize, what: &str| check_block_headers(&term, &blocks.visible_headers(), pad, commands, what);
+        let enter = || {
+            xdo(&["key", "Return"]);
+            pump(1200);
+        };
+
+        term.paste_text("echo one\n");
+        pump(400);
+        check(0, "pasted, not run yet");
+        enter();
+        check(1, "paste ending in a line break");
+
+        // Copied from the terminal, prompts included: looks like two prompts.
+        term.paste_text("echo two\n\n❯ echo three\nE: some output\n");
+        pump(400);
+        enter();
+        check(2, "several pasted lines");
+
+        // An unfinished command continues on the shell's `> ` lines.
+        for line in ["for i in 1 2; do", "echo loop", "done"] {
+            xdo(&["type", "--delay", "15", line]);
+            enter();
+        }
+        check(3, "continued command");
+
+        // A line break typed into the command, with the cursor moved back up.
+        xdo(&["type", "--delay", "15", "echo four"]);
+        xdo(&["key", "ctrl+v", "ctrl+j"]);
+        xdo(&["type", "--delay", "15", "echo five"]);
+        xdo(&["key", "ctrl+a"]);
+        pump(200);
+        enter();
+        check(4, "typed line break");
+
+        // The next plain command is unaffected.
+        xdo(&["type", "--delay", "15", "echo six"]);
+        enter();
+        check(5, "plain command");
+        screenshot(&h.app.window, "blocks-paste");
+    });
+}
+
+/// A failed command's prompt and output pasted back by mistake, then commands
+/// pasted with their line break, one of them full-screen (such as `watch`).
+#[test]
+fn pasting_output_and_full_screen_commands_keeps_headers_off_the_text() {
+    if !have_input() {
+        return;
+    }
+    gtk4::test_synced(|| {
+        let h = Harness::new("blocks-paste-output");
+        let pane = h.app.focused_pane().unwrap();
+        let (term, blocks) = {
+            let i = h.app.inner.borrow();
+            (i.panes[&pane].term.clone(), i.panes[&pane].blocks.clone())
+        };
+        let pad = f64::from(h.app.inner.borrow().config.terminal.padding);
+        pump(2500);
+        h.point(&term);
+        xdo(&["click", "1"]);
+        pump(200);
+        let paste = |text: &str, wait: u64, commands: usize| {
+            term.paste_text(text);
+            pump(400);
+            xdo(&["key", "Return"]);
+            pump(wait);
+            check_block_headers(&term, &blocks.visible_headers(), pad, commands, text);
+        };
+        paste(
+            "❯ upgrade -y\nE: Could not get lock /var/lib/lock. It is held by process 650042 (unattended-upgr)\n\
+             N: Be aware that removing the lock file is not a solution.\n\
+             E: Unable to acquire the lock (/var/lib/lock), is another process using it?\n",
+            1200,
+            1,
+        );
+        paste("printf '\\033[?1049h'; sleep 1; printf '\\033[?1049l'\n", 2500, 2);
+        paste("echo done -o Lock::Timeout=-1\n", 1200, 3);
+        screenshot(&h.app.window, "blocks-paste-output");
+    });
+}
+
 /// Pump until `f` is true; panic after `ms` milliseconds.
 #[track_caller]
 fn wait_for(ms: u64, f: impl Fn() -> bool) {
@@ -5578,9 +5773,11 @@ fn lifecycle_rings_follow_activity_and_grok_uses_its_own_logo() {
                     == Some(agent)
             });
             let send = |event: HookEvent| {
+                let tool = matches!(event, HookEvent::ToolStart | HookEvent::ToolResult);
                 let info = HookInfo {
                     event: Some(event),
-                    turn: Some("turn".into()),
+                    // Grok's tool hooks do not say which turn they belong to.
+                    turn: (agent != "grok" || !tool).then(|| "turn".into()),
                     step: (event == HookEvent::ToolStart).then(|| "Running cargo test".into()),
                     ..Default::default()
                 };
@@ -5624,6 +5821,95 @@ fn lifecycle_rings_follow_activity_and_grok_uses_its_own_logo() {
                 by_class(&h, "agent-ring").is_empty() && !by_class(&h, "strip-done").is_empty()
             });
             terminal.feed_child(b"\r");
+            wait_for(3000, || h.app.inner.borrow().panes[&pane].agent_id().is_none());
+        }
+    });
+}
+
+#[test]
+fn rings_stop_when_the_agent_title_stops_spinning() {
+    if !have_input() {
+        return;
+    }
+    gtk4::test_synced(|| {
+        use oxishell::agents::{AgentState, HookEvent, HookInfo};
+        use std::os::unix::fs::PermissionsExt;
+
+        let h = Harness::new("agenttitle");
+        let pane = h.app.focused_pane().unwrap();
+        let terminal = h.app.inner.borrow().panes[&pane].term.clone();
+        for (agent, busy, idle) in [
+            ("claude", "◐ Fix tests", "✳ Fix tests"),
+            ("codex", "⠙ Fix tests | api", "Fix tests | api"),
+            ("grok", "⠧ - Thinking - Fix tests - grok", "Fix tests - grok"),
+        ] {
+            // Shows each line it reads as the terminal title.
+            let fixture = h.root.join(agent);
+            std::fs::write(
+                &fixture,
+                "#!/bin/bash\nwhile read -r line && [[ $line != quit ]]; do printf '\\033]2;%s\\007' \"$line\"; done\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&fixture, std::fs::Permissions::from_mode(0o700)).unwrap();
+            terminal.feed_child(format!("{}\r", oxishell::agents::shell_quote(fixture.to_str().unwrap())).as_bytes());
+            wait_for(3000, || {
+                h.app.inner.borrow().panes[&pane]
+                    .foreground_job()
+                    .and_then(oxishell::meta::agent_at_pid)
+                    == Some(agent)
+            });
+            let title = |text: &str| {
+                terminal.feed_child(format!("{text}\r").as_bytes());
+                wait_for(2000, || terminal.window_title().as_deref() == Some(text));
+            };
+            let prompt = |turn: &str| {
+                let info = HookInfo {
+                    event: Some(HookEvent::Prompt),
+                    turn: Some(turn.into()),
+                    ..Default::default()
+                };
+                h.app.agent_event(pane, agent, AgentState::Running, info).unwrap();
+            };
+            let rings = || by_class(&h, "agent-ring").len();
+            // No spinner seen yet: the title says nothing about the turn.
+            prompt("turn-1");
+            wait_for(2000, || rings() == 4);
+            pump(3200);
+            assert_eq!(rings(), 4, "{agent}: a plain title must not end a turn");
+            title(busy);
+            pump(3200);
+            assert_eq!(rings(), 4, "{agent}: still working");
+            // Esc in Claude Code: no hook, only the title changes.
+            title(idle);
+            wait_for(4000, || rings() == 0);
+            assert!(by_class(&h, "strip-done").is_empty(), "{agent}: interrupted is not done");
+            assert!(!by_class(&h, "strip-ready").is_empty(), "{agent}");
+            assert_eq!(h.app.inner.borrow().panes[&pane].agent_id(), Some(agent));
+            assert_eq!(
+                h.app.inner.borrow().panes[&pane]
+                    .agent_title
+                    .as_deref()
+                    .map(|t| t.starts_with("Fix tests")),
+                Some(true)
+            );
+            // A reported interrupt, before the agent sets its title again.
+            let info = HookInfo {
+                event: Some(HookEvent::Interrupt),
+                ..Default::default()
+            };
+            h.app.agent_event(pane, agent, AgentState::Ended, info).unwrap();
+            assert_eq!(
+                h.app.inner.borrow().panes[&pane].agent_summary().as_deref(),
+                Some("Ready"),
+                "{agent}"
+            );
+            // The next prompt spins again, also when its title comes late.
+            prompt("turn-2");
+            wait_for(1000, || rings() == 4);
+            title(busy);
+            pump(2500);
+            assert_eq!(rings(), 4, "{agent}: the next turn spins");
+            terminal.feed_child(b"quit\r");
             wait_for(3000, || h.app.inner.borrow().panes[&pane].agent_id().is_none());
         }
     });

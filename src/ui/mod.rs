@@ -1676,6 +1676,7 @@ impl App {
             event,
             turn,
             tool_use,
+            background,
         } = info;
         let state = event.map_or(state, HookEvent::state);
         let (worked, announce, pending) = {
@@ -1700,7 +1701,7 @@ impl App {
                 {
                     let legacy_restart =
                         event.is_none() && state == AgentState::Running && matches!(p.agent, Some((_, AgentState::Ended, _)));
-                    if event != Some(HookEvent::Start) && !legacy_restart {
+                    if background || (event != Some(HookEvent::Start) && !legacy_restart) {
                         return Ok(());
                     }
                     p.agent = None;
@@ -1713,6 +1714,11 @@ impl App {
                 let mut origin = p.terminal_agent.take().unwrap_or_else(|| pane::TerminalAgent {
                     group,
                     ..Default::default()
+                });
+                // Grok's tool hooks do not name their turn: it is the current one.
+                let turn = turn.or_else(|| {
+                    let tool = matches!(event, Some(HookEvent::ToolStart | HookEvent::ToolResult));
+                    origin.turn.clone().filter(|_| agent == "grok" && tool)
                 });
                 let previous = p.agent.as_ref().map(|(_, state, _)| *state);
                 if event == Some(HookEvent::ToolResult)
@@ -1813,6 +1819,13 @@ impl App {
             }
             // Keep the existing notification duration, including for older hooks.
             let now = std::time::Instant::now();
+            if event == Some(HookEvent::Prompt) {
+                if p.agent_stalled() {
+                    p.agent_since = None; // the last turn ended without a hook
+                }
+                // The spinner can show up a moment after the prompt's hook.
+                p.title_idle_since = p.title_idle_since.map(|_| now);
+            }
             let worked = match state {
                 AgentState::Running => {
                     if p.agent_since.is_none() {
@@ -2176,8 +2189,9 @@ impl App {
     }
 
     /// A command line was submitted in `pane`: start a command block for it
-    /// and watch for its end (to notify when a long one finishes).
-    pub fn command_submitted(self: &Rc<Self>, pane: PaneId, cmd: Option<&str>) {
+    /// and watch for its end (to notify when a long one finishes). `breaks`:
+    /// line breaks inside the command.
+    pub fn command_submitted(self: &Rc<Self>, pane: PaneId, cmd: Option<&str>, breaks: usize) {
         let Ok(i) = self.inner.try_borrow() else { return };
         let Some(p) = i.panes.get(&pane) else { return };
         if p.has_running_child() {
@@ -2186,6 +2200,7 @@ impl App {
         let w = self.weak();
         let cmd = cmd.unwrap_or("").trim().to_string();
         p.blocks.on_submit(
+            breaks,
             p.cwd.as_deref(),
             p.git.as_ref().map(|g| g.branch.as_str()),
             crate::shellint::env_file(pane),

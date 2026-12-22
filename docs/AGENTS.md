@@ -18,6 +18,10 @@ turn time when a start was reported. It stays in place between turns and clears 
 If Codex, Claude Code, or Grok Build stops reporting activity without a completion hook, the strip shows Quiet
 and the rings switch to dots after one minute of silence, or five minutes during a tool or automatic
 review. Output or a new work event resumes the rings. Quiet never sends a completion notification.
+Claude Code sends no hook when Esc interrupts a turn, but its terminal title stops spinning. Two seconds after
+the spinner leaves the title, the rings stop and the strip shows Ready, without a notification. The same
+applies to Codex and Grok Build. If the agent does not set a title, the silence limits above apply. This is the
+same on Linux and macOS.
 The clock pauses on an approval or question and shows the total elapsed time when the turn finishes.
 Qoder reports completion without a start, so its strip shows the result without a duration.
 
@@ -104,6 +108,9 @@ Event names use each agent's native hook system. Notes:
   marked read, and OxiShell withdraws their freedesktop and GTK notifications. Claude idle and
   informational notices are skipped. Antigravity's `oxishell` entry in `~/.gemini/config/hooks.json`
   is managed alongside any existing named hooks, and subagent events (`parentConversationId`) are ignored.
+- Codex runs threads of its own beside your session, such as the one that writes memories. They report a start and
+  a prompt but never a stop. Codex marks them with a null `transcript_path`, and they never replace the session
+  shown in the pane.
 - Claude, Codex, and Grok have an all-tools `PreToolUse` hook with a two-second timeout for live steps.
   The existing question hooks still report requests for input. The step hook produces no stdout.
 - Run `oxi hooks install claude codex` again after upgrading to enable live steps. Restart your agents
@@ -158,6 +165,7 @@ the tab bar's **+** launcher with an optional model, reasoning effort, and first
 OxiShell reports tool approvals and Grok's question or plan prompts. The pane returns to Ready after
 an interrupted or failed turn and shows Done only after a completion event. Review approvals in the
 Grok terminal and use Grok's `/usage` command to check credits.
+The sidebar and tab show the session title Grok sets, without its activity text or the trailing `grok`.
 Grok handles its own prompt shortcuts, including Alt+Enter in its default input mode.
 
 ## Session resume

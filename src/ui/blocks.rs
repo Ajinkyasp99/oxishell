@@ -17,6 +17,8 @@
 //! between the two is re-measured whenever the shell is idle at its prompt,
 //! and re-anchored from the screen's text after any output (see
 //! [`Blocks::resync`]), so headers never drift onto a running program's output.
+//! A new width wraps long lines differently and renumbers the rows, so each
+//! block is then found again by its prompt line (see [`Blocks::relocate`]).
 
 use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
@@ -37,39 +39,49 @@ struct Placed {
 /// Blocks kept per pane (older ones scroll out of the scrollback anyway).
 const MAX_BLOCKS: usize = 5000;
 
-/// Where the prompt line is on the screen.
+/// Rows looked at above the cursor for the start of the submitted command.
+const MAX_INPUT_ROWS: i64 = 1000;
+
+/// How long the width must stay the same before blocks are looked up again.
+const REFLOW_DELAY: Duration = Duration::from_millis(100);
+
+/// Where the command being submitted starts.
 #[derive(Debug, PartialEq, Eq)]
-pub struct PromptLine {
-    /// First and last display row of the last non-blank line.
-    pub start: usize,
-    pub end: usize,
+pub struct InputStart {
+    /// Rows from the cursor's row up to the prompt's first row.
+    pub rows_up: usize,
     /// The row just above it is empty (room for the block header).
     pub blank_above: bool,
 }
 
-/// Find the prompt line (the last non-blank line) in `screen` text. VTE joins
-/// soft-wrapped rows, so each line takes as many rows as it wraps to.
-pub fn prompt_line(screen: &str, cols: usize) -> Option<PromptLine> {
-    let cols = cols.max(1);
-    let mut row = 0;
-    let mut found = None;
-    let mut prev_blank_row: Option<usize> = None;
-    for line in screen.split('\n') {
-        let width: usize = line.chars().map(super::suggest::cell_width).sum();
-        let rows = width.div_ceil(cols).max(1);
-        if line.trim().is_empty() {
-            prev_blank_row = Some(row + rows - 1);
-        } else {
-            found = Some(PromptLine {
-                start: row,
-                end: row + rows - 1,
-                blank_above: row > 0 && prev_blank_row == Some(row - 1),
-            });
-            prev_blank_row = None;
-        }
-        row += rows;
+/// Find the prompt of the command being submitted in `text`, the rows ending
+/// at the cursor's. VTE joins soft-wrapped rows, so each line takes as many
+/// rows as it wraps to.
+///
+/// The cursor is not always on the prompt's line: a command can hold line
+/// breaks (`breaks` of them were seen being pasted or typed), its last line can
+/// be empty, and an unfinished one continues on `> ` lines. With the compact
+/// prompt, the nearest `❯` line is taken when `breaks` does not lead to one.
+pub fn input_start(text: &str, cols: usize, breaks: usize, compact: bool) -> InputStart {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let is_prompt = |l: &str| l.starts_with('❯');
+    let last = lines.len() - 1;
+    let counted = last.checked_sub(breaks);
+    let start = counted
+        .filter(|i| is_prompt(lines[*i]))
+        .or_else(|| lines.iter().rposition(|l| compact && is_prompt(l)))
+        .or(counted)
+        .unwrap_or(last);
+    InputStart {
+        rows_up: lines[start..].iter().map(|l| rows_of(l, cols)).sum::<usize>() - 1,
+        blank_above: start > 0 && lines[start - 1].trim().is_empty(),
     }
-    found
+}
+
+/// Rows `line` wraps to.
+fn rows_of(line: &str, cols: usize) -> usize {
+    let width: usize = line.chars().map(super::suggest::cell_width).sum();
+    width.div_ceil(cols.max(1)).max(1)
 }
 
 /// "0.04s", "9.6s", "2m 05s", "1h 02m".
@@ -102,6 +114,8 @@ struct Block {
     /// Absolute row of the header (or of the prompt when there is no room).
     row: i64,
     has_header: bool,
+    /// Text of the prompt line, to find the block again after a resize.
+    line: String,
     /// "~/proj  ⎇ main"
     place: String,
     /// (exit status, duration) once finished.
@@ -119,7 +133,14 @@ pub struct Blocks {
     /// Output arrived since `offset` was last confirmed: rows may have been
     /// dropped, so it may be stale.
     dirty: Cell<bool>,
+    /// Width the block rows are valid for.
+    cols: Cell<i64>,
+    /// The width changed and the blocks have not been found again yet; counts
+    /// the changes, so only the last one of a drag does the lookup.
+    reflow: Cell<Option<u64>>,
     pub enabled: Cell<bool>,
+    /// The shell's prompt is oxishell's `❯`.
+    compact: Cell<bool>,
     pub red: Cell<gdk::RGBA>,
     pub green: Cell<gdk::RGBA>,
 }
@@ -140,7 +161,10 @@ impl Blocks {
             next_id: Cell::new(0),
             offset: Cell::new(None),
             dirty: Cell::new(false),
+            cols: Cell::new(0),
+            reflow: Cell::new(None),
             enabled: Cell::new(true),
+            compact: Cell::new(true),
             red: Cell::new(gdk::RGBA::new(1.0, 0.42, 0.42, 1.0)),
             green: Cell::new(gdk::RGBA::new(0.49, 0.9, 0.53, 1.0)),
         });
@@ -188,6 +212,7 @@ impl Blocks {
     /// Status colours from the theme's palette (as the terminal shows it).
     pub fn apply_style(&self, cfg: &crate::config::Config, theme: &crate::theme::Theme) {
         self.enabled.set(cfg.terminal.command_blocks);
+        self.compact.set(cfg.terminal.compact_prompt);
         let (normal, bright) = if cfg.terminal.vivid_colors {
             theme.vivid_palette()
         } else {
@@ -211,31 +236,151 @@ impl Blocks {
     }
 
     /// Re-measure the absolute↔scroll offset while the shell sits at its
-    /// prompt (the cursor is then at the end of the last non-blank line).
-    fn measure(&self, term: &vte4::Terminal) -> Option<PromptLine> {
-        if self.running(term) || !Self::at_bottom(term) {
-            return None;
+    /// prompt, and forget the blocks whose rows are gone.
+    fn measure(&self, term: &vte4::Terminal) {
+        self.check_width(term);
+        if self.reflow.get().is_some() {
+            self.relocate(term);
         }
-        let ch = term.char_height();
-        let adj = term.vadjustment()?;
-        let text = term.text_format(vte4::Format::Text)?;
-        let line = prompt_line(&text, term.column_count() as usize)?;
-        if ch <= 0 {
-            return None;
+        if self.running(term) || !self.resync(term) {
+            return;
         }
-        let top = (adj.value() / ch as f64).round() as i64;
-        let (_, cursor) = term.cursor_position();
-        self.offset.set(Some(cursor - (top + line.end as i64)));
-        self.dirty.set(false);
         let off = self.offset.get().unwrap_or(0);
         self.list.borrow_mut().retain(|b| b.row >= off);
-        Some(line)
+    }
+
+    /// Text of `rows` rows from `first`. Up to the last column but one: VTE ends
+    /// a range that includes the last column with a line break, which would
+    /// read as one more line.
+    fn rows_text(term: &vte4::Terminal, first: i64, rows: i64) -> String {
+        let (last, col) = (first + rows - 1, term.column_count() - 1);
+        term.text_range_format(vte4::Format::Text, first as _, 0, last as _, col as _)
+            .0
+            .map(String::from)
+            .unwrap_or_default()
+    }
+
+    /// The line of text starting at `row`, joined if it wraps.
+    fn line_at(term: &vte4::Terminal, row: i64) -> String {
+        let text = Self::rows_text(term, row, term.row_count());
+        text.split('\n').next().unwrap_or("").trim_end().to_string()
+    }
+
+    /// Read a block's prompt line again: when Enter closely follows a paste, the
+    /// shell has not echoed all of the command yet at submission. The same first
+    /// character (the prompt's) tells it from a program's own screen.
+    fn refresh_line(&self, term: &vte4::Terminal, id: u64) {
+        self.check_width(term);
+        if self.reflow.get().is_some() {
+            return;
+        }
+        if let Some(b) = self.list.borrow_mut().iter_mut().find(|b| b.id == id) {
+            let line = Self::line_at(term, b.row + i64::from(b.has_header));
+            if !line.is_empty() && line.chars().next() == b.line.chars().next() {
+                b.line = line;
+            }
+        }
+    }
+
+    /// Notice a new terminal width: block rows are then unknown (nothing is
+    /// drawn) until the blocks are found again, once the width settles.
+    fn check_width(&self, term: &vte4::Terminal) {
+        let cols = term.column_count();
+        if self.cols.replace(cols) == cols || self.list.borrow().is_empty() {
+            return;
+        }
+        let change = self.reflow.get().map_or(0, |n| n + 1);
+        self.reflow.set(Some(change));
+        self.dirty.set(true);
+        let weak = self.area.imp().blocks.borrow().clone();
+        glib::timeout_add_local_once(REFLOW_DELAY, move || {
+            let Some(b) = weak.upgrade() else { return };
+            let Some(term) = b.term.upgrade() else { return };
+            if b.reflow.get() == Some(change) {
+                b.relocate(&term);
+                b.area.queue_draw();
+            }
+        });
+    }
+
+    /// Find every block again after the text was wrapped to a new width, by its
+    /// prompt line, newest first. Blocks whose line is gone are dropped. When
+    /// none is found while a program runs, it may be showing the alternate
+    /// screen: the lookup is then repeated when the command ends.
+    fn relocate(&self, term: &vte4::Terminal) {
+        let Some(adj) = term.vadjustment() else { return };
+        let ch = term.char_height();
+        if ch <= 0 {
+            return;
+        }
+        let cols = term.column_count() as usize;
+        let (_, cursor) = term.cursor_position();
+        let first = (cursor - (adj.upper() / ch as f64).ceil() as i64).max(0);
+        let text = Self::rows_text(term, first, cursor - first + 1);
+        let mut row = cursor + 1;
+        let lines: Vec<(i64, &str)> = text
+            .split('\n')
+            .rev()
+            .map(|l| {
+                row -= rows_of(l, cols) as i64;
+                (row, l.trim_end())
+            })
+            .collect();
+        let mut rest = &lines[..];
+        // `rows_of` can be off by a row for lines with unusual wide characters:
+        // check each position on the terminal and carry the difference along.
+        let mut drift = 0;
+        let mut found = Vec::new();
+        for (index, b) in self.list.borrow().iter().enumerate().rev() {
+            let Some(n) = rest.iter().position(|(_, l)| !b.line.is_empty() && *l == b.line) else {
+                continue;
+            };
+            let guess = rest[n].0 + drift;
+            rest = &rest[n + 1..];
+            let near = (0..=term.row_count()).flat_map(|d| [guess - d, guess + d]);
+            if let Some(at) = near.into_iter().find(|r| *r >= 0 && Self::line_at(term, *r) == b.line) {
+                drift += at - guess;
+                found.push((index, at));
+            }
+        }
+        if found.is_empty() && self.running(term) {
+            return;
+        }
+        self.reflow.set(None);
+        let mut old: Vec<Option<Block>> = self.list.take().into_iter().map(Some).collect();
+        let list = found.into_iter().rev().filter_map(|(index, at)| {
+            let mut b = old[index].take()?;
+            b.row = at - i64::from(b.has_header);
+            Some(b)
+        });
+        *self.list.borrow_mut() = list.collect();
+    }
+
+    /// Row for the block of the command being submitted, and whether that row
+    /// is free for its header.
+    fn submit_row(&self, term: &vte4::Terminal, breaks: usize) -> (i64, bool) {
+        let (_, cursor) = term.cursor_position();
+        // Nothing above the previous block can be part of this command.
+        let previous = self.list.borrow().last().map_or(0, |b| b.row);
+        let first = if previous <= cursor { previous } else { 0 }.max(cursor - MAX_INPUT_ROWS);
+        let text = Self::rows_text(term, first, cursor - first + 1);
+        let start = input_start(&text, term.column_count() as usize, breaks, self.compact.get());
+        let row = cursor - start.rows_up as i64;
+        (row - i64::from(start.blank_above), start.blank_above)
     }
 
     /// A command was submitted at the prompt of this pane. `on_done` gets its
     /// exit status and duration once the shell shows its next prompt (also
     /// when blocks are not drawn, for "command finished" notifications).
-    pub fn on_submit(self: &Rc<Self>, cwd: Option<&Path>, branch: Option<&str>, env_file: PathBuf, on_done: Box<dyn Fn(i32, Duration)>) {
+    /// `breaks`: line breaks inside the command, see [`input_start`].
+    pub fn on_submit(
+        self: &Rc<Self>,
+        breaks: usize,
+        cwd: Option<&Path>,
+        branch: Option<&str>,
+        env_file: PathBuf,
+        on_done: Box<dyn Fn(i32, Duration)>,
+    ) {
         let Some(term) = self.term.upgrade() else { return };
         if !self.enabled.get() {
             let id = self.next_id.get();
@@ -243,18 +388,8 @@ impl Blocks {
             self.watch_finish(id, false, env_file, on_done);
             return;
         }
-        let (_, cursor) = term.cursor_position();
-        let (row, has_header) = match self.measure(&term) {
-            Some(l) => {
-                let start = cursor - (l.end - l.start) as i64;
-                if l.blank_above {
-                    (start - 1, true)
-                } else {
-                    (start, false)
-                }
-            }
-            None => (cursor, false),
-        };
+        self.measure(&term);
+        let (row, has_header) = self.submit_row(&term, breaks);
         let mut place = cwd.map(crate::meta::display_path).unwrap_or_default();
         if let Some(b) = branch.filter(|b| !b.is_empty()) {
             place.push_str("   ⎇ ");
@@ -264,11 +399,12 @@ impl Blocks {
         self.next_id.set(id + 1);
         {
             let mut list = self.list.borrow_mut();
-            list.retain(|b| b.row < row); // re-run on the same rows (e.g. after Ctrl+L)
+            list.retain(|b| b.row < row); // same rows again: after Ctrl+L, or the next line of an unfinished command
             list.push(Block {
                 id,
                 row,
                 has_header,
+                line: Self::line_at(&term, row + i64::from(has_header)),
                 place,
                 result: None,
             });
@@ -278,6 +414,14 @@ impl Blocks {
             }
         }
         self.area.queue_draw();
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local_once(Duration::from_millis(150), move || {
+            if let Some(b) = weak.upgrade() {
+                if let Some(t) = b.term.upgrade() {
+                    b.refresh_line(&t, id);
+                }
+            }
+        });
         self.watch_finish(id, true, env_file, on_done);
     }
 
@@ -317,6 +461,7 @@ impl Blocks {
                 if let Some(b) = w.upgrade() {
                     if let Some(t) = b.term.upgrade() {
                         b.measure(&t);
+                        b.refresh_line(&t, id);
                     }
                     b.area.queue_draw();
                 }
@@ -396,7 +541,8 @@ impl Blocks {
         let Some(adj) = term.vadjustment() else {
             return Vec::new();
         };
-        if self.offset.get().is_none() || !self.enabled.get() {
+        self.check_width(term);
+        if self.list.borrow().is_empty() || self.reflow.get().is_some() || !self.enabled.get() {
             return Vec::new();
         }
         // A full-screen program (vim, htop…) uses the alternate screen, which
@@ -529,45 +675,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn finds_prompt_line_and_header_room() {
+    fn finds_where_the_submitted_command_starts() {
+        let at = |rows_up, blank_above| InputStart { rows_up, blank_above };
         // Output, empty spacer row, prompt.
-        assert_eq!(
-            prompt_line("out\n\n❯ git status\n\n", 80),
-            Some(PromptLine {
-                start: 2,
-                end: 2,
-                blank_above: true
-            })
-        );
+        assert_eq!(input_start("out\n\n❯ git status", 80, 0, true), at(0, true));
         // No spacer (output without a trailing newline, or blocks off).
-        assert_eq!(
-            prompt_line("out\n❯ ls", 80),
-            Some(PromptLine {
-                start: 1,
-                end: 1,
-                blank_above: false
-            })
-        );
-        // A wrapped command takes several rows; a wrapped line above counts too.
-        let screen = format!("{}\n\n❯ {}", "x".repeat(25), "y".repeat(15));
-        assert_eq!(
-            prompt_line(&screen, 10),
-            Some(PromptLine {
-                start: 4,
-                end: 5,
-                blank_above: true
-            })
-        );
+        assert_eq!(input_start("out\n❯ ls", 80, 0, true), at(0, false));
         // Spacer at the very top (first prompt, or after `clear`).
-        assert_eq!(
-            prompt_line("\n❯ ", 80),
-            Some(PromptLine {
-                start: 1,
-                end: 1,
-                blank_above: true
-            })
-        );
-        assert_eq!(prompt_line("\n\n", 80), None);
+        assert_eq!(input_start("\n❯ ", 80, 0, true), at(0, true));
+        // A wrapped command takes several rows.
+        let wrapped = format!("out\n\n❯ {}", "y".repeat(15));
+        assert_eq!(input_start(&wrapped, 10, 0, true), at(1, true));
+        // A pasted line break at the end leaves the cursor on an empty row.
+        assert_eq!(input_start("out\n\n❯ ls\n", 80, 1, true), at(1, true));
+        // Pasted text can hold prompts itself: the counted one is right.
+        assert_eq!(input_start("out\n\n❯ ls\n\n❯ pwd\n", 80, 3, true), at(3, true));
+        // Unfinished command, or line breaks oxishell did not see (history).
+        assert_eq!(input_start("\n❯ for i in 1; do\n> echo\n> done", 80, 0, true), at(2, true));
+        // The user's own prompt: only the counted line breaks help, and `❯`
+        // in earlier output means nothing.
+        assert_eq!(input_start("❯ x\n$ echo a\nb", 80, 1, false), at(1, false));
+        assert_eq!(input_start("❯ x\nout\n$ ls", 80, 0, false), at(0, false));
+        // More line breaks than rows (the prompt has scrolled out of reach).
+        assert_eq!(input_start("a\nb", 80, 9, true), at(0, false));
     }
 
     #[test]

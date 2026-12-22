@@ -530,6 +530,9 @@ pub struct HookInfo {
     pub event: Option<HookEvent>,
     pub turn: Option<String>,
     pub tool_use: Option<String>,
+    /// Sent by a thread that is never saved, such as Codex's memory writer. It
+    /// runs beside the user's session and does not report that it stopped.
+    pub background: bool,
 }
 
 /// Lifecycle meaning of a native hook, distinct from the state shown in the pane.
@@ -763,6 +766,8 @@ pub fn parse_hook_payload(agent: &str, v: &Value) -> HookInfo {
             .or_else(|| s("prompt_id"))
             .or_else(|| s("promptId"))
             .or_else(|| s("executionId")),
+        // Codex sends null here for threads it does not write to disk.
+        background: agent == "codex" && v.get("transcript_path").is_some_and(Value::is_null),
         tool_use: s("tool_use_id")
             .or_else(|| s("toolUseId"))
             .or_else(|| v.pointer("/toolCall/id").and_then(Value::as_str).map(str::to_string)),
@@ -825,6 +830,19 @@ mod tests {
         );
         assert_eq!(resume_command("grok", "--always-approve"), None);
         assert_eq!(resume_command("grok", "id; echo private"), None);
+    }
+
+    #[test]
+    fn codex_threads_without_a_transcript_are_background() {
+        let hook = |agent: &str, extra: Value| {
+            let mut v = json!({"hook_event_name": "SessionStart", "source": "startup", "session_id": "s-1"});
+            v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            parse_hook_payload(agent, &v).background
+        };
+        assert!(hook("codex", json!({"transcript_path": null})));
+        assert!(!hook("codex", json!({"transcript_path": "/home/u/.codex/sessions/rollout.jsonl"})));
+        assert!(!hook("codex", json!({})), "older versions may not send the field");
+        assert!(!hook("claude", json!({"transcript_path": null})));
     }
 
     #[test]

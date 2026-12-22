@@ -339,7 +339,7 @@ fn type_into(app: &AppRc, pane: PaneId, text: &str) {
     if text.ends_with('\r') {
         // Before the shell sees Enter. `choose` sends Ctrl+U, the command, Enter.
         let cmd = text.trim_end_matches('\r').trim_start_matches('\u{15}');
-        app.command_submitted(pane, Some(cmd));
+        app.command_submitted(pane, Some(cmd), 0);
     }
     let submitted = {
         let i = app.inner.borrow();

@@ -81,10 +81,34 @@ fn is_title_glyph(c: char) -> bool {
         || "✳✶✻✽✢✱✷✸✹✺·*⏺●○◐◑◒◓".contains(c)
 }
 
+/// The title carries the spinner agents show only while a turn runs. Claude
+/// Code swaps it for `✳`; Codex and Grok Build drop it.
+pub fn title_is_busy(title: &str) -> bool {
+    title
+        .chars()
+        .next()
+        .is_some_and(|c| ('\u{2801}'..='\u{28FF}').contains(&c) || "◐◓◑◒".contains(c))
+}
+
+/// Grok's titles read "⠧ - Thinking - Fix tests - grok": what it is doing
+/// (only while busy), the session's title once it has one, and its name.
+fn grok_title(title: &str, busy: bool) -> &str {
+    let title = title.strip_suffix("grok").map_or(title, |t| t.trim_end_matches([' ', '-']));
+    if busy {
+        let activity = title.trim_start_matches([' ', '-']);
+        activity.split_once(" - ").map_or("", |(_, title)| title)
+    } else {
+        title
+    }
+}
+
 /// The task summary in an agent-set terminal title, or `None` when the title
 /// is empty or only names the agent (e.g. "✳ Claude Code").
 pub fn title_summary(title: &str, agent: &str) -> Option<String> {
-    let rest = title.trim_start_matches(is_title_glyph);
+    let mut rest = title.trim_start_matches(is_title_glyph);
+    if agent == "grok" {
+        rest = grok_title(rest, title_is_busy(title));
+    }
     let line = one_line(rest)?;
     let lower = line.to_lowercase();
     if lower == agent.to_lowercase() || lower == crate::agents::display_name(agent).to_lowercase() {
@@ -235,6 +259,34 @@ mod tests {
         assert_eq!(title_summary("✳ Claude Code", "claude"), None);
         assert_eq!(title_summary("claude", "claude"), None);
         assert_eq!(title_summary("  ✳  ", "claude"), None);
+    }
+
+    #[test]
+    fn grok_titles_drop_the_activity_and_the_program_name() {
+        // Titles recorded from Grok Build 2.0.
+        for (title, summary) in [
+            ("grok", None),
+            ("⠧ - Waiting for response… - grok", None),
+            ("Run foreground sleep 3 command - grok", Some("Run foreground sleep 3 command")),
+            (
+                "⠋ - Sleep for 3 seconds… - Run foreground sleep 3 command - grok",
+                Some("Run foreground sleep 3 command"),
+            ),
+        ] {
+            assert_eq!(title_summary(title, "grok").as_deref(), summary, "{title}");
+        }
+        assert_eq!(title_summary("Tidy up - grok", "claude").as_deref(), Some("Tidy up - grok"));
+    }
+
+    #[test]
+    fn spinning_titles_are_told_from_idle_ones() {
+        // Claude Code (current and older), Codex, Grok Build.
+        for title in ["◐ Fix tests", "◑ Fix tests", "⠂ Fix tests", "⠙ api", "⠧ - Thinking - grok"] {
+            assert!(title_is_busy(title), "{title}");
+        }
+        for title in ["✳ Fix tests", "Fix tests | api", "grok", "", "~/api"] {
+            assert!(!title_is_busy(title), "{title}");
+        }
     }
 
     #[test]

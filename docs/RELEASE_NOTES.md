@@ -6,8 +6,14 @@
   the spinner changes to a dot and the pane shows **Quiet** after one minute, or five minutes
   during a tool run or automatic review. Activity restarts the spinner. Quiet does not trigger
   a completion notification or dismiss a request for input.
+- **Spinners that never stopped.** The spinner now stops within seconds when Esc interrupts Claude
+  Code. A background Codex task, such as writing memories, no longer takes over the pane and hides
+  the end of your turn.
 - **Grok Build.** A dedicated icon follows your theme in the sidebar, tabs, and launcher.
   With Grok hooks enabled, live tool steps now appear in the sidebar as well as the pane.
+  The sidebar and tab show the session title without Grok's activity text.
+- **Command blocks.** Pasting text that contains line breaks no longer draws block headers over your
+  commands. Headers also stay with their commands when the terminal width changes.
 
 ## 1.3.0 — 2026-12-16
 

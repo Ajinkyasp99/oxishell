@@ -156,11 +156,12 @@ pub fn attach(app: &AppRc, pane: PaneId, term: &vte4::Terminal, s: &Suggest) {
                 tracker.borrow_mut().skip(text);
                 return;
             }
+            let breaks = tracker.borrow().breaks;
             let ev = tracker.borrow_mut().feed(text);
             // An empty Enter only redraws the prompt: no block for it.
             if let Event::Submitted(c) = &ev {
                 if c.as_deref() != Some("") {
-                    a.command_submitted(pane, c.as_deref());
+                    a.command_submitted(pane, c.as_deref(), breaks);
                 }
             }
             if let Event::Submitted(Some(cmd)) = ev {

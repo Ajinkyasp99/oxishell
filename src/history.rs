@@ -265,6 +265,12 @@ impl History {
 pub struct LineTracker {
     pub line: String,
     pub valid: bool,
+    /// Line breaks inside the command being typed (pasted, or Ctrl+V Ctrl+J).
+    pub breaks: usize,
+    /// Between the markers the terminal puts around a paste (`ESC[200~` …
+    /// `ESC[201~`, only sent to shells that ask for them): the shell inserts
+    /// line breaks in there instead of running the line.
+    pasting: bool,
 }
 
 impl Default for LineTracker {
@@ -272,6 +278,8 @@ impl Default for LineTracker {
         LineTracker {
             line: String::new(),
             valid: true,
+            breaks: 0,
+            pasting: false,
         }
     }
 }
@@ -286,9 +294,13 @@ impl LineTracker {
     pub fn feed(&mut self, input: &str) -> Event {
         let mut submitted = None;
         let mut did_submit = false;
-        let mut chars = input.chars().peekable();
+        let mut chars = input.chars();
         while let Some(c) = chars.next() {
             match c {
+                '\r' | '\n' if self.pasting => {
+                    self.valid = false;
+                    self.breaks += 1;
+                }
                 '\r' | '\n' => {
                     submitted = self.valid.then(|| self.line.clone());
                     did_submit = true;
@@ -299,7 +311,9 @@ impl LineTracker {
                     // Ctrl+V: the next key is inserted literally (a line break
                     // from Shift+Enter is not a submit).
                     self.valid = false;
-                    chars.next();
+                    if matches!(chars.next(), Some('\r' | '\n')) {
+                        self.breaks += 1;
+                    }
                 }
                 '\u{7f}' | '\u{8}' => {
                     self.line.pop();
@@ -307,10 +321,18 @@ impl LineTracker {
                 '\u{1b}' => {
                     // Escape sequence (arrows, Home, Alt+...): cursor may have moved.
                     self.valid = false;
-                    while chars.peek().is_some_and(|n| !n.is_ascii_alphabetic() && *n != '~') {
-                        chars.next();
+                    let mut seq = String::new();
+                    for n in chars.by_ref() {
+                        seq.push(n);
+                        if n.is_ascii_alphabetic() || n == '~' {
+                            break;
+                        }
                     }
-                    chars.next();
+                    match seq.as_str() {
+                        "[200~" => self.pasting = true,
+                        "[201~" => self.pasting = false,
+                        _ => {}
+                    }
                 }
                 c if c.is_control() => self.valid = false, // Tab, Ctrl+W, Ctrl+A, ...
                 c => self.line.push(c),
@@ -326,6 +348,7 @@ impl LineTracker {
     pub fn reset(&mut self) {
         self.line.clear();
         self.valid = true;
+        self.breaks = 0;
     }
 
     /// Input that is not for the shell's line editor (a program, a hidden
@@ -333,6 +356,8 @@ impl LineTracker {
     /// shell's next line is followed again.
     pub fn skip(&mut self, input: &str) {
         self.line.clear();
+        self.breaks = 0;
+        self.pasting = false;
         self.valid = input.ends_with(['\r', '\n', '\u{3}']);
     }
 }
@@ -348,6 +373,28 @@ mod tests {
         assert!(matches!(t.feed("\u{16}\n"), Event::Changed));
         t.feed("echo two");
         assert!(matches!(t.feed("\r"), Event::Submitted(None)), "line no longer tracked exactly");
+        assert!(matches!(t.feed("ls\r"), Event::Submitted(Some(ref l)) if l == "ls"));
+    }
+
+    #[test]
+    fn pasted_line_breaks_are_not_a_submit() {
+        let mut t = LineTracker::default();
+        // VTE sends the markers and the text separately, line breaks as CR.
+        for part in ["\u{1b}[200~", "echo one\recho two\r", "\u{1b}[201~"] {
+            assert!(matches!(t.feed(part), Event::Changed), "{part:?}");
+        }
+        assert!(!t.valid);
+        assert_eq!(t.breaks, 2);
+        assert!(matches!(t.feed("\r"), Event::Submitted(None)));
+        assert!(t.valid && t.breaks == 0);
+        // All in one piece, and a shell without bracketed paste (macOS's bash
+        // 3.2), which does run each pasted line.
+        assert!(matches!(t.feed("\u{1b}[200~ls\r\u{1b}[201~"), Event::Changed));
+        t.reset();
+        assert!(matches!(t.feed("ls\r"), Event::Submitted(Some(ref l)) if l == "ls"));
+        // A paste cut short by a program taking over does not swallow Enter.
+        t.feed("\u{1b}[200~");
+        t.skip("x\r");
         assert!(matches!(t.feed("ls\r"), Event::Submitted(Some(ref l)) if l == "ls"));
     }
 
