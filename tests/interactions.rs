@@ -233,15 +233,10 @@ fn quick_clicks_across_rows_are_not_a_double_click_but_a_real_one_renames() {
         xdo(&["click", "--repeat", "2", "--delay", "60", "1"]);
         pump(200);
         let dialog = h.app.window.visible_dialog().expect("double click must open rename");
-        dialog.force_close();
-        // Wait out the closing animation: while a dialog is still visible,
-        // closing the window (Harness::drop) only closes the dialog and leaves
-        // this window and its terminals alive under the next test.
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while h.app.window.visible_dialog().is_some() {
-            assert!(Instant::now() < deadline, "rename dialog did not close");
-            pump(20);
-        }
+        // While a dialog is still visible, closing the window (Harness::drop)
+        // only closes the dialog and leaves this window and its terminals alive
+        // under the next test.
+        close_dialog(&h, &dialog);
         settings.set_gtk_double_click_time(saved);
     });
 }
@@ -1265,11 +1260,8 @@ fn project_header_edit_saves_the_name_and_icon_and_child_cards_can_rename() {
             .unwrap();
         icon.set_selected(database as u32 + 1);
         dialog.emit_by_name::<()>("response", &[&"save"]);
-        dialog.force_close();
-        assert!(wait_until(
-            &|| h.app.window.visible_dialog().is_none() && header("Product Catalog").is_some(),
-            8
-        ));
+        close_dialog(&h, &dialog);
+        assert!(wait_until(&|| header("Product Catalog").is_some(), 8));
 
         let project = header("Product Catalog").unwrap();
         let emblem = named_widget(&project, "ws-group-icon").downcast::<gtk4::Image>().unwrap();
@@ -1293,7 +1285,7 @@ fn project_header_edit_saves_the_name_and_icon_and_child_cards_can_rename() {
         assert_eq!(entry.text(), "Catalog API");
         entry.set_text("Public API");
         dialog.emit_by_name::<()>("response", &[&"ok"]);
-        dialog.force_close();
+        close_dialog(&h, &dialog);
         assert!(wait_until(&|| label_texts(&row).iter().any(|label| label == "Public API"), 3));
         assert_eq!(h.app.inner.borrow().panes[&pane].cwd.as_deref(), Some(sub.as_path()));
         assert!(header("Product Catalog").is_some());
@@ -1345,8 +1337,7 @@ fn closing_a_project_confirms_and_preserves_every_workspace_if_a_file_is_unsaved
             assert_eq!(dialog.heading().as_deref(), Some("Close project “service”?"));
             assert!(dialog.body().contains("all 2 workspaces"));
             dialog.emit_by_name::<()>("response", &[&response]);
-            dialog.force_close();
-            assert!(wait_until(&|| h.app.window.visible_dialog().is_none(), 3));
+            close_dialog(&h, &dialog);
         };
         let exists = |wid| h.app.inner.borrow().state.workspace(wid).is_some();
         respond("cancel");
@@ -1764,6 +1755,21 @@ fn wait_until(f: &dyn Fn() -> bool, secs: u64) -> bool {
         pump(50);
     }
     f()
+}
+
+/// Close `dialog` and wait until it is gone. libadwaita lists a dialog as
+/// visible as soon as it is presented but opens its sheet two frames later, and
+/// `force_close` before that does nothing, so ask again until it closes.
+#[track_caller]
+fn close_dialog(h: &Harness, dialog: &impl IsA<adw::Dialog>) {
+    let closed = wait_until(
+        &|| {
+            dialog.force_close();
+            h.app.window.visible_dialog().is_none()
+        },
+        8,
+    );
+    assert!(closed, "the dialog did not close");
 }
 
 #[test]
@@ -5949,12 +5955,7 @@ fn double_clicking_a_tab_renames_it() {
         let entry = find_descendant::<gtk4::Entry>(dialog.upcast_ref()).expect("name entry");
         entry.set_text("api server");
         dialog.emit_by_name::<()>("response", &[&"ok"]);
-        dialog.force_close();
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while h.app.window.visible_dialog().is_some() {
-            assert!(Instant::now() < deadline, "rename dialog did not close");
-            pump(20);
-        }
+        close_dialog(&h, &dialog);
         pump(200);
         assert_eq!(tab_name(&h, t), "api server");
         let tip = tab_of(&h, t).tooltip_text().unwrap_or_default();
