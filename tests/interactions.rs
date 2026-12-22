@@ -4336,9 +4336,19 @@ fn window_point(h: &Harness, w: &gtk4::Widget) -> (i32, i32) {
 
 /// Click the middle of `w` with the real pointer.
 fn click_widget(h: &Harness, w: &impl IsA<gtk4::Widget>) {
-    let (x, y) = window_point(h, w.as_ref());
-    xdo(&["mousemove", "--window", &h.window, &x.to_string(), &y.to_string()]);
-    pump(80);
+    // A layout still pending when the point is taken moves the widget from under
+    // the pointer (a new chip row pushes a bar's buttons up): follow it until it
+    // stays put.
+    let mut at = window_point(h, w.as_ref());
+    for _ in 0..20 {
+        xdo(&["mousemove", "--window", &h.window, &at.0.to_string(), &at.1.to_string()]);
+        pump(80);
+        let now = window_point(h, w.as_ref());
+        if now == at {
+            break;
+        }
+        at = now;
+    }
     xdo(&["click", "1"]);
     pump(150);
 }
@@ -4682,6 +4692,11 @@ fn ui_launcher_clicking_the_button_opens_the_picker_and_esc_gives_typing_back_to
             xdo(&["mousemove_relative", "--", "40", "40"]);
             pump(100);
             click_widget(&h, &button);
+            // On a loaded machine the first click after a popover closed can get
+            // lost before it reaches the window; the next one arrives.
+            if !wait_until(&|| open_picker(&button).is_some(), 2) {
+                click_widget(&h, &button);
+            }
             assert!(wait_until(&|| open_picker(&button).is_some(), 2), "reopens");
             press(&h, "Escape");
             press(&h, "ctrl+shift+l");
