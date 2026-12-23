@@ -4,13 +4,31 @@
   <url>
     <loc>https://ajinkyasp99.github.io/oxishell/</loc>
     <image:image>
-      <image:loc>https://ajinkyasp99.github.io/oxishell/assets/hero.webp</image:loc>
+      <image:loc>https://ajinkyasp99.github.io/oxishell/assets/agents.webp</image:loc>
     </image:image>
     <image:image>
-      <image:loc>https://ajinkyasp99.github.io/oxishell/assets/compose-current.webp</image:loc>
+      <image:loc>https://ajinkyasp99.github.io/oxishell/assets/launcher.webp</image:loc>
     </image:image>
     <image:image>
-      <image:loc>https://ajinkyasp99.github.io/oxishell/assets/usage-current.webp</image:loc>
+      <image:loc>https://ajinkyasp99.github.io/oxishell/assets/needs-input.webp</image:loc>
+    </image:image>
+    <image:image>
+      <image:loc>https://ajinkyasp99.github.io/oxishell/assets/limits.webp</image:loc>
+    </image:image>
+    <image:image>
+      <image:loc>https://ajinkyasp99.github.io/oxishell/assets/diff.webp</image:loc>
+    </image:image>
+    <image:image>
+      <image:loc>https://ajinkyasp99.github.io/oxishell/assets/compose-search.webp</image:loc>
+    </image:image>
+    <image:image>
+      <image:loc>https://ajinkyasp99.github.io/oxishell/assets/compose-running.webp</image:loc>
+    </image:image>
+    <image:image>
+      <image:loc>https://ajinkyasp99.github.io/oxishell/assets/explorer.webp</image:loc>
+    </image:image>
+    <image:image>
+      <image:loc>https://ajinkyasp99.github.io/oxishell/assets/viewer-table.webp</image:loc>
     </image:image>
   </url>
 </urlset>

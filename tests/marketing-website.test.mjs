@@ -48,24 +48,42 @@ test("preserves published anchors and installer links", () => {
   }
 });
 
-test("shows the Compose and agent usage release highlights without JavaScript", () => {
-  const highlights = page.match(/<section\b[^>]+id="whats-new"[^>]*>([\s\S]+?)<\/section>/)?.[1];
-  assert.ok(highlights, "missing release highlights");
-  assert.match(page, /<nav\b[^>]+id="main-nav"[\s\S]+?href="#whats-new"/);
-  assert.match(highlights, /v0\.6\.0[\s\S]+?compose-current\.webp/);
-  assert.match(highlights, /v0\.5\.0[\s\S]+?usage-current\.webp/);
-  assert.doesNotMatch(highlights, /\shidden\b/);
+test("what's new names the version in Cargo.toml", () => {
+  const version = readFileSync(new URL("../Cargo.toml", import.meta.url), "utf8").match(/^version = "([^"]+)"/m)[1];
+  const heading = page.match(/<h2 id="release-title">([^<]+)<\/h2>/)?.[1];
+  assert.ok(heading?.includes(version), `the website says "${heading}" but the app is ${version}: update marketing-website/index.html`);
+  const app = JSON.parse(page.match(/<script type="application\/ld\+json">([\s\S]+?)<\/script>/)[1]);
+  assert.equal(app.softwareVersion, version);
+});
+
+test("the tour is readable without JavaScript and has one caption per scene", () => {
+  const tour = page.match(/<ol class="tour-steps">([\s\S]+?)<\/ol>/)?.[1];
+  assert.ok(tour, "missing tour");
+  const steps = tour.match(/<li class="tour-step">[\s\S]+?<\/li>/g);
+  const script = readFileSync(new URL("../marketing-website/tour.js", import.meta.url), "utf8");
+  assert.deepEqual(
+    steps.map((step) => step.match(/assets\/([^"]+)\.webp/)[1]),
+    [...script.matchAll(/\{ shot: "([^"]+)", sky:/g)].map(([, shot]) => shot),
+  );
+  for (const step of steps) assert.match(step, /<h[12][^>]*>[^<]+<\/h[12]>\s*<p>[^<]+<\/p>[\s\S]+alt="[^"]+"/);
+  assert.doesNotMatch(tour, /\shidden\b/);
+  for (const topic of [/Docker Compose/, /weekly limits/, /any agent/, /Explore the whole project/]) assert.match(tour, topic);
+  for (const [, theme] of script.matchAll(/\["([a-z0-9_]+)", -?\d\]/g)) {
+    assert.ok(existsSync(new URL(`../marketing-website/assets/theme-${theme}.webp`, import.meta.url)), `missing theme ${theme}`);
+  }
+});
+
+test("every recording has a still and a file to play", () => {
+  const clips = [...page.matchAll(/data-clip="\.\/([^"]+)"/g)].map(([, file]) => file);
+  assert.equal(clips.length, 6);
+  for (const file of clips) assert.ok(existsSync(new URL(`../marketing-website/${file}`, import.meta.url)), `missing ${file}`);
 });
 
 test("keeps the walkthrough and FAQ answers in the source HTML", () => {
-  const steps = [...page.matchAll(/data-panel="(workflow-[^"]+)"/g)].map(([, id]) => id);
-  assert.equal(steps.length, 5);
-  for (const id of steps) {
-    assert.ok(page.includes(`class="workflow-panel feature-panel" id="${id}">`), `step is missing or hidden: ${id}`);
-  }
+  assert.equal([...page.matchAll(/<li id="workflow-[^"]+"><h3>[^<]+<\/h3><p>/g)].length, 5);
   const faq = page.match(/<section\b[^>]+id="faq"[^>]*>([\s\S]+?)<\/section>/)?.[1];
   assert.ok(faq, "missing FAQ");
-  assert.equal([...faq.matchAll(/<summary>[^<]+<\/summary>\s*<p>[^<]/g)].length, 4);
+  assert.equal([...faq.matchAll(/<summary>[^<]+<\/summary>\s*<p>[^<]/g)].length, 5);
 });
 
 test("ships local assets under the Pages path", () => {

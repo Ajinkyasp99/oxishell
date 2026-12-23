@@ -16,7 +16,7 @@
     <a href="https://github.com/Ajinkyasp99/oxishell/actions/workflows/ci.yml"><img src="https://github.com/Ajinkyasp99/oxishell/actions/workflows/ci.yml/badge.svg" alt="CI build and test status"></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-blue" alt="License GPL-3.0-or-later"></a>
   </p>
-  <a href="docs/assets/hero.png"><img src="docs/assets/hero.png" width="840" alt="OxiShell on Ubuntu with project workspaces, split panes for tests and a dev server, and a Claude Code pane requesting input"></a>
+  <a href="docs/assets/hero.png"><img src="docs/assets/hero.png" width="840" alt="OxiShell with three projects in the sidebar, Claude Code asking to run a command, a passing test run and Codex in split panes"></a>
 </div>
 
 ## Why OxiShell?
@@ -161,12 +161,21 @@ you can follow events through in-app badges and the Notifications panel.
 Use the Notifications panel to find which agent is waiting and open its pane. For example, keep one
 workspace on API tests and another on a Codex task, then jump back when Codex asks for approval.
 
-<details>
-<summary>Notifications panel screenshot</summary>
-<p><a href="docs/assets/notifications.png"><img src="docs/assets/notifications.png" width="720" alt="OxiShell Notifications panel with a Claude Code request for input and a completed build"></a></p>
-</details>
+<img src="docs/assets/agent-asks.gif" width="840" alt="Claude Code asks to run a command. The pane, sidebar and header show it is waiting, and after the answer it finishes">
+
+[Notifications panel screenshot](docs/assets/notifications.png)
+
+### Start a terminal or an agent
+
+The tab bar's **+** opens the launcher: a new terminal, a split, a folder in a new tab, or a Compose file. It also lists
+Claude Code, Codex, Gemini CLI, Antigravity, OpenCode, Qoder CLI and Grok Build. Pick one, set its options, add an
+optional first prompt, and start it in a new tab.
+
+<img src="docs/assets/launch-agent.gif" width="840" alt="The launcher opens from the + button, Codex is selected and starts in a new tab">
 
 ### Project Explorer and editor tabs
+
+<img src="docs/assets/find-file.gif" width="840" alt="The explorer opens a folder and previews a file, then a contents search for ttl jumps to the matching line">
 
 - Files open as tabs in the workspace's tab bar, after its terminal tabs, with syntax highlighting and line
   numbers. A path bar above the editor shows where the file is (its name in bold) and holds **Diff**,
@@ -200,6 +209,9 @@ workspace on API tests and another on a Codex task, then jump back when Codex as
   **Save**, Ctrl+S on Linux, and Cmd+S on macOS still save immediately and say "Saved" with the file name.
 - When another program changes the file, a clean editor refreshes. An editor with a draft pauses
   autosave and keeps your edits. **Reload from Disk** reads the latest version after confirming any discard.
+
+<img src="docs/assets/live-table.gif" width="840" alt="A CSV file opens as a table, a script rewrites it, and the changed rows are tinted">
+
 - **Images** (PNG, JPEG, GIF, BMP, ICO, TIFF, SVG, WebP) open in a viewer tab fitted to the tab. Zoom with
   **−** / **+**, **Fit** and **100%** in the path bar, the zoom keys (Ctrl+= / Ctrl+− / Ctrl+0 on Linux,
   ⌘= / ⌘− / ⌘0 on macOS, while the image has the focus) or Ctrl/⌘ + wheel. Transparent areas show a checkerboard.
@@ -218,6 +230,8 @@ workspace on API tests and another on a Codex task, then jump back when Codex as
   **Open with Default App**. Files over the editor's 1 MiB limit offer the same button.
 
 ### Source Control and diffs
+
+<img src="docs/assets/review-diff.gif" width="840" alt="The Source Control panel opens a side-by-side diff, and F7 steps through its changes">
 
 - The right panel has two pages: **Explorer** and **Source Control**. The Source Control button shows how many
   files changed. Open it with Ctrl+Shift+G on Linux or ⇧⌘G on macOS; the cursor lands in the message box.
@@ -248,6 +262,8 @@ workspace on API tests and another on a Codex task, then jump back when Codex as
 
 ### Docker Compose launcher
 
+<img src="docs/assets/compose-up.gif" width="840" alt="The Compose picker filters by redis, starts the stack, and a bar shows each service and its port">
+
 1. Make a Compose CLI available on OxiShell's `PATH`. It detects `docker compose`, `docker-compose`, or
    `podman compose` in that order. For Docker, check with `docker compose version` and start your Docker engine.
 2. Open a pane in your project. The **Compose** icon appears just left of the pane's move handle when
@@ -262,7 +278,7 @@ workspace on API tests and another on a Codex task, then jump back when Codex as
    <kbd>Ctrl</kbd>+<kbd>L</kbd> follows logs and <kbd>Ctrl</kbd>+<kbd>R</kbd> rescans. On macOS these use
    <kbd>⌘</kbd> so Ctrl stays with the shell.
 
-<a href="docs/assets/compose-picker.png"><img src="docs/assets/compose-picker.png" width="568" alt="Compose picker grouping project files by folder, with a path filter and actions to start detached, bring down a stack, or follow logs"></a>
+<a href="docs/assets/compose-picker.png"><img src="docs/assets/compose-picker.png" width="840" alt="Compose picker filtered by redis, with matching files grouped by folder and actions to start, stop, follow logs or restart"></a>
 
 The bar below the terminal shows service states and published ports. Use **Rebuild**, **Restart**, or
 **Stop**, or click a service chip to restart just that service. Crash and health alerts are configurable.
@@ -274,6 +290,8 @@ and the pane's working directory and foreground command. Turn off **Run the comm
 review generated commands before pressing Enter. [Compose launcher guide](docs/COMPOSE_LAUNCHER.md)
 
 ### Codex and Claude usage limits
+
+<img src="docs/assets/usage.png" width="840" alt="The Agent limits popover above the status bar shows Claude Code and Codex usage with time until reset">
 
 While Claude Code or Codex runs in a pane, the status bar shows how much of each agent's 5-hour limit is
 used, for example "Used ✳ 32%". Click it to open **Agent limits**. Each card shows the 5-hour quota and

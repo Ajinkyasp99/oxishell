@@ -58,6 +58,7 @@ open(notes, "w", encoding="utf-8").write(s)
 PY
 
 echo "oxishell $OLD -> $NEW ($DATE)"
+echo "Website: update \"What's new\" and softwareVersion in marketing-website/index.html (CI checks them)."
 echo "Build locally: scripts/build-deb.sh (Linux) or scripts/build-macos.sh (macOS)"
 echo "Release: commit, then tag v${NEW} and push the tag. CI builds the Ubuntu .deb and the"
 echo "macOS .dmg (Apple silicon) at this version, publishes one release, and updates Homebrew."

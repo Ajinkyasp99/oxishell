@@ -40,6 +40,9 @@ jobs:
         run: dbus-run-session -- xvfb-run -a cargo test --test e2e --test interactions -- --test-threads=1
         env:
           GTK_A11Y: none
+      # Fails when the website still describes an older version than Cargo.toml.
+      - name: Website tests
+        run: node --test tests/marketing-website.test.mjs
       - name: Validate desktop metadata
         run: |
           desktop-file-validate data/dev.oxishell.Oxishell.desktop
