@@ -422,6 +422,7 @@ impl Doc {
             None => gtk4::ScrolledWindow::builder().child(&view).build().upcast(),
         };
         bar.set_visible(diff.is_none());
+        super::zoom::attach_scroll(app, &text_page);
 
         // Loading and errors: a small card in the middle ("Unable to load file").
         let status_title = gtk4::Label::new(Some("Unable to load file"));
@@ -1751,6 +1752,14 @@ pub(super) fn apply_diff_settings(app: &AppRc) {
             "inline" => d.set_layout(super::diff_view::Layout::Inline),
             _ => d.set_auto_layout(true),
         }
+    }
+}
+
+/// The zoom changed the text size: diffs line their sides up again.
+pub(super) fn text_size_changed(app: &AppRc) {
+    let panels: Vec<_> = app.file_panels.borrow().values().cloned().collect();
+    for d in panels.iter().flat_map(|p| p.docs.all()).filter_map(|d| d.diff_view()) {
+        d.refit();
     }
 }
 

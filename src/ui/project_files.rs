@@ -363,7 +363,7 @@ impl Panel {
         badge.set_visible(false);
         let sc_box = gtk4::Box::new(Orientation::Horizontal, 6);
         sc_box.set_halign(gtk4::Align::Center);
-        sc_box.append(&gtk4::Image::from_icon_name("vcs-branch-symbolic"));
+        sc_box.append(&gtk4::Image::from_icon_name(super::icons::resolve(super::icons::BRANCH)));
         sc_box.append(&gtk4::Label::new(Some("Source Control")));
         sc_box.append(&badge);
         switch_scm.set_child(Some(&sc_box));
@@ -1043,7 +1043,7 @@ impl Panel {
         );
         pop.set_child(Some(&items));
         pop.set_parent(&self.list);
-        super::motion::unparent_closed_popover(&pop);
+        pop.connect_closed(super::motion::unparent_closed_popover);
         pop.popup();
     }
 

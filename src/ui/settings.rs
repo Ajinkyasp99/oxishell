@@ -99,7 +99,7 @@ const NAV: &[(&str, &[NavItem])] = &[
         &[
             (PAGE_TERMINAL, "Terminal", "utilities-terminal-symbolic"),
             (PAGE_EDITOR, "Editor", "document-edit-symbolic"),
-            (PAGE_SCM, "Source Control", "vcs-branch-symbolic"),
+            (PAGE_SCM, "Source Control", super::icons::BRANCH),
             (PAGE_SHORTCUTS, "Shortcuts", "preferences-desktop-keyboard-shortcuts-symbolic"),
         ],
     ),
@@ -108,7 +108,7 @@ const NAV: &[(&str, &[NavItem])] = &[
         &[
             (PAGE_NOTIFICATIONS, "Notifications", "preferences-system-notifications-symbolic"),
             (PAGE_WORKFLOW, "Workflow", "system-run-symbolic"),
-            (PAGE_USAGE, "Stats & usage", "utilities-system-monitor-symbolic"),
+            (PAGE_USAGE, "Stats & usage", super::icons::ACTIVITY),
         ],
     ),
 ];
@@ -365,7 +365,7 @@ impl View {
         for (heading, items) in NAV {
             for (id, title, icon) in *items {
                 let content = gtk4::Box::new(Orientation::Horizontal, 9);
-                content.append(&gtk4::Image::from_icon_name(icon));
+                content.append(&gtk4::Image::from_icon_name(super::icons::resolve(icon)));
                 let label = gtk4::Label::builder().label(*title).xalign(0.0).hexpand(true).build();
                 content.append(&label);
                 if *id == PAGE_USAGE {
@@ -782,7 +782,8 @@ fn applier(app: &AppRc) -> Ap {
 
 // ---- row helpers -------------------------------------------------------------
 
-fn page(name: &str, title: &str, icon: &str) -> adw::PreferencesPage {
+fn page(name: &str, title: &str, icon: &'static str) -> adw::PreferencesPage {
+    let icon = super::icons::resolve(icon);
     adw::PreferencesPage::builder().name(name).title(title).icon_name(icon).build()
 }
 
@@ -1095,7 +1096,7 @@ fn terminal_page(app: &AppRc, cfg: &Config, ap: &Ap) -> adw::PreferencesPage {
 }
 
 fn scm_page(cfg: &Config, ap: &Ap) -> adw::PreferencesPage {
-    let p = page(PAGE_SCM, "Source Control", "vcs-branch-symbolic");
+    let p = page(PAGE_SCM, "Source Control", super::icons::BRANCH);
     p.set_description("The Source Control panel and diff tabs.");
     let commit = group(&p, "Commit", "");
     combo(
@@ -1680,7 +1681,7 @@ fn workflow_page(cfg: &Config, ap: &Ap) -> adw::PreferencesPage {
 }
 
 fn usage_page(app: &AppRc, cfg: &Config, ap: &Ap) -> adw::PreferencesPage {
-    let p = page(PAGE_USAGE, "Stats & usage", "utilities-system-monitor-symbolic");
+    let p = page(PAGE_USAGE, "Stats & usage", super::icons::ACTIVITY);
     p.set_description(
         "Agent activity in oxishell, plus the Claude Code and Codex limits they last reported. Counted and kept \
          on this computer (30 days); nothing is sent anywhere.",

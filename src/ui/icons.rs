@@ -18,6 +18,13 @@ const COMPOSE_FALLBACK: &str = "system-run-symbolic";
 const FILTER: &str = "oxishell-filter-symbolic";
 const FILTER_FALLBACK: &str = "view-sort-descending-symbolic";
 
+/// Git branch, for Source Control.
+pub const BRANCH: &str = "oxishell-branch-symbolic";
+const BRANCH_FALLBACK: &str = "emblem-shared-symbolic";
+/// Bar chart, for Stats & usage.
+pub const ACTIVITY: &str = "oxishell-activity-symbolic";
+const ACTIVITY_FALLBACK: &str = "x-office-spreadsheet-symbolic";
+
 /// Sidebar logos of AI agents (one colour, recoloured by CSS).
 const AGENT_ICONS: [(&str, &str, &[u8]); 6] = [
     (
@@ -88,10 +95,12 @@ fn install(display: &gdk::Display) -> Result<(), String> {
     let theme_dir = dir.join("hicolor");
     let icon_dir = theme_dir.join("scalable/actions");
     crate::paths::ensure_private_dir(&icon_dir).map_err(|e| e.to_string())?;
-    let icons: [(&str, &[u8]); 3] = [
+    let icons: [(&str, &[u8]); 5] = [
         (PANE_MOVE, include_bytes!("../../data/icons/oxishell-pane-move-symbolic.svg")),
         (COMPOSE, include_bytes!("../../data/icons/oxishell-compose-symbolic.svg")),
         (FILTER, include_bytes!("../../data/icons/oxishell-filter-symbolic.svg")),
+        (BRANCH, include_bytes!("../../data/icons/oxishell-branch-symbolic.svg")),
+        (ACTIVITY, include_bytes!("../../data/icons/oxishell-activity-symbolic.svg")),
     ];
     let agent_icons = AGENT_ICONS.iter().map(|(_, name, bytes)| (*name, *bytes));
     for (name, bytes) in icons.into_iter().chain(agent_icons) {
@@ -141,6 +150,17 @@ pub fn filter() -> &'static str {
         FILTER
     } else {
         FILTER_FALLBACK
+    }
+}
+
+/// `name`, or a theme icon in place of [`BRANCH`] and [`ACTIVITY`] when the
+/// bundled icons could not be installed.
+pub fn resolve(name: &'static str) -> &'static str {
+    match name {
+        _ if REGISTERED.get().copied().unwrap_or(false) => name,
+        BRANCH => BRANCH_FALLBACK,
+        ACTIVITY => ACTIVITY_FALLBACK,
+        _ => name,
     }
 }
 

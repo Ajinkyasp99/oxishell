@@ -103,6 +103,8 @@ pub struct App {
     pub desktop: Rc<desktop_notify::Desktop>,
     /// Generated CSS for the current theme (whole-window colours, gradients).
     pub theme_css: gtk4::CssProvider,
+    /// Text size of the editor and diff tabs (`zoom::text_css`).
+    zoom_css: gtk4::CssProvider,
     /// The "new version available" toast, once shown (see `updates`).
     pub update_notice: RefCell<Option<adw::Toast>>,
     /// Everything under the header: the app ("app") or Settings ("settings").
@@ -217,6 +219,13 @@ impl App {
         gtk4::style_context_add_provider_for_display(
             &gdk::Display::default().expect("display"),
             &theme_css,
+            gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
+        );
+        let zoom_css = gtk4::CssProvider::new();
+        zoom_css.load_from_string(&zoom::text_css(1.0));
+        gtk4::style_context_add_provider_for_display(
+            &gdk::Display::default().expect("display"),
+            &zoom_css,
             gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
         );
 
@@ -422,6 +431,7 @@ impl App {
             edge,
             desktop: desktop_notify::Desktop::new(gapp),
             theme_css,
+            zoom_css,
             update_notice: RefCell::new(None),
             body,
             settings_view: RefCell::new(None),
@@ -2602,15 +2612,19 @@ impl App {
             "notifications" => self.notif_button.popup(),
             "zoom-in" | "zoom-out" | "zoom-reset" if editor::zoom_shown(self, action) => {}
             "zoom-in" | "zoom-out" | "zoom-reset" => {
-                {
+                let scale = {
                     let mut i = self.inner.borrow_mut();
                     i.font_scale = match action {
                         "zoom-in" => (i.font_scale + 0.1).min(3.0),
                         "zoom-out" => (i.font_scale - 0.1).max(0.5),
                         _ => 1.0,
                     };
-                }
+                    i.font_scale
+                };
                 self.apply_terminal_style();
+                // Editor and diff tabs zoom along; the rest of the window keeps its size.
+                self.zoom_css.load_from_string(&zoom::text_css(scale));
+                editor::text_size_changed(self);
             }
             "settings" if settings::is_open(self) => settings::close(self),
             "settings" => settings::show(self, None),

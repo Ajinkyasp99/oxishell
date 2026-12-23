@@ -47,8 +47,8 @@ pub(super) struct TabBar {
     stack: gtk4::Stack,
     strip: TabStrip,
     scroll: gtk4::ScrolledWindow,
-    /// The tab last scrolled into view.
-    revealed: Cell<Option<Entry>>,
+    /// The tab last scrolled into view, and its widget.
+    revealed: Rc<RefCell<Option<(Entry, gtk4::Widget)>>>,
     /// Scroll position to start from once the new bar has a size (the old
     /// bar's, so a rebuild does not jump back to the first tab).
     start_scroll: Rc<Cell<Option<f64>>>,
@@ -96,9 +96,10 @@ impl TabBar {
         if self.stack.visible_child_name().as_deref() != Some(name.as_str()) && self.stack.child_by_name(&name).is_some() {
             self.stack.set_visible_child_name(&name);
         }
-        if self.revealed.get() != Some(tab) {
-            self.revealed.set(Some(tab));
-            self.reveal(tab);
+        if self.revealed.borrow().as_ref().map(|(e, _)| *e) != Some(tab) {
+            let Some(widget) = self.widget_of(tab).cloned() else { return };
+            self.revealed.replace(Some((tab, widget.clone().upcast())));
+            self.reveal(widget.upcast());
         }
     }
 
@@ -166,9 +167,8 @@ impl TabBar {
         }
     }
 
-    /// Scroll the bar so `tab` is fully in view, once the bar has a size.
-    fn reveal(&self, tab: Entry) {
-        let Some(widget) = self.widget_of(tab).cloned() else { return };
+    /// Scroll the bar so tab `widget` is fully in view, once the bar has a size.
+    fn reveal(&self, widget: gtk4::Widget) {
         let (strip, adj, start) = (self.strip.clone(), self.scroll.hadjustment(), self.start_scroll.clone());
         let place = move || {
             if adj.page_size() <= 0.0 || adj.upper() <= 0.0 {
@@ -177,20 +177,7 @@ impl TabBar {
             if let Some(v) = start.take() {
                 adj.set_value(v);
             }
-            let Some((_, x, w)) = strip
-                .layout()
-                .into_iter()
-                .find(|(c, _, _)| c == widget.upcast_ref::<gtk4::Widget>())
-            else {
-                return true;
-            };
-            let x = x + strip.target(widget.upcast_ref());
-            let (v, page) = (adj.value(), adj.page_size());
-            if x < v {
-                adj.set_value(x);
-            } else if x + w > v + page {
-                adj.set_value(x + w - page);
-            }
+            scroll_to(&strip, &adj, &widget);
             true
         };
         if !place() {
@@ -203,6 +190,20 @@ impl TabBar {
                 }
             });
         }
+    }
+}
+
+/// Scroll `adj` just enough to have tab `widget` of `strip` in view.
+fn scroll_to(strip: &TabStrip, adj: &gtk4::Adjustment, widget: &gtk4::Widget) {
+    let Some((_, x, w)) = strip.layout().into_iter().find(|(c, _, _)| c == widget) else {
+        return;
+    };
+    let x = x + strip.target(widget);
+    let (v, page) = (adj.value(), adj.page_size());
+    if x < v || w > page {
+        adj.set_value(x);
+    } else if x + w > v + page {
+        adj.set_value(x + w - page);
     }
 }
 
@@ -246,29 +247,31 @@ pub(super) fn build_bar(app: &AppRc, wid: WorkspaceId, tabs: &[TabId], docs: &[R
     let fill = gtk4::Box::new(Orientation::Horizontal, 0);
     fill.set_hexpand(true);
     fill.add_css_class("tab-fill");
-    let content = gtk4::Box::new(Orientation::Horizontal, 0);
-    content.append(&tabs_box);
     let new_btn = gtk4::Button::from_icon_name("list-add-symbolic");
     new_btn.add_css_class("flat");
     new_btn.add_css_class("tab-new");
     new_btn.set_tooltip_text(Some("New terminal or agent…"));
     new_btn.set_focus_on_click(false);
     new_btn.set_valign(gtk4::Align::Center);
-    content.append(&new_btn);
-    content.append(&fill);
+    // Only the tabs scroll: "+" follows the last one while they fit and stays
+    // at the end of the bar when they do not.
     let scroll = gtk4::ScrolledWindow::builder()
         .hscrollbar_policy(gtk4::PolicyType::External)
         .vscrollbar_policy(gtk4::PolicyType::Never)
         .propagate_natural_height(true)
-        .hexpand(true)
-        .child(&content)
+        .propagate_natural_width(true)
+        .child(&tabs_box)
         .build();
     // The bar scrolls itself to the shown tab (`TabBar::reveal`); the
-    // viewport's own scroll-to-focus would fight it (e.g. on the "+" button).
+    // viewport's own scroll-to-focus would fight it .
     if let Some(vp) = scroll.child().and_downcast::<gtk4::Viewport>() {
         vp.set_scroll_to_focus(false);
     }
-    bar.append(&scroll);
+    let revealed: Rc<RefCell<Option<(Entry, gtk4::Widget)>>> = Rc::default();
+    let scroller = attach_scrolling(&scroll, &tabs_box, &revealed);
+    bar.append(&scroller);
+    bar.append(&new_btn);
+    bar.append(&fill);
 
     let stack = gtk4::Stack::new();
     stack.set_hhomogeneous(false);
@@ -313,10 +316,75 @@ pub(super) fn build_bar(app: &AppRc, wid: WorkspaceId, tabs: &[TabId], docs: &[R
         stack,
         strip: tabs_box,
         scroll,
-        revealed: Cell::new(None),
+        revealed,
         start_scroll: Rc::new(Cell::new(None)),
     };
     (bar, bar_state)
+}
+
+/// Ways to scroll a bar whose tabs do not fit, besides a sideways swipe and
+/// Shift + wheel, which `scroll` handles itself: a plain wheel over the tabs,
+/// and a thin scrollbar over their bottom edge while the pointer is on the bar
+/// (style.css). Our own scrollbar rather than the window's, which would make
+/// the bar taller where the system always shows scrollbars. Same on Linux and
+/// macOS. Returns the widget to put in the bar.
+fn attach_scrolling(
+    scroll: &gtk4::ScrolledWindow,
+    strip: &TabStrip,
+    revealed: &Rc<RefCell<Option<(Entry, gtk4::Widget)>>>,
+) -> gtk4::Overlay {
+    let adj = scroll.hadjustment();
+    let wheel = gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::BOTH_AXES);
+    let a = adj.clone();
+    wheel.connect_scroll(move |c, dx, dy| {
+        if dy.abs() <= dx.abs() || a.upper() <= a.page_size() {
+            return glib::Propagation::Proceed;
+        }
+        // GTK's own distances: a wheel step grows with the view, a touchpad
+        // reports pixels.
+        let step = match c.unit() {
+            gdk::ScrollUnit::Wheel => a.page_size().powf(2.0 / 3.0),
+            _ => 1.0,
+        };
+        a.set_value(a.value() + dy * step);
+        glib::Propagation::Stop
+    });
+    scroll.add_controller(wheel);
+
+    let scrollbar = gtk4::Scrollbar::new(Orientation::Horizontal, Some(&adj));
+    scrollbar.add_css_class("tab-scrollbar");
+    scrollbar.set_valign(gtk4::Align::End);
+    scrollbar.set_visible(false);
+    let weak = scrollbar.downgrade();
+    adj.connect_changed(move |a| {
+        let (weak, crowded) = (weak.clone(), a.upper() > a.page_size() + 0.5);
+        // Emitted during layout: change the scrollbar after it.
+        glib::idle_add_local_once(move || {
+            if let Some(s) = weak.upgrade() {
+                s.set_visible(crowded);
+            }
+        });
+    });
+    // A narrower bar (window or side panel resized) must not cut off the shown
+    // tab. Also after the layout.
+    let (strip, revealed) = (strip.downgrade(), Rc::downgrade(revealed));
+    adj.connect_page_size_notify(move |a| {
+        let (a, strip, revealed) = (a.clone(), strip.clone(), revealed.clone());
+        glib::idle_add_local_once(move || {
+            let (Some(strip), Some(revealed)) = (strip.upgrade(), revealed.upgrade()) else {
+                return;
+            };
+            let shown = revealed.borrow().as_ref().map(|(_, w)| w.clone());
+            if let Some(w) = shown.filter(|_| a.page_size() > 0.0) {
+                scroll_to(&strip, &a, &w);
+            }
+        });
+    });
+
+    let scroller = gtk4::Overlay::new();
+    scroller.set_child(Some(scroll));
+    scroller.add_overlay(&scrollbar);
+    scroller
 }
 
 fn build_tab(app: &AppRc, tab: TabId) -> TabWidgets {
@@ -622,7 +690,9 @@ impl Drag {
     fn follow(&mut self, strip: &TabStrip, adj: &gtk4::Adjustment) {
         let offset = self.dx + (adj.value() - self.value0);
         let (_, x0, width) = self.slots[self.from];
-        strip.slide(&self.tab, offset, false);
+        // Drawn within the strip, whose ends clip it.
+        let end: f64 = self.slots.iter().map(|(_, _, w)| w).sum();
+        strip.slide(&self.tab, offset.clamp(-x0, (end - width - x0).max(-x0)), false);
         let to = drop_slot(&self.slots, self.from, x0 + offset + width / 2.0).clamp(self.lo, self.hi);
         if to != self.to {
             self.to = to;
@@ -695,10 +765,11 @@ fn attach_reorder(app: &AppRc, wid: WorkspaceId, bar: &gtk4::Box, strip: &TabStr
         gesture.connect_drag_begin(move |g, x, y| {
             *state.borrow_mut() = None;
             let Some(bar) = g.widget() else { return };
-            // Not from the close button (or any button).
+            // Not from the close button (or any button), nor the scrollbar.
+            let within = |w: &gtk4::Widget, t| w.type_().is_a(t) || w.ancestor(t).is_some();
             if bar
                 .pick(x, y, gtk4::PickFlags::DEFAULT)
-                .is_some_and(|w| w.is::<gtk4::Button>() || w.ancestor(gtk4::Button::static_type()).is_some())
+                .is_some_and(|w| within(&w, gtk4::Button::static_type()) || within(&w, gtk4::Scrollbar::static_type()))
             {
                 return;
             }

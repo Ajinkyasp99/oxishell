@@ -1,5 +1,5 @@
 //! Keyboard aliases and Ctrl-wheel (Cmd-wheel on macOS) input for the existing
-//! font zoom actions.
+//! font zoom actions, and the text size they give editor and diff tabs.
 
 use super::AppRc;
 use crate::config::Config;
@@ -42,6 +42,16 @@ pub(super) fn scroll_action(state: gdk::ModifierType, dy: f64) -> Option<&'stati
     Some(if dy < 0.0 { "zoom-in" } else { "zoom-out" })
 }
 
+/// CSS that zooms the text of editor and diff tabs by `scale`, as
+/// `font_scale` does in the terminals. `.file-diff` is 0.95em in style.css.
+pub(super) fn text_css(scale: f64) -> String {
+    format!(
+        ".editor-view {{ font-size: {scale:.2}em; }}\n.file-diff {{ font-size: {:.3}em; }}\n",
+        scale * 0.95
+    )
+}
+
+/// Ctrl + wheel (⌘ + wheel on macOS) over `widget` zooms.
 pub fn attach_scroll(app: &AppRc, widget: &impl IsA<gtk4::Widget>) {
     // DISCRETE normalizes trackpad deltas as well as mouse-wheel notches.
     let controller =
@@ -85,6 +95,17 @@ mod tests {
             add_key_aliases(&mut map, &config);
             assert!(!map.contains_key(&(gdk::Key::plus.into_glib(), ctrl)));
         }
+    }
+
+    #[test]
+    fn text_css_follows_the_zoom() {
+        assert_eq!(
+            text_css(1.0),
+            ".editor-view { font-size: 1.00em; }\n.file-diff { font-size: 0.950em; }\n"
+        );
+        // Ten steps of 0.1 do not add up to exactly 2.
+        let scale = (0..10).fold(1.0, |s, _| s + 0.1);
+        assert!(text_css(scale).starts_with(".editor-view { font-size: 2.00em; }"));
     }
 
     #[test]

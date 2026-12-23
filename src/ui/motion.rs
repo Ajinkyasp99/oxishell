@@ -120,12 +120,18 @@ fn apply_os(settings: &gtk4::Settings, reduce: bool) {
 
 /// Unparent a popover that was made for one use, once it has closed.
 ///
-/// Not at once nor on the next idle: the window keeps the popover as the
-/// widget under the pointer until the pointer's crossing event arrives, and a
-/// frame laid out in between (any animation running) would ask the detached
-/// popover for its surface and crash GTK 4.14 (`gdk_surface_request_motion`
-/// on NULL). If the parent is destroyed first, let go of it then, so the
-/// popover never points at a freed parent.
+/// On the next idle, so the chosen item's action still finds its window. Until
+/// then the window can take the closed popover for the widget under the pointer
+/// (GTK asks its hidden surface for a motion event after a relayout). Left like
+/// that, the popover swallows the next click, and unparenting it crashes GTK
+/// 4.14 at the next layout (`gdk_surface_request_motion` on NULL). Making it
+/// insensitive has the window look up the widget under the pointer again, but
+/// only below a sensitive parent, and the parent may be a button that the choice
+/// just disabled: so do it as a child of the window. All in one go, so there is
+/// no moment for the popover to be picked once more.
+///
+/// If the parent is destroyed first, let go of it then, so the popover never
+/// points at a freed parent.
 pub fn unparent_closed_popover(popover: &impl IsA<gtk4::Popover>) {
     let popover = popover.as_ref().clone();
     let Some(parent) = popover.parent() else { return };
@@ -136,17 +142,20 @@ pub fn unparent_closed_popover(popover: &impl IsA<gtk4::Popover>) {
         }
     });
     let parent = parent.downgrade();
-    glib::timeout_add_local_once(std::time::Duration::from_millis(UNPARENT_DELAY_MS), move || {
+    glib::idle_add_local_once(move || {
         let Some(parent) = parent.upgrade() else { return };
         parent.disconnect(on_destroy);
         if popover.parent().as_ref() == Some(&parent) {
+            let root = popover.root();
             popover.unparent();
+            if let Some(root) = root {
+                popover.set_parent(&root);
+                popover.set_sensitive(false);
+                popover.unparent();
+            }
         }
     });
 }
-
-/// How long a closed popover stays parented: well past the crossing event.
-const UNPARENT_DELAY_MS: u64 = 1000;
 
 /// Two toggle buttons over a track whose thumb slides to the active one
 /// (0 = first button, 1 = second) instead of jumping. The buttons should be

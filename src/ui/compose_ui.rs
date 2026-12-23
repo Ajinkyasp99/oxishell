@@ -49,9 +49,8 @@ pub struct PaneCompose {
     /// A command the launcher typed without pressing Enter (`run_immediately`
     /// off): the stack starts when the user presses Enter in this pane.
     pub pending: Option<(PathBuf, Action, Vec<String>)>,
-    /// The last picker. A closed picker stays attached to the button until the
-    /// next one opens: removing a popover right after it closes, while the
-    /// pointer is still over it, crashes GTK (`gdk_surface_request_motion`).
+    /// The last picker. It leaves the button once it closes; opening another
+    /// while it is still open removes it.
     picker: RefCell<Option<gtk4::Popover>>,
     /// The stack bar and logs bar, built the first time a stack or `logs`
     /// shows in this pane; most panes never need them.
@@ -1380,9 +1379,9 @@ pub fn open_picker(app: &AppRc, id: PaneId) {
         // Typing goes back to the pane's terminal however the picker closes.
         let w = app.weak();
         pop.connect_closed(move |p| {
-            let (p, w) = (p.clone(), w.clone());
+            super::motion::unparent_closed_popover(p);
+            let w = w.clone();
             glib::idle_add_local_once(move || {
-                let _ = p; // removed when the next picker opens, see `PaneCompose::picker`
                 let Some(a) = w.upgrade() else { return };
                 let term = a.inner.borrow().panes.get(&id).map(|p| p.term.clone());
                 if let Some(t) = term {
