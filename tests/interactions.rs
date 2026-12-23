@@ -122,6 +122,44 @@ impl Drop for Harness {
     }
 }
 
+/// Drag `row` onto `target` with the real pointer and drop it there.
+///
+/// GTK ignores motion in the first 100 ms after a press and accepts a drop only
+/// on a motion after the one that entered the target, so fixed waits fail on a
+/// slow machine. Like a hand, keep moving a little until each step has happened.
+/// `before_drop` runs while the row is held over the target.
+#[track_caller]
+fn drag_row(h: &Harness, row: &gtk4::ListBoxRow, target: &gtk4::ListBoxRow, before_drop: impl Fn()) {
+    let source = row
+        .observe_controllers()
+        .iter::<glib::Object>()
+        .find_map(|c| c.unwrap().downcast::<gtk4::DragSource>().ok())
+        .expect("the row can be dragged");
+    let move_until = |done: &dyn Fn() -> bool| {
+        let until = Instant::now() + Duration::from_secs(5);
+        let mut dx = 2;
+        while !done() && Instant::now() < until {
+            xdo(&["mousemove_relative", "--", &dx.to_string(), "0"]);
+            dx = -dx;
+            pump(40);
+        }
+        done()
+    };
+    h.point(row);
+    xdo(&["mousedown", "1"]);
+    pump(30);
+    xdo(&["mousemove_relative", "--", "12", "0"]);
+    assert!(move_until(&|| source.drag().is_some()), "the drag never started");
+    h.point(target);
+    let accepted = || source.drag().is_some_and(|d| d.selected_action() == gtk4::gdk::DragAction::MOVE);
+    assert!(move_until(&accepted), "the target row never accepted the drag");
+    before_drop();
+    pump(50);
+    xdo(&["mouseup", "1"]);
+    assert!(wait_until(&|| source.drag().is_none(), 5), "the drag never ended");
+    pump(100);
+}
+
 #[test]
 fn workspace_switches_on_each_single_click_during_refresh() {
     if !have_input() {
@@ -158,20 +196,8 @@ fn workspace_switches_on_each_single_click_during_refresh() {
         let (third, _) = h.app.new_workspace(Some("Third"), Some(here)).unwrap();
         pump(300);
         let row = h.app.sidebar_list.row_at_index(2).unwrap();
-        h.point(&row);
-        xdo(&["mousedown", "1"]);
-        pump(100);
-        // Cross GTK's drag threshold before entering the destination row.
-        xdo(&["mousemove_relative", "--", "12", "0"]);
-        pump(100);
         let target = h.app.sidebar_list.row_at_index(0).unwrap();
-        h.point(&target);
-        xdo(&["mousemove_relative", "--", "2", "0"]);
-        pump(200);
-        h.app.refresh();
-        pump(50);
-        xdo(&["mouseup", "1"]);
-        pump(200);
+        drag_row(&h, &row, &target, || h.app.refresh());
         let order = || h.app.inner.borrow().state.workspaces.iter().map(|w| w.id).collect::<Vec<_>>();
         assert_eq!(
             order(),
@@ -233,15 +259,10 @@ fn quick_clicks_across_rows_are_not_a_double_click_but_a_real_one_renames() {
         xdo(&["click", "--repeat", "2", "--delay", "60", "1"]);
         pump(200);
         let dialog = h.app.window.visible_dialog().expect("double click must open rename");
-        dialog.force_close();
-        // Wait out the closing animation: while a dialog is still visible,
-        // closing the window (Harness::drop) only closes the dialog and leaves
-        // this window and its terminals alive under the next test.
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while h.app.window.visible_dialog().is_some() {
-            assert!(Instant::now() < deadline, "rename dialog did not close");
-            pump(20);
-        }
+        // While a dialog is still visible, closing the window (Harness::drop)
+        // only closes the dialog and leaves this window and its terminals alive
+        // under the next test.
+        close_dialog(&h, &dialog);
         settings.set_gtk_double_click_time(saved);
     });
 }
@@ -1265,11 +1286,8 @@ fn project_header_edit_saves_the_name_and_icon_and_child_cards_can_rename() {
             .unwrap();
         icon.set_selected(database as u32 + 1);
         dialog.emit_by_name::<()>("response", &[&"save"]);
-        dialog.force_close();
-        assert!(wait_until(
-            &|| h.app.window.visible_dialog().is_none() && header("Product Catalog").is_some(),
-            3
-        ));
+        close_dialog(&h, &dialog);
+        assert!(wait_until(&|| header("Product Catalog").is_some(), 8));
 
         let project = header("Product Catalog").unwrap();
         let emblem = named_widget(&project, "ws-group-icon").downcast::<gtk4::Image>().unwrap();
@@ -1293,7 +1311,7 @@ fn project_header_edit_saves_the_name_and_icon_and_child_cards_can_rename() {
         assert_eq!(entry.text(), "Catalog API");
         entry.set_text("Public API");
         dialog.emit_by_name::<()>("response", &[&"ok"]);
-        dialog.force_close();
+        close_dialog(&h, &dialog);
         assert!(wait_until(&|| label_texts(&row).iter().any(|label| label == "Public API"), 3));
         assert_eq!(h.app.inner.borrow().panes[&pane].cwd.as_deref(), Some(sub.as_path()));
         assert!(header("Product Catalog").is_some());
@@ -1345,8 +1363,7 @@ fn closing_a_project_confirms_and_preserves_every_workspace_if_a_file_is_unsaved
             assert_eq!(dialog.heading().as_deref(), Some("Close project “service”?"));
             assert!(dialog.body().contains("all 2 workspaces"));
             dialog.emit_by_name::<()>("response", &[&response]);
-            dialog.force_close();
-            assert!(wait_until(&|| h.app.window.visible_dialog().is_none(), 3));
+            close_dialog(&h, &dialog);
         };
         let exists = |wid| h.app.inner.borrow().state.workspace(wid).is_some();
         respond("cancel");
@@ -1417,6 +1434,19 @@ fn pane_action_icons_are_symbolic() {
                 "{name} must follow the widget's foreground color; SVG icons require an SVG pixbuf loader (librsvg2-common on Ubuntu)"
             );
         }
+        // GTK draws a broken picture for a name no theme has, so every icon
+        // named in the source must exist.
+        let mut names = std::collections::BTreeSet::new();
+        for entry in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src/ui")).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|e| e == "rs") {
+                let source = std::fs::read_to_string(&path).unwrap();
+                names.extend(source.split('"').filter(|s| s.ends_with("-symbolic")).map(str::to_string));
+            }
+        }
+        assert!(names.len() > 40, "{names:?}");
+        let missing: Vec<_> = names.iter().filter(|n| !theme.has_icon(n)).collect();
+        assert!(missing.is_empty(), "icons no theme provides: {missing:?}");
     });
 }
 
@@ -1766,6 +1796,21 @@ fn wait_until(f: &dyn Fn() -> bool, secs: u64) -> bool {
     f()
 }
 
+/// Close `dialog` and wait until it is gone. libadwaita lists a dialog as
+/// visible as soon as it is presented but opens its sheet two frames later, and
+/// `force_close` before that does nothing, so ask again until it closes.
+#[track_caller]
+fn close_dialog(h: &Harness, dialog: &impl IsA<adw::Dialog>) {
+    let closed = wait_until(
+        &|| {
+            dialog.force_close();
+            h.app.window.visible_dialog().is_none()
+        },
+        8,
+    );
+    assert!(closed, "the dialog did not close");
+}
+
 #[test]
 fn project_editor_autosaves_and_preserves_external_edits() {
     if !have_input() {
@@ -1875,7 +1920,7 @@ fn project_editor_find_searches_the_preview_without_editing_it() {
         return;
     }
     gtk4::test_synced(|| {
-        let h = Harness::new("project-find");
+        let h = Harness::new("editor-find-preview");
         let repo = h.root.join("project");
         std::fs::create_dir(&repo).unwrap();
         let contents = "One two ONE\n";
@@ -1924,6 +1969,147 @@ fn project_editor_find_searches_the_preview_without_editing_it() {
         assert!(wait_until(&|| shown_editor(&page).is_none(), 2));
         xdo(&["key", "ctrl+shift+f"]);
         assert!(wait_until(&|| scrollback.is_search_mode(), 2));
+    });
+}
+
+/// Height of one line of text in `v`, spacing excluded.
+fn text_height(v: &gtk4::TextView) -> i32 {
+    v.create_pango_layout(Some("Ag")).pixel_size().1
+}
+
+#[test]
+fn zoom_scales_editor_and_diff_text_with_the_terminals_but_not_the_sidebars() {
+    if !have_input() {
+        return;
+    }
+    gtk4::test_synced(|| {
+        let h = Harness::new("zoom-text");
+        let long: String = (0..200).map(|i| format!("line {i}\n")).collect();
+        let repo = test_repo(
+            &h,
+            "zoomproj",
+            &[("small.txt", "a\nb\nc\nd\ne\n"), ("long.txt", &long)],
+            &[("small.txt", "a\nB\nc\nx\ny\nd\ne\n")],
+        );
+        let (_, pane) = h.app.new_workspace(Some("zoomproj"), Some(repo.clone())).unwrap();
+        let page = h.app.stack.visible_child().unwrap();
+        let term = h.app.inner.borrow().panes[&pane].term.clone();
+        let tree = named_widget(&page, "project-tree").downcast::<gtk4::ListView>().unwrap();
+        h.app.run_action("explore-project");
+        assert!(wait_until(&|| label_texts(&tree).iter().any(|l| l == "long.txt"), 3));
+        let tree_label = widgets(&tree)
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk4::Label>().ok())
+            .find(|l| l.label() == "long.txt")
+            .unwrap();
+        // Workspace list, explorer and tab names: never zoomed.
+        let fixed = || {
+            let line = |w: &gtk4::Widget| w.create_pango_layout(Some("Ag")).pixel_size().1;
+            (
+                line(&by_class(&h, "ws-name")[0]),
+                line(tree_label.upcast_ref()),
+                line(&by_class(&h, "tab-label")[0]),
+            )
+        };
+        let fixed_before = fixed();
+
+        // The keys zoom an editor and the terminals together.
+        click_widget(&h, &tree_label);
+        assert!(wait_until(&|| shown_editor(&page).is_some_and(|t| t.is_editable()), 3));
+        let view = shown_editor(&page).unwrap();
+        view.grab_focus();
+        pump(200);
+        let normal = text_height(&view);
+        let top_line = || {
+            let (_, y) = view.window_to_buffer_coords(gtk4::TextWindowType::Widget, 0, 0);
+            view.line_at_y(y).0.line()
+        };
+        view.scroll_to_iter(&mut view.buffer().iter_at_line(100).unwrap(), 0.0, true, 0.0, 0.0);
+        pump(400);
+        let top = top_line();
+        assert!((98..=101).contains(&top), "{top}");
+        for _ in 0..5 {
+            xdo(&["key", "ctrl+equal"]);
+        }
+        assert!(
+            wait_until(&|| text_height(&view) as f64 > normal as f64 * 1.35, 3),
+            "{normal} -> {}",
+            text_height(&view)
+        );
+        assert!((term.font_scale() - 1.5).abs() < 0.01, "terminals too: {}", term.font_scale());
+        pump(300);
+        assert!(
+            (top_line() - top).abs() <= 1,
+            "the same text stays in view: {top} -> {}",
+            top_line()
+        );
+        assert_eq!(fixed(), fixed_before, "sidebar, explorer and tabs keep their size");
+        screenshot(&h.app.window, "zoom-editor");
+
+        // Ctrl + wheel over the text; a plain wheel only scrolls.
+        let zoomed = text_height(&view);
+        let (x, y) = window_point(&h, view.parent().unwrap().upcast_ref());
+        xdo(&["mousemove", "--window", &h.window, &x.to_string(), &y.to_string()]);
+        pump(80);
+        xdo(&["click", "5"]);
+        pump(200);
+        assert_eq!(text_height(&view), zoomed);
+        xdo(&["keydown", "ctrl", "click", "--repeat", "2", "5", "keyup", "ctrl"]);
+        assert!(wait_until(&|| text_height(&view) < zoomed, 3), "Ctrl + wheel zooms out");
+        assert!((term.font_scale() - 1.3).abs() < 0.01, "{}", term.font_scale());
+
+        // A diff opened while zoomed is zoomed, and its sides line up.
+        // The explorer makes room for it.
+        click_widget(&h, &named_widget(&page, "project-close"));
+        assert!(wait_until(&|| !tree.is_mapped(), 3));
+        h.app.open_changes(&repo.join("small.txt"), false).unwrap();
+        let doc = shown_doc(&page);
+        let left = named_widget(&doc, "diff-left").downcast::<gtk4::TextView>().unwrap();
+        let right = named_widget(&doc, "diff-right").downcast::<gtk4::TextView>().unwrap();
+        click_widget(&h, &named_widget(&doc, "diff-layout-split"));
+        let position = named_widget(&doc, "diff-position").downcast::<gtk4::Label>().unwrap();
+        assert!(wait_until(&|| position.label() == "2 changes" && right.is_mapped(), 3));
+        // "d" is line 3 on the left, 5 on the right (bottoms: see the diff test).
+        let level = || {
+            let y = |v: &gtk4::TextView, line: i32| {
+                let (top, height) = v.line_yrange(&v.buffer().iter_at_line(line).unwrap());
+                top + height
+            };
+            y(&left, 3) == y(&right, 5) && y(&left, 4) == y(&right, 6)
+        };
+        assert!(wait_until(&level, 3), "level when opened zoomed");
+        let at_130 = text_height(&right);
+        assert!(at_130 > normal);
+        right.grab_focus();
+        for _ in 0..4 {
+            xdo(&["key", "ctrl+equal"]);
+        }
+        assert!(wait_until(&|| text_height(&right) > at_130 && level(), 3), "level after zooming");
+        assert_eq!(text_height(&left), text_height(&right));
+        pump(300);
+        screenshot(&h.app.window, "zoom-diff");
+        click_widget(&h, &named_widget(&doc, "diff-layout-inline"));
+        let inline = named_widget(&doc, "diff-inline").downcast::<gtk4::TextView>().unwrap();
+        assert!(wait_until(&|| inline.is_mapped(), 3));
+        assert_eq!(text_height(&inline), text_height(&right));
+        pump(400);
+        screenshot(&h.app.window, "zoom-diff-inline");
+        click_widget(&h, &named_widget(&doc, "diff-layout-split"));
+
+        // Reset from a terminal while the diff is hidden.
+        h.app.focus_pane(pane);
+        assert!(wait_until(&|| !right.is_mapped() && term.has_focus(), 3));
+        xdo(&["key", "ctrl+0"]);
+        assert!(wait_until(&|| term.font_scale() == 1.0, 3));
+        pump(200);
+        h.app.open_changes(&repo.join("small.txt"), false).unwrap();
+        assert!(wait_until(&|| right.is_mapped(), 3), "the same diff tab");
+        assert!(
+            wait_until(&|| text_height(&right) == normal && level(), 3),
+            "level after a hidden reset"
+        );
+        assert_eq!(text_height(&view), normal);
+        assert_eq!(fixed(), fixed_before);
     });
 }
 
@@ -2660,6 +2846,35 @@ fn right_click_row(h: &Harness, index: i32) {
     pump(400);
 }
 
+/// A closed context menu used to stay attached for a second, and could swallow
+/// the click that came next.
+#[test]
+fn a_closed_context_menu_does_not_swallow_the_next_click() {
+    if !have_input() {
+        return;
+    }
+    gtk4::test_synced(|| {
+        let h = Harness::new("menu-click");
+        let (ws, _) = h.app.new_workspace(Some("prod"), None).unwrap();
+        pump(300);
+        let menus = || {
+            widgets(h.app.sidebar_list.upcast_ref::<gtk4::Widget>())
+                .into_iter()
+                .filter(|w| w.is::<gtk4::PopoverMenu>())
+                .collect::<Vec<_>>()
+        };
+        for (n, colour) in ["Red", "Green", "Blue", "Red", "Green"].into_iter().enumerate() {
+            right_click_row(&h, 1);
+            assert!(menus().iter().any(|m| m.is_mapped()), "right-click {n} did not open the menu");
+            choose_menu_item(&h, "Colour");
+            choose_menu_item(&h, colour);
+            let set = h.app.inner.borrow().state.workspace(ws).unwrap().color.clone();
+            assert_eq!(set.as_deref(), Some(colour.to_lowercase().as_str()));
+            assert!(menus().is_empty(), "the closed menu is still attached");
+        }
+    });
+}
+
 #[test]
 fn deep_w4_colour_and_icon_from_the_real_menu_survive_reordering() {
     if !have_input() {
@@ -2687,25 +2902,9 @@ fn deep_w4_colour_and_icon_from_the_real_menu_survive_reordering() {
         screenshot(&h.app.window, "w4-3-red-server-row");
 
         // Old behaviour: dragging a row reorders workspaces; the look moves with it.
-        let center = |w: &gtk4::Widget| {
-            let p = w
-                .compute_point(&h.app.window, &gtk4::graphene::Point::new(20.0, w.height() as f32 / 2.0))
-                .unwrap();
-            (p.x() as i32, p.y() as i32)
-        };
-        let from = center(&row);
-        let to = center(&h.app.sidebar_list.row_at_index(0).unwrap().upcast());
-        xdo(&["mousemove", "--window", &h.window, &from.0.to_string(), &from.1.to_string()]);
-        pump(60);
-        xdo(&["mousedown", "1"]);
-        let steps = 12;
-        for _ in 0..steps {
-            xdo(&["mousemove_relative", "--", "0", &((to.1 - from.1) / steps).to_string()]);
-            pump(25);
-        }
-        pump(150);
-        xdo(&["mouseup", "1"]);
-        pump(500);
+        let row = h.app.sidebar_list.row_at_index(1).unwrap();
+        let top = h.app.sidebar_list.row_at_index(0).unwrap();
+        drag_row(&h, &row, &top, || {});
         let first = h.app.inner.borrow().state.workspaces[0].clone();
         assert_eq!(first.name, "prod", "dragged to the top");
         assert_eq!((first.color.as_deref(), first.icon.as_deref()), (Some("red"), Some("server")));
@@ -3319,6 +3518,201 @@ fn command_block_headers_stay_put_when_output_passes_the_scrollback_limit() {
         assert!(headers.is_empty(), "rows past the scrollback limit are gone: {headers:?}");
         xdo(&["key", "ctrl+c"]);
         pump(800);
+    });
+}
+
+/// Every block header on screen is on an empty row right above a prompt, and
+/// there are `commands` of them.
+#[track_caller]
+fn check_block_headers(term: &vte4::Terminal, headers: &[(f64, String)], pad: f64, commands: usize, what: &str) {
+    let text = term.text_format(vte4::Format::Text).unwrap().to_string();
+    let cols = term.column_count() as usize;
+    // The text joins wrapped rows; split them again.
+    let mut lines: Vec<String> = Vec::new();
+    for line in text.split('\n') {
+        let chars: Vec<char> = line.chars().collect();
+        lines.extend(chars.chunks(cols).map(String::from_iter));
+        if chars.is_empty() {
+            lines.push(String::new());
+        }
+    }
+    let ch = term.char_height() as f64;
+    let rows: Vec<usize> = headers
+        .iter()
+        .filter(|(y, _)| *y >= 0.0 && *y < term.height() as f64 - ch)
+        .map(|(y, _)| ((y - pad) / ch).round() as usize)
+        .collect();
+    for r in &rows {
+        assert!(
+            lines[*r].trim().is_empty() && lines[r + 1].starts_with('❯'),
+            "{what}: header on row {r} covers text; headers {rows:?}\n{text}"
+        );
+    }
+    assert_eq!(rows.len(), commands, "{what}: headers {rows:?}\n{text}");
+}
+
+/// A new width (window resize, split, zoom) wraps long lines to another number
+/// of rows: headers must move with their commands.
+#[test]
+fn command_block_headers_follow_their_commands_when_the_width_changes() {
+    if !have_input() {
+        return;
+    }
+    gtk4::test_synced(|| {
+        let h = Harness::new("blocks-resize");
+        let pane = h.app.focused_pane().unwrap();
+        let (term, blocks) = {
+            let i = h.app.inner.borrow();
+            (i.panes[&pane].term.clone(), i.panes[&pane].blocks.clone())
+        };
+        let pad = f64::from(h.app.inner.borrow().config.terminal.padding);
+        let check = |commands: usize, what: &str| check_block_headers(&term, &blocks.visible_headers(), pad, commands, what);
+        let run = |cmd: &str| {
+            xdo(&["type", "--delay", "15", cmd]);
+            xdo(&["key", "Return"]);
+            pump(1000);
+        };
+        let zoom = |scale: f64| {
+            let before = term.column_count();
+            term.set_font_scale(scale);
+            pump(800);
+            assert_ne!(term.column_count(), before);
+        };
+        pump(2500);
+        h.point(&term);
+        xdo(&["click", "1"]);
+        pump(200);
+        run("echo same");
+        run("printf 'x%.0s' {1..150}; echo");
+        run("echo same");
+        check(3, "before");
+        zoom(1.3);
+        check(3, "narrower");
+        zoom(0.7);
+        check(3, "wider");
+        // While a program runs, and with rows in the scrollback.
+        run("seq 1 60; printf 'y%.0s' {1..150}; echo; sleep 4");
+        zoom(1.0);
+        term.vadjustment().unwrap().set_value(0.0);
+        pump(200);
+        check(4, "scrolled up while a program runs");
+        pump(4000);
+        run("echo last");
+        zoom(1.2);
+        check(1, "after the program ended");
+        // A resize while a full-screen program is open is made up for after it.
+        xdo(&["type", "--delay", "15", "printf '\\033[?1049h'; sleep 3; printf '\\033[?1049l'"]);
+        pump(300);
+        xdo(&["key", "Return"]);
+        pump(1000);
+        zoom(0.8);
+        pump(3500);
+        assert!(!blocks.visible_headers().is_empty(), "headers are back");
+        run("echo end");
+        let n = blocks.visible_headers().iter().filter(|(y, _)| *y >= 0.0).count();
+        check(n, "after a full-screen program");
+        assert_eq!(n, 3);
+    });
+}
+
+/// Text copied with its line break and pasted at the prompt: the shell only
+/// inserts it, the command runs on Enter. The line break used to start a block
+/// of its own, and Enter a second one whose header covered the command.
+#[test]
+fn pasted_and_multi_line_commands_get_one_header_on_the_empty_row_above() {
+    if !have_input() {
+        return;
+    }
+    gtk4::test_synced(|| {
+        let h = Harness::new("blocks-paste");
+        let pane = h.app.focused_pane().unwrap();
+        let (term, blocks) = {
+            let i = h.app.inner.borrow();
+            (i.panes[&pane].term.clone(), i.panes[&pane].blocks.clone())
+        };
+        let pad = f64::from(h.app.inner.borrow().config.terminal.padding);
+        pump(2500);
+        h.point(&term);
+        xdo(&["click", "1"]);
+        pump(200);
+        let check = |commands: usize, what: &str| check_block_headers(&term, &blocks.visible_headers(), pad, commands, what);
+        let enter = || {
+            xdo(&["key", "Return"]);
+            pump(1200);
+        };
+
+        term.paste_text("echo one\n");
+        pump(400);
+        check(0, "pasted, not run yet");
+        enter();
+        check(1, "paste ending in a line break");
+
+        // Copied from the terminal, prompts included: looks like two prompts.
+        term.paste_text("echo two\n\n❯ echo three\nE: some output\n");
+        pump(400);
+        enter();
+        check(2, "several pasted lines");
+
+        // An unfinished command continues on the shell's `> ` lines.
+        for line in ["for i in 1 2; do", "echo loop", "done"] {
+            xdo(&["type", "--delay", "15", line]);
+            enter();
+        }
+        check(3, "continued command");
+
+        // A line break typed into the command, with the cursor moved back up.
+        xdo(&["type", "--delay", "15", "echo four"]);
+        xdo(&["key", "ctrl+v", "ctrl+j"]);
+        xdo(&["type", "--delay", "15", "echo five"]);
+        xdo(&["key", "ctrl+a"]);
+        pump(200);
+        enter();
+        check(4, "typed line break");
+
+        // The next plain command is unaffected.
+        xdo(&["type", "--delay", "15", "echo six"]);
+        enter();
+        check(5, "plain command");
+        screenshot(&h.app.window, "blocks-paste");
+    });
+}
+
+/// A failed command's prompt and output pasted back by mistake, then commands
+/// pasted with their line break, one of them full-screen (such as `watch`).
+#[test]
+fn pasting_output_and_full_screen_commands_keeps_headers_off_the_text() {
+    if !have_input() {
+        return;
+    }
+    gtk4::test_synced(|| {
+        let h = Harness::new("blocks-paste-output");
+        let pane = h.app.focused_pane().unwrap();
+        let (term, blocks) = {
+            let i = h.app.inner.borrow();
+            (i.panes[&pane].term.clone(), i.panes[&pane].blocks.clone())
+        };
+        let pad = f64::from(h.app.inner.borrow().config.terminal.padding);
+        pump(2500);
+        h.point(&term);
+        xdo(&["click", "1"]);
+        pump(200);
+        let paste = |text: &str, wait: u64, commands: usize| {
+            term.paste_text(text);
+            pump(400);
+            xdo(&["key", "Return"]);
+            pump(wait);
+            check_block_headers(&term, &blocks.visible_headers(), pad, commands, text);
+        };
+        paste(
+            "❯ upgrade -y\nE: Could not get lock /var/lib/lock. It is held by process 650042 (unattended-upgr)\n\
+             N: Be aware that removing the lock file is not a solution.\n\
+             E: Unable to acquire the lock (/var/lib/lock), is another process using it?\n",
+            1200,
+            1,
+        );
+        paste("printf '\\033[?1049h'; sleep 1; printf '\\033[?1049l'\n", 2500, 2);
+        paste("echo done -o Lock::Timeout=-1\n", 1200, 3);
+        screenshot(&h.app.window, "blocks-paste-output");
     });
 }
 
@@ -4330,9 +4724,19 @@ fn window_point(h: &Harness, w: &gtk4::Widget) -> (i32, i32) {
 
 /// Click the middle of `w` with the real pointer.
 fn click_widget(h: &Harness, w: &impl IsA<gtk4::Widget>) {
-    let (x, y) = window_point(h, w.as_ref());
-    xdo(&["mousemove", "--window", &h.window, &x.to_string(), &y.to_string()]);
-    pump(80);
+    // A layout still pending when the point is taken moves the widget from under
+    // the pointer (a new chip row pushes a bar's buttons up): follow it until it
+    // stays put.
+    let mut at = window_point(h, w.as_ref());
+    for _ in 0..20 {
+        xdo(&["mousemove", "--window", &h.window, &at.0.to_string(), &at.1.to_string()]);
+        pump(80);
+        let now = window_point(h, w.as_ref());
+        if now == at {
+            break;
+        }
+        at = now;
+    }
     xdo(&["click", "1"]);
     pump(150);
 }
@@ -4676,10 +5080,10 @@ fn ui_launcher_clicking_the_button_opens_the_picker_and_esc_gives_typing_back_to
             xdo(&["mousemove_relative", "--", "40", "40"]);
             pump(100);
             click_widget(&h, &button);
-            assert!(open_picker(&button).is_some(), "reopens");
+            assert!(wait_until(&|| open_picker(&button).is_some(), 2), "reopens");
             press(&h, "Escape");
             press(&h, "ctrl+shift+l");
-            assert!(open_picker(&button).is_some(), "reopens from the shortcut");
+            assert!(wait_until(&|| open_picker(&button).is_some(), 2), "reopens from the shortcut");
             press(&h, "Escape");
         }
         type_keys(&h, "echo still-typing");
@@ -4687,6 +5091,44 @@ fn ui_launcher_clicking_the_button_opens_the_picker_and_esc_gives_typing_back_to
         wait_for(5_000, || {
             term.text_format(vte4::Format::Text).unwrap().matches("still-typing").count() >= 2
         });
+    });
+}
+
+/// Choosing a file starts a stack, which disables the picker's button while the
+/// pointer is still over the closing picker. The window must let go of the
+/// picker then too: a layout with a removed popover under the pointer crashes.
+#[test]
+fn closing_the_picker_of_a_disabled_button_under_the_pointer_is_safe() {
+    if !have_input() {
+        return;
+    }
+    gtk4::test_synced(|| {
+        let h = Harness::new("picker-disabled");
+        fake_docker(&h);
+        let (_, button) = ui_launcher_setup(&h, UI_FILES);
+        for _ in 0..12 {
+            button.set_sensitive(true);
+            press(&h, "ctrl+shift+l");
+            assert!(wait_until(&|| open_picker(&button).is_some(), 3), "the picker opens");
+            let pop = open_picker(&button).unwrap();
+            // Its middle; the picker is its own X window, so aim from the button.
+            let p = button.compute_point(&h.app.window, &gtk4::graphene::Point::new(0.0, 0.0)).unwrap();
+            let (x, y) = (p.x() as i32 + button.width() / 2, p.y() as i32 + button.height() + 40);
+            xdo(&["mousemove", "--window", &h.window, &x.to_string(), &y.to_string()]);
+            pump(80);
+            assert!(
+                pop.state_flags().contains(gtk4::StateFlags::PRELIGHT),
+                "the pointer is over the picker"
+            );
+            button.set_sensitive(false);
+            pop.downcast_ref::<gtk4::Popover>().unwrap().popdown();
+            for _ in 0..15 {
+                h.app.window.child().unwrap().queue_resize();
+                button.queue_resize();
+                pump(8);
+            }
+            assert!(pop.parent().is_none(), "the closed picker is removed");
+        }
     });
 }
 
@@ -5457,6 +5899,93 @@ fn dragging_a_tab_reorders_it() {
     });
 }
 
+/// Left and right edge of `w` in window coordinates.
+fn span(h: &Harness, w: &gtk4::Widget) -> (f32, f32) {
+    let x = w.compute_point(&h.app.window, &gtk4::graphene::Point::zero()).unwrap().x();
+    (x, x + w.width() as f32)
+}
+
+#[test]
+fn crowded_tabs_scroll_and_never_run_under_the_new_tab_button() {
+    if !have_input() {
+        return;
+    }
+    gtk4::test_synced(|| {
+        let h = Harness::new("wstabcrowd");
+        let name = "application_kvah_billing_plan.md";
+        let repo = test_repo(&h, "crowd", &[(name, "a\n")], &[(name, "b\n")]);
+        let (wid, _) = h.app.new_workspace(Some("crowd"), Some(repo.clone())).unwrap();
+        pump(300);
+        let tab_bar = || by_class(&h, "tab-bar")[0].clone();
+        let scroller = || find_descendant::<gtk4::ScrolledWindow>(&tab_bar()).unwrap();
+        let scrollbar = || by_class(&h, "tab-scrollbar").first().cloned();
+        assert!(scrollbar().is_none(), "no scrollbar while the tabs fit");
+        for _ in 0..5 {
+            h.app.new_tab(Some(wid), None).unwrap();
+        }
+        h.app.open_changes(&repo.join(name), false).unwrap();
+        pump(500);
+        let tabs = by_class(&h, "tab");
+        let (first, last) = (tabs[0].clone(), tabs.last().unwrap().clone());
+        assert!(last.has_css_class("file-tab") && last.has_css_class("tab-active"));
+        let plus = by_class(&h, "tab-new")[0].clone();
+        let in_view = |w: &gtk4::Widget| {
+            let ((l, r), (vl, vr)) = (span(&h, w), span(&h, scroller().upcast_ref()));
+            l >= vl - 1.0 && r <= vr + 1.0
+        };
+        let state = || {
+            format!(
+                "last {:?}, plus {:?}, view {:?}",
+                span(&h, &last),
+                span(&h, &plus),
+                span(&h, scroller().upcast_ref())
+            )
+        };
+        screenshot(&h.app.window, "tabs-crowded");
+        assert!(
+            span(&h, &last).1 <= span(&h, &plus).0,
+            "the + button covers the last tab: {}",
+            state()
+        );
+        assert!(in_view(&last), "the shown tab is in view as a whole: {}", state());
+        assert!(!in_view(&first), "the tabs do not fit: {}", state());
+        let plus_at = span(&h, &plus);
+        assert!(plus_at.1 <= span(&h, &tab_bar()).1, "the + button stays in the bar: {}", state());
+
+        // A plain mouse wheel over the tabs scrolls them; the + stays put.
+        let wheel = |button: &str| {
+            let (x, y) = window_point(&h, scroller().upcast_ref());
+            xdo(&["mousemove", "--window", &h.window, &x.to_string(), &y.to_string()]);
+            pump(60);
+            xdo(&["click", "--repeat", "20", "--delay", "10", button]);
+            pump(300);
+        };
+        wheel("4");
+        assert!(in_view(&first), "wheel up reaches the first tab");
+        assert!(!in_view(&last));
+        assert_eq!(span(&h, &plus), plus_at);
+        screenshot(&h.app.window, "tabs-crowded-start");
+        wheel("5");
+        assert!(in_view(&last), "wheel down reaches the end of the last tab: {}", state());
+
+        // The scrollbar scrolls too, and pulling it does not drag a tab.
+        let bar = scrollbar().expect("a scrollbar while the tabs do not fit");
+        let order = ws_tabs(&h, wid).0;
+        // A few pixels high, so aim with the window's shadow counted in.
+        let (x, y) = window_point(&h, &bar);
+        drag_between(&h, (x, y), (x - bar.width() / 2 + 10, y));
+        screenshot(&h.app.window, "tabs-scrollbar");
+        assert!(in_view(&first), "the scrollbar scrolls the tabs");
+        assert_eq!(ws_tabs(&h, wid).0, order);
+
+        // A narrower bar (window or side panel resized) keeps the shown tab in view.
+        wheel("5");
+        h.app.window.set_default_size(900, 700);
+        assert!(wait_until(&|| in_view(&last) && span(&h, &plus).0 < plus_at.0, 3), "{}", state());
+        assert!(span(&h, &last).1 <= span(&h, &plus).0, "{}", state());
+    });
+}
+
 #[test]
 fn a_dragged_tab_lifts_and_esc_puts_it_back() {
     if !have_input() {
@@ -5529,6 +6058,173 @@ fn ctrl_tab_cycles_tabs_and_ctrl_shift_t_opens_one() {
         pump(300);
         assert_eq!(h.app.focused_pane(), Some(q), "Ctrl+Shift+Tab goes back");
         assert!(h.app.inner.borrow().panes[&q].term.has_focus());
+    });
+}
+
+#[test]
+fn lifecycle_rings_follow_activity_and_grok_uses_its_own_logo() {
+    if !have_input() {
+        return;
+    }
+    gtk4::test_synced(|| {
+        use oxishell::agents::{AgentState, HookEvent, HookInfo};
+        use std::os::unix::fs::PermissionsExt;
+
+        let h = Harness::new("agentquiet");
+        let pane = h.app.focused_pane().unwrap();
+        let terminal = h.app.inner.borrow().panes[&pane].term.clone();
+        let output = h.app.inner.borrow().panes[&pane].last_output.clone();
+        for agent in ["codex", "claude", "grok"] {
+            let fixture = h.root.join(agent);
+            std::fs::write(&fixture, "#!/bin/bash\nread -r line\n").unwrap();
+            std::fs::set_permissions(&fixture, std::fs::Permissions::from_mode(0o700)).unwrap();
+            terminal.feed_child(format!("{}\r", oxishell::agents::shell_quote(fixture.to_str().unwrap())).as_bytes());
+            wait_for(3000, || {
+                h.app.inner.borrow().panes[&pane]
+                    .foreground_job()
+                    .and_then(oxishell::meta::agent_at_pid)
+                    == Some(agent)
+            });
+            let send = |event: HookEvent| {
+                let tool = matches!(event, HookEvent::ToolStart | HookEvent::ToolResult);
+                let info = HookInfo {
+                    event: Some(event),
+                    // Grok's tool hooks do not say which turn they belong to.
+                    turn: (agent != "grok" || !tool).then(|| "turn".into()),
+                    step: (event == HookEvent::ToolStart).then(|| "Running cargo test".into()),
+                    ..Default::default()
+                };
+                h.app.agent_event(pane, agent, event.state(), info).unwrap();
+            };
+            send(HookEvent::Prompt);
+            pump(400); // Let VTE finish drawing the fixture command before simulating silence.
+            wait_for(2000, || by_class(&h, "agent-ring").len() == 4);
+            output.set(Instant::now() - Duration::from_secs(65));
+            wait_for(2500, || by_class(&h, "agent-ring").is_empty());
+            assert_eq!(h.app.inner.borrow().panes[&pane].agent_id(), Some(agent));
+            assert_eq!(h.app.inner.borrow().panes[&pane].agent_summary().as_deref(), Some("Quiet"));
+            assert!(by_class(&h, "strip-done").is_empty());
+            send(HookEvent::ToolStart);
+            wait_for(2000, || by_class(&h, "agent-ring").len() == 4);
+            output.set(Instant::now() - Duration::from_secs(90));
+            assert_eq!(h.app.inner.borrow().panes[&pane].agent_state(), Some(AgentState::Running));
+            if agent == "grok" {
+                let name = "oxishell-agent-grok-symbolic";
+                let theme = gtk4::IconTheme::for_display(&gtk4::prelude::WidgetExt::display(&h.app.window));
+                assert!(theme.has_icon(name));
+                assert!(theme
+                    .lookup_icon(name, &[], 16, 1, gtk4::TextDirection::Ltr, gtk4::IconLookupFlags::empty())
+                    .is_symbolic());
+                let mut images = Vec::new();
+                all_of_type::<gtk4::Image>(h.app.sidebar_list.upcast_ref(), &mut images);
+                assert!(images.iter().any(|image| image.icon_name().as_deref() == Some(name)));
+                wait_for(2000, || {
+                    by_class(&h, "ws-session-step")
+                        .iter()
+                        .any(|w| widget_text(w).contains("Running cargo test"))
+                });
+            }
+            output.set(Instant::now() - Duration::from_secs(301));
+            h.app.refresh();
+            assert!(by_class(&h, "agent-ring").is_empty());
+            send(HookEvent::ToolResult);
+            wait_for(2000, || by_class(&h, "agent-ring").len() == 4);
+            send(HookEvent::Complete);
+            wait_for(2000, || {
+                by_class(&h, "agent-ring").is_empty() && !by_class(&h, "strip-done").is_empty()
+            });
+            terminal.feed_child(b"\r");
+            wait_for(3000, || h.app.inner.borrow().panes[&pane].agent_id().is_none());
+        }
+    });
+}
+
+#[test]
+fn rings_stop_when_the_agent_title_stops_spinning() {
+    if !have_input() {
+        return;
+    }
+    gtk4::test_synced(|| {
+        use oxishell::agents::{AgentState, HookEvent, HookInfo};
+        use std::os::unix::fs::PermissionsExt;
+
+        let h = Harness::new("agenttitle");
+        let pane = h.app.focused_pane().unwrap();
+        let terminal = h.app.inner.borrow().panes[&pane].term.clone();
+        for (agent, busy, idle) in [
+            ("claude", "◐ Fix tests", "✳ Fix tests"),
+            ("codex", "⠙ Fix tests | api", "Fix tests | api"),
+            ("grok", "⠧ - Thinking - Fix tests - grok", "Fix tests - grok"),
+        ] {
+            // Shows each line it reads as the terminal title.
+            let fixture = h.root.join(agent);
+            std::fs::write(
+                &fixture,
+                "#!/bin/bash\nwhile read -r line && [[ $line != quit ]]; do printf '\\033]2;%s\\007' \"$line\"; done\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&fixture, std::fs::Permissions::from_mode(0o700)).unwrap();
+            terminal.feed_child(format!("{}\r", oxishell::agents::shell_quote(fixture.to_str().unwrap())).as_bytes());
+            wait_for(3000, || {
+                h.app.inner.borrow().panes[&pane]
+                    .foreground_job()
+                    .and_then(oxishell::meta::agent_at_pid)
+                    == Some(agent)
+            });
+            let title = |text: &str| {
+                terminal.feed_child(format!("{text}\r").as_bytes());
+                wait_for(2000, || terminal.window_title().as_deref() == Some(text));
+            };
+            let prompt = |turn: &str| {
+                let info = HookInfo {
+                    event: Some(HookEvent::Prompt),
+                    turn: Some(turn.into()),
+                    ..Default::default()
+                };
+                h.app.agent_event(pane, agent, AgentState::Running, info).unwrap();
+            };
+            let rings = || by_class(&h, "agent-ring").len();
+            // No spinner seen yet: the title says nothing about the turn.
+            prompt("turn-1");
+            wait_for(2000, || rings() == 4);
+            pump(3200);
+            assert_eq!(rings(), 4, "{agent}: a plain title must not end a turn");
+            title(busy);
+            pump(3200);
+            assert_eq!(rings(), 4, "{agent}: still working");
+            // Esc in Claude Code: no hook, only the title changes.
+            title(idle);
+            wait_for(4000, || rings() == 0);
+            assert!(by_class(&h, "strip-done").is_empty(), "{agent}: interrupted is not done");
+            assert!(!by_class(&h, "strip-ready").is_empty(), "{agent}");
+            assert_eq!(h.app.inner.borrow().panes[&pane].agent_id(), Some(agent));
+            assert_eq!(
+                h.app.inner.borrow().panes[&pane]
+                    .agent_title
+                    .as_deref()
+                    .map(|t| t.starts_with("Fix tests")),
+                Some(true)
+            );
+            // A reported interrupt, before the agent sets its title again.
+            let info = HookInfo {
+                event: Some(HookEvent::Interrupt),
+                ..Default::default()
+            };
+            h.app.agent_event(pane, agent, AgentState::Ended, info).unwrap();
+            assert_eq!(
+                h.app.inner.borrow().panes[&pane].agent_summary().as_deref(),
+                Some("Ready"),
+                "{agent}"
+            );
+            // The next prompt spins again, also when its title comes late.
+            prompt("turn-2");
+            wait_for(1000, || rings() == 4);
+            title(busy);
+            pump(2500);
+            assert_eq!(rings(), 4, "{agent}: the next turn spins");
+            terminal.feed_child(b"quit\r");
+            wait_for(3000, || h.app.inner.borrow().panes[&pane].agent_id().is_none());
+        }
     });
 }
 
@@ -5873,12 +6569,7 @@ fn double_clicking_a_tab_renames_it() {
         let entry = find_descendant::<gtk4::Entry>(dialog.upcast_ref()).expect("name entry");
         entry.set_text("api server");
         dialog.emit_by_name::<()>("response", &[&"ok"]);
-        dialog.force_close();
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while h.app.window.visible_dialog().is_some() {
-            assert!(Instant::now() < deadline, "rename dialog did not close");
-            pump(20);
-        }
+        close_dialog(&h, &dialog);
         pump(200);
         assert_eq!(tab_name(&h, t), "api server");
         let tip = tab_of(&h, t).tooltip_text().unwrap_or_default();
@@ -6433,6 +7124,44 @@ fn scm_row_button(page: &gtk4::Widget, group: &str, rel: &str, name: &str) -> Op
 }
 
 #[test]
+fn explorer_file_menu_stays_open_until_selection() {
+    if !have_input() {
+        return;
+    }
+    gtk4::test_synced(|| {
+        let h = Harness::new("explorer-menu");
+        let dir = h.root.join("home/menuproj");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+        h.app.new_workspace(Some("menuproj"), Some(dir.clone())).unwrap();
+        let page = h.app.stack.visible_child().unwrap();
+        h.app.run_action("explore-project");
+        let list = named_widget(&page, "project-tree");
+        let label = || {
+            widgets(&list)
+                .into_iter()
+                .filter_map(|w| w.downcast::<gtk4::Label>().ok())
+                .find(|l| l.text() == "a.txt" && l.is_mapped())
+        };
+        assert!(wait_until(&|| label().is_some(), 5), "the explorer lists the file");
+        pump(400); // Let the panel slide into place before aiming the pointer.
+        let (x, y) = window_point(&h, label().unwrap().upcast_ref());
+        xdo(&["mousemove", "--window", &h.window, &x.to_string(), &y.to_string()]);
+        pump(80);
+        xdo(&["click", "3"]);
+        let copy = || button_with(&list, "flat", "Copy Path").filter(|b| b.is_mapped());
+        assert!(wait_until(&|| copy().is_some(), 2), "file menu did not open");
+        // The menu's cleanup must wait for it to close, however long that takes.
+        pump(1300);
+        copy().expect("file menu closed before selection").emit_clicked();
+        assert!(
+            wait_until(&|| button_with(&list, "flat", "Copy Path").is_none(), 2),
+            "the closed menu is removed"
+        );
+    });
+}
+
+#[test]
 fn source_control_file_menu_stays_open_until_selection() {
     if !have_input() {
         return;
@@ -6452,7 +7181,7 @@ fn source_control_file_menu_stays_open_until_selection() {
         xdo(&["click", "3"]);
         let stage = || button_with(&row, "flat", "Stage Changes").filter(|b| b.is_mapped());
         assert!(wait_until(&|| stage().is_some(), 2), "file menu did not open");
-        // Leave the menu idle beyond the one-second popover cleanup delay.
+        // The menu's cleanup must wait for it to close, however long that takes.
         pump(1300);
         click_widget(&h, &stage().expect("file menu closed before selection"));
         assert!(wait_until(

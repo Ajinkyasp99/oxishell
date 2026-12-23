@@ -163,7 +163,7 @@ impl ScmPanel {
         }
 
         // Branch line.
-        let branch_icon = gtk4::Image::from_icon_name("vcs-branch-symbolic");
+        let branch_icon = gtk4::Image::from_icon_name(super::icons::resolve(super::icons::BRANCH));
         let branch = gtk4::Label::builder()
             .xalign(0.0)
             .ellipsize(gtk4::pango::EllipsizeMode::End)

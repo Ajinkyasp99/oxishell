@@ -20,6 +20,10 @@ use vte4::prelude::*;
 /// Silence after which an agent without a reliable interrupt hook shows as idle.
 const STALL: Duration = Duration::from_secs(15);
 
+/// How long the agent's title must be without its spinner before a turn that
+/// reported no end counts as over. Covers hooks that arrive after the title.
+const TITLE_IDLE: Duration = Duration::from_secs(2);
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum PendingAgentInput {
     GracePeriod(Instant),
@@ -110,8 +114,12 @@ pub struct Pane {
     /// Terminal title when the agent was first seen; it is the shell's own
     /// title and never counts as a summary.
     pub agent_seen_title: Option<String>,
+    /// Since when the agent's title is without the spinner it showed before.
+    /// `None` while it spins, and for agents that never showed one.
+    pub(super) title_idle_since: Option<Instant>,
+    title_spins: bool,
     pub last_bell: Cell<Option<Instant>>,
-    /// Time of the last terminal output or matching tool result, for the silence fallback.
+    /// Time of the last terminal output or accepted work event, for the silence fallback.
     pub last_output: Rc<Cell<Instant>>,
     /// Input sent before the shell finished spawning; flushed once it has.
     pub pending_input: Rc<std::cell::RefCell<Option<Vec<u8>>>>,
@@ -223,18 +231,22 @@ impl Pane {
 
     /// The live agent in this pane: hook-reported unless ended, else detected.
     pub fn agent_id(&self) -> Option<&str> {
-        self.agent_state()
-            .map(|_| self.agent.as_ref().unwrap().0.as_str())
+        self.agent
+            .as_ref()
+            .filter(|(_, state, _)| *state != AgentState::Ended)
+            .map(|(agent, _, _)| agent.as_str())
             .or(self.fg_agent)
     }
 
-    /// Hook-reported state while the session is live. Silence without a tool in
-    /// flight is the fallback for agents that can interrupt without a hook.
+    /// Display state. A quiet lifecycle session keeps its identity and live
+    /// turn, but has no confirmed state until activity resumes.
     pub fn agent_state(&self) -> Option<AgentState> {
         let state = self.agent.as_ref().map(|(_, s, _)| *s).filter(|s| *s != AgentState::Ended);
+        if let Some(status) = self.silence_status() {
+            return (status == TurnStatus::Done).then_some(AgentState::Idle);
+        }
         match state {
             Some(AgentState::Waiting) if self.pending_agent_input.is_some() => Some(AgentState::Running),
-            Some(AgentState::Running) if self.agent_stalled() => Some(AgentState::Idle),
             s => s,
         }
     }
@@ -243,10 +255,13 @@ impl Pane {
         if self.terminal_agent.is_none() && self.hook_group.is_none() {
             return None;
         }
+        if let Some(status) = self.silence_status() {
+            return Some(status);
+        }
         match self.agent_state() {
             Some(AgentState::Running) => Some(TurnStatus::Running),
             Some(AgentState::Waiting) => Some(TurnStatus::Waiting),
-            Some(AgentState::Idle) if self.turn_complete || self.agent_stalled() => Some(TurnStatus::Done),
+            Some(AgentState::Idle) if self.turn_complete => Some(TurnStatus::Done),
             Some(AgentState::Idle) => Some(TurnStatus::Ready),
             _ if self.turn_interrupted => Some(TurnStatus::Ready),
             _ => None,
@@ -265,17 +280,48 @@ impl Pane {
         self.turn_interrupted = false;
     }
 
-    /// No tool is in flight, and this agent has been quiet for [`STALL`].
     pub fn agent_stalled(&self) -> bool {
-        self.agent.as_ref().is_some_and(|(agent, state, _)| {
-            *state == AgentState::Running && (!matches!(agent.as_str(), "codex" | "grok") || self.terminal_agent.is_none())
-        }) && self.terminal_agent.as_ref().is_none_or(|origin| origin.running_tools.is_empty())
-            && self.last_output.get().elapsed() >= STALL
+        self.silence_status().is_some()
+    }
+
+    /// The turn is over although no hook said so: Claude Code reports nothing
+    /// when Esc interrupts it, but its title stops spinning at once.
+    pub(super) fn title_ended_turn(&self) -> bool {
+        self.terminal_agent.is_some()
+            && matches!(self.agent, Some((_, AgentState::Running, _)))
+            && self.title_idle_since.is_some_and(|since| since.elapsed() >= TITLE_IDLE)
+    }
+
+    /// A missing Stop or tool result must not animate forever. Allow more
+    /// silence for tools and automatic reviews. Never time out a human prompt.
+    fn silence_status(&self) -> Option<TurnStatus> {
+        if self.title_ended_turn() {
+            return Some(TurnStatus::Ready);
+        }
+        let (agent, state, _) = self.agent.as_ref()?;
+        let reviewing = self.pending_agent_input == Some(PendingAgentInput::AutoReview);
+        if *state != AgentState::Running && !reviewing {
+            return None;
+        }
+        let (limit, status) = match (&self.terminal_agent, agent.as_str()) {
+            (Some(origin), "codex" | "claude" | "grok") => {
+                let busy = reviewing || !origin.running_tools.is_empty();
+                (Duration::from_secs(if busy { 300 } else { 60 }), TurnStatus::Quiet)
+            }
+            _ => (STALL, TurnStatus::Done),
+        };
+        (self.last_output.get().elapsed() >= limit).then_some(status)
     }
 
     /// What the live agent is doing (title, else prompt, else state).
     pub fn agent_summary(&self) -> Option<String> {
         self.agent_id()?;
+        if self.agent_title.is_none() && self.agent_prompt.is_none() {
+            let interrupted = self.turn_interrupted.then_some(TurnStatus::Ready);
+            if let Some(status @ (TurnStatus::Quiet | TurnStatus::Ready)) = self.silence_status().or(interrupted) {
+                return Some(status.label().to_string());
+            }
+        }
         Some(crate::agent_info::summary(
             self.agent_title.as_deref(),
             self.agent_prompt.as_deref(),
@@ -292,6 +338,8 @@ impl Pane {
         self.agent_prompt = None;
         self.agent_model = None;
         self.agent_activity = None;
+        self.title_spins = false;
+        self.title_idle_since = None;
         self.agent_seen_title = self.term.window_title().map(|t| t.to_string());
     }
 
@@ -304,7 +352,7 @@ impl Pane {
 
     /// The terminal title changed: take it as the summary if the agent set it.
     pub fn title_changed(&mut self) {
-        let Some(agent) = self.agent_id() else { return };
+        let Some(agent) = self.agent_id().map(str::to_owned) else { return };
         // Only a program holding the terminal sets the agent's title; with the
         // shell in the foreground it is the shell's own (e.g. PROMPT_COMMAND
         // after the agent exited, before hooks or the meta worker notice).
@@ -313,10 +361,16 @@ impl Pane {
             return;
         }
         let title = self.term.window_title().map(|t| t.to_string()).unwrap_or_default();
+        if crate::agent_info::title_is_busy(&title) {
+            self.title_spins = true;
+            self.title_idle_since = None;
+        } else if self.title_spins {
+            self.title_idle_since.get_or_insert_with(Instant::now);
+        }
         if Some(&title) == self.agent_seen_title.as_ref() {
             return;
         }
-        self.agent_title = crate::agent_info::title_summary(&title, agent);
+        self.agent_title = crate::agent_info::title_summary(&title, &agent);
         self.agent_activity = Some(Instant::now());
     }
 
@@ -860,6 +914,8 @@ impl App {
                 turn_waiting: None,
                 turn_complete: false,
                 turn_interrupted: false,
+                title_idle_since: None,
+                title_spins: false,
                 agent_strip,
                 agent_session: None,
                 agent_title: None,

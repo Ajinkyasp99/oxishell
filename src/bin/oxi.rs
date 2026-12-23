@@ -427,7 +427,8 @@ fn main() -> ExitCode {
                 "message": message.filter(|_| !tool_start), "session": session,
                 "prompt": hook.prompt.map(|p| p.chars().take(2000).collect::<String>()),
                 "model": hook.model.map(|m| m.chars().take(64).collect::<String>()),
-                "step": hook.step, "hook_event": hook.event, "turn": hook.turn, "tool_use": hook.tool_use});
+                "step": hook.step, "hook_event": hook.event, "turn": hook.turn, "tool_use": hook.tool_use,
+                "background": hook.background});
             if tool_start {
                 // PreToolUse is synchronous. A busy app may miss a cosmetic
                 // update, but must never hold up the tool or answer its prompt.

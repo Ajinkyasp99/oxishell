@@ -1,5 +1,29 @@
 # Release notes
 
+## 1.4.0 — 2026-12-21
+
+- **Agent status.** If Codex, Claude Code, or Grok Build goes silent without reporting completion,
+  the spinner changes to a dot and the pane shows **Quiet** after one minute, or five minutes
+  during a tool run or automatic review. Activity restarts the spinner. Quiet does not trigger
+  a completion notification or dismiss a request for input.
+- **Spinners that never stopped.** The spinner now stops within seconds when Esc interrupts Claude
+  Code. A background Codex task, such as writing memories, no longer takes over the pane and hides
+  the end of your turn.
+- **Grok Build.** A dedicated icon follows your theme in the sidebar, tabs, and launcher.
+  With Grok hooks enabled, live tool steps now appear in the sidebar as well as the pane.
+  The sidebar and tab show the session title without Grok's activity text.
+- **Command blocks.** Pasting text that contains line breaks no longer draws block headers over your
+  commands. Headers also stay with their commands when the terminal width changes.
+- **Menus.** The first click after a menu or the Compose picker closes is no longer lost, and the
+  file explorer's right-click menu no longer closes by itself after a second.
+- **Crowded tab bar.** The **+** button no longer covers the last tab. When tabs do not fit, scroll
+  them with the mouse wheel, a touchpad swipe or the thin scrollbar that appears under the pointer;
+  **+** stays in view, and so does the shown tab when the bar gets narrower.
+- **Zoom in files and diffs.** The font zoom keys and Ctrl/⌘ + scroll wheel now resize the text of
+  editor and diff tabs along with the terminals.
+- **Missing icons.** Source Control and **Settings → Stats & usage** now show their icons with every
+  icon theme, on Linux and macOS.
+
 ## 1.3.0 — 2026-12-16
 
 - **Image previews.** Open images up to 64 MiB in a tab. Fit the image to the tab, view it at

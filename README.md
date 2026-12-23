@@ -41,7 +41,8 @@ which agent is active and, when supported by its hooks, whether it is running, w
   folder within the project (nothing at the project root; the full path outside a repository). **Search** above the list finds workspaces by name
   or agent title, and the filter button lists all workspaces, only those with agents, or those that need you.
   Open tabs with independent split layouts, and move focus by keyboard. Background tabs and workspaces keep running while you switch between them.
-  Drag a tab along the bar to reorder it (<kbd>Esc</kbd> puts it back). The tab bar's **+** opens a launcher:
+  Drag a tab along the bar to reorder it (<kbd>Esc</kbd> puts it back). When tabs do not fit, scroll the
+  bar with the mouse wheel, a touchpad swipe or its thin scrollbar. The tab bar's **+** opens a launcher:
   start a terminal, split right, open a folder in a new tab in the same workspace, or browse Compose files.
   This lets a workspace hold tabs for different microservice folders. Search for a tab or select an
   agent to choose its model, effort, and first
@@ -336,7 +337,9 @@ The CLI also supports splitting and focusing panes, reading recent output, and p
 
 **New tab** opens a terminal straight away on both platforms; the **+** button opens the launcher instead.
 **Open folder as workspace** has no Linux default because Ctrl+Shift+O is Split down.
-The font zoom keys (Ctrl+= / Ctrl+− / Ctrl+0, ⌘ on macOS) zoom an image instead while an image tab has the focus.
+The font zoom keys (Ctrl+= / Ctrl+− / Ctrl+0, ⌘ on macOS) and Ctrl/⌘ + scroll wheel resize the text of terminals,
+editor tabs and diff tabs together; the sidebar, explorer and tab names keep their size. While an image tab has the
+focus, the keys zoom the image instead.
 On macOS, Source Control uses ⇧⌘G (not VS Code's ⌃⇧G) so Ctrl keys stay with the shell. F7 only moves
 between changes while a diff tab is shown; otherwise it reaches the terminal program.
 

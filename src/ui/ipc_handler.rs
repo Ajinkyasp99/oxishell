@@ -93,7 +93,13 @@ fn pane_json(a: &AppRc, pane: u64) -> Value {
             "git": p.git,
             "ports": p.ports,
             "agent": p.agent.as_ref().map(|(a, s, m)| {
-                let state = if p.pending_agent_input.is_some() { AgentState::Running } else { *s };
+                let state = if p.pending_agent_input.is_some() {
+                    AgentState::Running
+                } else if p.title_ended_turn() {
+                    AgentState::Idle
+                } else {
+                    *s
+                };
                 json!({"agent": a, "state": state, "message": m})
             }),
             "detected_agent": p.fg_agent,
@@ -383,6 +389,7 @@ fn handle(a: &AppRc, method: &str, p: &Value) -> Result<Value, String> {
                 tool_use: param_str(p, "tool_use")?
                     .filter(|s| !s.is_empty() && s.len() <= 128)
                     .map(str::to_owned),
+                background: p["background"].as_bool().unwrap_or(false),
             };
             a.agent_event(pane, agent, state, info)?;
             Ok(json!({"pane": pane}))

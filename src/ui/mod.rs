@@ -103,6 +103,8 @@ pub struct App {
     pub desktop: Rc<desktop_notify::Desktop>,
     /// Generated CSS for the current theme (whole-window colours, gradients).
     pub theme_css: gtk4::CssProvider,
+    /// Text size of the editor and diff tabs (`zoom::text_css`).
+    zoom_css: gtk4::CssProvider,
     /// The "new version available" toast, once shown (see `updates`).
     pub update_notice: RefCell<Option<adw::Toast>>,
     /// Everything under the header: the app ("app") or Settings ("settings").
@@ -217,6 +219,13 @@ impl App {
         gtk4::style_context_add_provider_for_display(
             &gdk::Display::default().expect("display"),
             &theme_css,
+            gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
+        );
+        let zoom_css = gtk4::CssProvider::new();
+        zoom_css.load_from_string(&zoom::text_css(1.0));
+        gtk4::style_context_add_provider_for_display(
+            &gdk::Display::default().expect("display"),
+            &zoom_css,
             gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
         );
 
@@ -422,6 +431,7 @@ impl App {
             edge,
             desktop: desktop_notify::Desktop::new(gapp),
             theme_css,
+            zoom_css,
             update_notice: RefCell::new(None),
             body,
             settings_view: RefCell::new(None),
@@ -1676,6 +1686,7 @@ impl App {
             event,
             turn,
             tool_use,
+            background,
         } = info;
         let state = event.map_or(state, HookEvent::state);
         let (worked, announce, pending) = {
@@ -1700,7 +1711,7 @@ impl App {
                 {
                     let legacy_restart =
                         event.is_none() && state == AgentState::Running && matches!(p.agent, Some((_, AgentState::Ended, _)));
-                    if event != Some(HookEvent::Start) && !legacy_restart {
+                    if background || (event != Some(HookEvent::Start) && !legacy_restart) {
                         return Ok(());
                     }
                     p.agent = None;
@@ -1709,9 +1720,15 @@ impl App {
                     p.clear_agent_info();
                     retired = p.agent_input_notice.take().or(retired);
                 }
+                let was_quiet = event == Some(HookEvent::ToolResult) && p.agent_stalled();
                 let mut origin = p.terminal_agent.take().unwrap_or_else(|| pane::TerminalAgent {
                     group,
                     ..Default::default()
+                });
+                // Grok's tool hooks do not name their turn: it is the current one.
+                let turn = turn.or_else(|| {
+                    let tool = matches!(event, Some(HookEvent::ToolStart | HookEvent::ToolResult));
+                    origin.turn.clone().filter(|_| agent == "grok" && tool)
                 });
                 let previous = p.agent.as_ref().map(|(_, state, _)| *state);
                 if event == Some(HookEvent::ToolResult)
@@ -1733,8 +1750,11 @@ impl App {
                 }
                 p.terminal_agent = Some(origin);
                 if !accepted {
+                    let resumed = was_quiet && !p.agent_stalled();
                     if let Some(id) = retired {
                         i.notes.mark_read(id);
+                    }
+                    if resumed || retired.is_some() {
                         drop(i);
                         self.refresh();
                     }
@@ -1761,7 +1781,9 @@ impl App {
                 if model.is_some() {
                     p.agent_model = model;
                 }
-                p.agent_activity = Some(std::time::Instant::now());
+                let now = std::time::Instant::now();
+                p.agent_activity = Some(now);
+                p.last_output.set(now);
                 if changed && !was_stalled {
                     p.agent_strip.sync(p, strip_enabled);
                 }
@@ -1807,6 +1829,13 @@ impl App {
             }
             // Keep the existing notification duration, including for older hooks.
             let now = std::time::Instant::now();
+            if event == Some(HookEvent::Prompt) {
+                if p.agent_stalled() {
+                    p.agent_since = None; // the last turn ended without a hook
+                }
+                // The spinner can show up a moment after the prompt's hook.
+                p.title_idle_since = p.title_idle_since.map(|_| now);
+            }
             let worked = match state {
                 AgentState::Running => {
                     if p.agent_since.is_none() {
@@ -1843,6 +1872,9 @@ impl App {
             }
             p.agent = Some((agent.to_string(), state, message.clone()));
             p.agent_activity = Some(now);
+            if state == AgentState::Running || event == Some(HookEvent::AutoReview) {
+                p.last_output.set(now);
+            }
             let pending = match event {
                 Some(HookEvent::ProvisionalInput) => p.agent_activity.map(PendingAgentInput::GracePeriod),
                 Some(HookEvent::AutoReview) => Some(PendingAgentInput::AutoReview),
@@ -2167,8 +2199,9 @@ impl App {
     }
 
     /// A command line was submitted in `pane`: start a command block for it
-    /// and watch for its end (to notify when a long one finishes).
-    pub fn command_submitted(self: &Rc<Self>, pane: PaneId, cmd: Option<&str>) {
+    /// and watch for its end (to notify when a long one finishes). `breaks`:
+    /// line breaks inside the command.
+    pub fn command_submitted(self: &Rc<Self>, pane: PaneId, cmd: Option<&str>, breaks: usize) {
         let Ok(i) = self.inner.try_borrow() else { return };
         let Some(p) = i.panes.get(&pane) else { return };
         if p.has_running_child() {
@@ -2177,6 +2210,7 @@ impl App {
         let w = self.weak();
         let cmd = cmd.unwrap_or("").trim().to_string();
         p.blocks.on_submit(
+            breaks,
             p.cwd.as_deref(),
             p.git.as_ref().map(|g| g.branch.as_str()),
             crate::shellint::env_file(pane),
@@ -2578,15 +2612,19 @@ impl App {
             "notifications" => self.notif_button.popup(),
             "zoom-in" | "zoom-out" | "zoom-reset" if editor::zoom_shown(self, action) => {}
             "zoom-in" | "zoom-out" | "zoom-reset" => {
-                {
+                let scale = {
                     let mut i = self.inner.borrow_mut();
                     i.font_scale = match action {
                         "zoom-in" => (i.font_scale + 0.1).min(3.0),
                         "zoom-out" => (i.font_scale - 0.1).max(0.5),
                         _ => 1.0,
                     };
-                }
+                    i.font_scale
+                };
                 self.apply_terminal_style();
+                // Editor and diff tabs zoom along; the rest of the window keeps its size.
+                self.zoom_css.load_from_string(&zoom::text_css(scale));
+                editor::text_size_changed(self);
             }
             "settings" if settings::is_open(self) => settings::close(self),
             "settings" => settings::show(self, None),

@@ -281,6 +281,10 @@ pub(super) struct DiffView {
     body: gtk4::Stack,
     inline: sourceview5::View,
     inline_rows: RefCell<Vec<Row>>,
+    /// Line numbers of the inline view.
+    inline_gutter: RefCell<Vec<sourceview5::GutterRendererText>>,
+    /// Line height the fillers were made for; 0 before the first diff.
+    painted_height: Cell<i32>,
     message: gtk4::Label,
     fallback: gtk4::TextView,
     layout_split: gtk4::ToggleButton,
@@ -520,6 +524,8 @@ impl DiffView {
             body,
             inline,
             inline_rows: RefCell::default(),
+            inline_gutter: RefCell::default(),
+            painted_height: Cell::new(0),
             message,
             fallback,
             layout_split,
@@ -692,6 +698,13 @@ impl DiffView {
             self.inline.add_controller(click);
         }
         self.install_inline_gutter();
+        // Zoomed while hidden, or first painted before its style was known.
+        let weak = Rc::downgrade(self);
+        self.root.connect_map(move |_| {
+            if let Some(v) = weak.upgrade() {
+                v.refit();
+            }
+        });
         // Keep a reference to the inline pane's overlay drawing.
         let keep = ipane.clone();
         self.root.connect_destroy(move |_| drop(keep.clone()));
@@ -723,9 +736,38 @@ impl DiffView {
                 r.set_text(&text);
             });
             gutter.insert(&r, pos);
-            // Wide enough for five digits.
-            r.set_width_request(44);
+            self.inline_gutter.borrow_mut().push(r);
         }
+        self.size_inline_gutter();
+    }
+
+    /// Make the inline line numbers wide enough for five digits.
+    fn size_inline_gutter(&self) {
+        let digits = self.inline.create_pango_layout(Some("00000")).pixel_size().0;
+        for r in self.inline_gutter.borrow().iter() {
+            r.set_width_request(digits.max(44));
+        }
+    }
+
+    /// The text size may have changed: make the fillers again if the line
+    /// height did. The new style is there from the next frame on.
+    pub fn refit(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        let frames = Cell::new(0);
+        self.root.add_tick_callback(move |_, _| {
+            let Some(v) = weak.upgrade() else { return glib::ControlFlow::Break };
+            v.size_inline_gutter();
+            let painted = v.painted_height.get();
+            if painted != 0 && painted != v.right.line_height() {
+                v.paint();
+            }
+            frames.set(frames.get() + 1);
+            if frames.get() < 3 {
+                glib::ControlFlow::Continue
+            } else {
+                glib::ControlFlow::Break
+            }
+        });
     }
 
     pub fn set_title(&self, name: &str, dir: &str) {
@@ -941,6 +983,7 @@ impl DiffView {
         self.left.clear();
         self.right.clear();
         let lh = self.right.line_height();
+        self.painted_height.set(lh);
         for c in &d.changes {
             self.left.lines(c.orig.clone(), DEL_LINE);
             self.right.lines(c.modi.clone(), ADD_LINE);

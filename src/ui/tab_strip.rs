@@ -78,7 +78,10 @@ mod imp {
             for w in self.obj().children() {
                 let (m, n, _, _) = w.measure(orientation, -1);
                 if orientation == gtk4::Orientation::Horizontal {
-                    min += m;
+                    // Tabs are always laid out at their natural width, so the
+                    // strip needs all of it. With less, a viewport (which gives
+                    // its child the minimum) would cut the last tabs off.
+                    min += n;
                     nat += n;
                 } else {
                     min = min.max(m);

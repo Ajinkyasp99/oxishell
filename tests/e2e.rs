@@ -769,6 +769,50 @@ fn codex_hooks_install_lifecycle_and_uninstall() {
 }
 
 #[test]
+fn codex_background_threads_do_not_take_over_the_pane() {
+    if !have_display() {
+        return;
+    }
+    let e = Env::new("codex-background");
+    let settings = oxishell::agents::install_codex("", env!("CARGO_BIN_EXE_oxi")).unwrap();
+    let doc: toml::Table = toml::from_str(&settings).unwrap();
+    let app = e.start();
+    let pane = first_pane(&e);
+    e.start_agent_fixture(pane, "codex");
+    let send = |event: &str, session: &str, turn: &str, transcript: Value| {
+        let command = doc["hooks"][event][0]["hooks"][0]["command"].as_str().unwrap();
+        e.hook(
+            command,
+            Some(pane),
+            json!({"session_id": session, "hook_event_name": event, "turn_id": turn, "source": "startup", "transcript_path": transcript}),
+        );
+    };
+    let state = || e.panes().into_iter().find(|p| p["id"] == pane).unwrap()["agent"]["state"].clone();
+    let saved = json!("/home/u/.codex/sessions/rollout.jsonl");
+    // Codex's memory writer starts a thread of its own inside the same
+    // process. It is never saved, and never reports that it stopped.
+    let memory_writer = || {
+        send("SessionStart", "memory", "memory-1", Value::Null);
+        send("UserPromptSubmit", "memory", "memory-1", Value::Null);
+    };
+    send("SessionStart", "main", "turn-1", saved.clone());
+    send("UserPromptSubmit", "main", "turn-1", saved.clone());
+    memory_writer();
+    assert_eq!(state(), "running");
+    send("Stop", "main", "turn-1", saved.clone());
+    assert_eq!(state(), "idle", "the turn's own Stop still counts");
+    memory_writer();
+    assert_eq!(state(), "idle", "a finished turn stays finished");
+    // A new conversation in the same Codex process does take over.
+    send("SessionStart", "second", "turn-2", saved.clone());
+    send("UserPromptSubmit", "second", "turn-2", saved.clone());
+    assert_eq!(state(), "running");
+    send("Stop", "second", "turn-2", saved);
+    assert_eq!(state(), "idle");
+    e.stop(app);
+}
+
+#[test]
 fn codex_automatic_review_waits_for_a_terminal_prompt() {
     if !have_display() {
         return;

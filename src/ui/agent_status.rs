@@ -189,7 +189,7 @@ impl Strip {
         let summary = pane.agent_title.as_deref().or(pane.agent_prompt.as_deref());
         let text = status.strip_text(pane.agent_step.as_deref(), message.as_deref(), summary);
         let (class, glyph) = match status {
-            TurnStatus::Ready => ("strip-ready", Glyph::Seen),
+            TurnStatus::Ready | TurnStatus::Quiet => ("strip-ready", Glyph::Seen),
             TurnStatus::Running => ("strip-running", Glyph::Run),
             TurnStatus::Waiting => ("strip-waiting", Glyph::Wait),
             TurnStatus::Done => ("strip-done", Glyph::Done),
