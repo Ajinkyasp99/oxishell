@@ -8,6 +8,7 @@ on:
       - ".github/workflows/marketing-website.yml"
       - "scripts/package-downloads.jq"
       - "tests/marketing-website.test.mjs"
+      - "Cargo.toml"
   schedule:
     - cron: "17 4 * * *"
   workflow_dispatch:

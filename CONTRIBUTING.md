@@ -70,6 +70,21 @@ Everything outside `src/ui/` is GTK-free and unit-tested. See [docs/ARCHITECTURE
 Bundled themes come from [warpdotdev/themes](https://github.com/warpdotdev/themes). To add one, copy the
 `.yaml` into `data/themes/`, add a line to `src/theme_builtin.rs`, and run `cargo test --lib theme`.
 
+## Website and screenshots
+
+The website is `marketing-website/`; a push to `main` publishes it. Preview it with
+`python3 -m http.server -d marketing-website` and test it with `node --test tests/marketing-website.test.mjs`.
+The test fails until "What's new" names the version in `Cargo.toml`.
+
+Screenshots and recordings come from the release build, run with sample projects and scripted agents in a
+temporary home folder (Linux only; needs Xvfb, xdotool and Python with Pillow):
+
+```bash
+cargo build --release
+scripts/demo/capture.py /tmp/shots            # look through the results
+scripts/demo/capture.py --export /tmp/shots   # update marketing-website/assets and docs/assets
+```
+
 ## Releasing (maintainers)
 
 1. `scripts/bump-version.sh 0.x.y "One-line summary"`. It bumps `Cargo.toml`, `Cargo.lock`,
