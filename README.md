@@ -187,21 +187,35 @@ optional first prompt, and start it in a new tab.
 - Select the folder button in the header or choose **Explore Project** from the main menu or command palette.
   Expand folders from the focused terminal's Git worktree root, or from its current folder outside Git.
   A single click opens a file as a *preview tab* (its name in italics) that the next single click replaces.
-  A double click, or any edit, keeps the tab. Use **Refresh Project** to pick up files added or removed on disk,
-  and **Collapse All Folders** to close the tree. The row of the file on screen stays selected.
-- **Find files** under the explorer header searches the project: **Names** by file name, **Contents** inside text
-  files (up to 1 MiB each), with the match marked. Enter or a click opens the first or chosen result as a preview
-  (a contents result at its line); a double click keeps it. In a Git repository only the files Git lists are
-  searched, so ignored folders such as `target/` stay out; elsewhere `node_modules`, `target`, `dist`, `build`
-  and hidden folders are skipped. Esc clears the search.
+  A double click, or any edit, keeps the tab. The row of the file on screen stays selected.
+- The tree follows the disk: files that an agent, a build or `git` adds, removes or renames in an open folder
+  show up by themselves. (F5 reads everything again, for network drives that report no changes.) Folders that
+  hold only one folder share a row (`helm/atlas`), and the folders you are in stay pinned at the top while you
+  scroll; click one to go back to it.
+- **New File** and **New Folder** beside the project's name add to the selected folder, and you type the name in
+  the tree itself; `api/users.rs` makes the folder too. **F2** renames in place, and an open tab follows the new
+  name. An existing file is never replaced.
+- **Delete** (⌘⌫ on macOS) moves a file or folder to the Trash, and the message has an **Undo** button. A file
+  with unsaved edits is saved first when autosave is on, and is not deleted otherwise.
+- **@** on a row, or the @ key, types the file's path at the prompt of the workspace's agent (`@src/main.rs`), so
+  you can write the rest of the question around it. Nothing is sent, and nothing is typed while the agent waits
+  for an answer from you.
+- Right-click a row, or choose **…** on it, for the same actions and **Open Changes**, **Open Terminal Here**,
+  **Copy Path**, **Copy Relative Path** and **Show in File Manager** (**Reveal in Finder** on macOS).
+- **Find files** filters the tree by file name, with the folders around each match. Turn on **In files** to search
+  inside text files (up to 1 MiB each) instead: the matching lines are listed under their file. Enter opens the
+  best result as a preview, a click the chosen one (at its line), and a double click keeps it. In a Git
+  repository only the files Git lists are searched, so ignored folders such as `target/` stay out; elsewhere
+  `node_modules`, `target`, `dist`, `build` and hidden folders are skipped. Esc clears the search.
 - Switch between file and terminal tabs by clicking them or with Ctrl+Tab and Ctrl+Shift+Tab (the same keys on
   macOS). Drag a file tab to reorder it among the file tabs. Close it with its × button, a middle click,
   or the Close pane shortcut (Ctrl+Shift+W on Linux, Cmd+W on macOS) while it is shown. A dot on the tab marks
   unsaved edits; closing it then saves first when autosave is on, or asks before discarding them.
-- Files show a coloured icon for their type and a Git letter when they changed: **M** modified, **A** added,
-  **U** untracked, **D** deleted, **R** renamed. A dot marks folders with changes inside. Letters refresh when the
-  explorer opens or refreshes, after a save, when an agent finishes its turn, and when the window comes back to the
-  front. Git never runs in the background.
+- Files show a coloured icon for their type. Changed files have a Git letter and a name in its colour: **M**
+  modified, **A** added, **U** untracked, **D** deleted, **R** renamed. A closed folder shows how many files changed
+  inside. Files and folders that Git ignores (`.gitignore`), and everything inside them, are dim. This refreshes
+  when the explorer opens, after a save, a commit or a change in an open folder, when an agent finishes its turn,
+  and when the window comes back to the front. Git is never run on a timer.
 - **Diff** in the header of a changed file opens its changes in a side-by-side diff tab (see
   [Source Control and diffs](#source-control-and-diffs)); the editor tab stays open.
 - The editor supports UTF-8 files up to 1 MiB. Autosave writes after one second of inactivity or when
@@ -247,14 +261,13 @@ optional first prompt, and start it in a new tab.
   made in a terminal too.
 - A click on a file opens a **diff tab** ("file (Working Tree)", a preview until you keep it): the staged version
   on the left and the file on disk on the right, side by side. Rows that one side lacks are hatched so unchanged
-  lines stay level, changed words are marked inside changed lines, and long runs of unchanged lines fold into a
-  "hidden lines" bar (**Show 20 more**, **Show all**). A strip on the right edge shows every change; click it to
+  lines stay level, and changed words are marked inside changed lines. The whole file is always shown. A strip on the right edge shows every change; click it to
   jump. F7 and Shift+F7 (both platforms) or the arrows move between changes. The right side is the real file:
   edit it, save with Ctrl+S or ⌘S, and the diff updates as you type. Hover a change for **Revert block** and
   **Stage block**. Files under **Staged Changes** open as "file (Index)", the last commit against the staged
   version, read-only, with **Unstage block**.
 - **Side by side** or **Inline** switch the layout; narrower than 800 px the tab switches to inline by itself.
-  Colours follow the theme's green and red. **Settings → Source Control** sets the layout, folding, whitespace
+  Colours follow the theme's green and red. **Settings → Source Control** sets the layout, whitespace
   handling and the list or tree view.
 - Git runs only when something may have changed (the page opens, a file is saved, an agent finishes, the window
   comes back to the front, Git's index or branches change on disk), never on a timer. A push that needs a password
@@ -355,9 +368,14 @@ The CLI also supports splitting and focusing panes, reading recent output, and p
 
 **New tab** opens a terminal straight away on both platforms; the **+** button opens the launcher instead.
 **Open folder as workspace** has no Linux default because Ctrl+Shift+O is Split down.
-The font zoom keys (Ctrl+= / Ctrl+− / Ctrl+0, ⌘ on macOS) and Ctrl/⌘ + scroll wheel resize the text of terminals,
-editor tabs and diff tabs together; the sidebar, explorer and tab names keep their size. While an image tab has the
-focus, the keys zoom the image instead.
+The font zoom keys (Ctrl+= / Ctrl+− / Ctrl+0, ⌘ on macOS) and Ctrl/⌘ + scroll wheel resize terminals,
+editor tabs, diff tabs, the workspaces sidebar, the explorer and Source Control together; tab names, the header and the
+status bar keep their size. The side panels follow between 70% and 150%, terminals and files between 50% and 300%. While an image tab has the focus, the keys zoom the image instead.
+In the explorer's tree: ↑ ↓ move, → opens a folder and ← closes it, Enter previews a file, F2 renames, Delete
+(⌘⌫ on macOS) moves to the Trash, @ sends the path to the agent, Shift+F10 or the Menu key opens the row's menu,
+F5 reads the folders again, and Esc closes the explorer. These keys work only while the tree has the focus, on
+Linux and macOS alike.
+
 On macOS, Source Control uses ⇧⌘G (not VS Code's ⌃⇧G) so Ctrl keys stay with the shell. F7 only moves
 between changes while a diff tab is shown; otherwise it reaches the terminal program.
 

@@ -13,6 +13,7 @@ mod diff_view;
 mod edge_reveal;
 mod editor;
 mod file_icons;
+mod file_tree;
 mod file_view;
 mod fonts;
 mod history_panel;
@@ -29,6 +30,7 @@ mod scm_panel;
 mod scroll;
 mod settings;
 mod sidebar;
+mod slide;
 mod suggest;
 mod system_status;
 mod tab_strip;
@@ -103,8 +105,11 @@ pub struct App {
     pub desktop: Rc<desktop_notify::Desktop>,
     /// Generated CSS for the current theme (whole-window colours, gradients).
     pub theme_css: gtk4::CssProvider,
-    /// Text size of the editor and diff tabs (`zoom::text_css`).
+    /// Sizes of the editor and diff tabs and the side panels (`zoom::css`).
     zoom_css: gtk4::CssProvider,
+    /// The sidebar width the user chose. A zoomed sidebar can need more; this is
+    /// what it goes back to.
+    sidebar_width: Cell<i32>,
     /// The "new version available" toast, once shown (see `updates`).
     pub update_notice: RefCell<Option<adw::Toast>>,
     /// Everything under the header: the app ("app") or Settings ("settings").
@@ -222,7 +227,7 @@ impl App {
             gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
         );
         let zoom_css = gtk4::CssProvider::new();
-        zoom_css.load_from_string(&zoom::text_css(1.0));
+        zoom_css.load_from_string(&zoom::css(1.0));
         gtk4::style_context_add_provider_for_display(
             &gdk::Display::default().expect("display"),
             &zoom_css,
@@ -352,7 +357,8 @@ impl App {
         split.set_end_child(Some(&stack));
         split.set_shrink_start_child(false);
         split.set_resize_start_child(false);
-        split.set_position(config.appearance.sidebar_width);
+        let sidebar_width = config.appearance.sidebar_width;
+        split.set_position(sidebar_width);
         split.set_vexpand(true);
 
         let system_status = system_status::new();
@@ -432,6 +438,7 @@ impl App {
             desktop: desktop_notify::Desktop::new(gapp),
             theme_css,
             zoom_css,
+            sidebar_width: Cell::new(sidebar_width),
             update_notice: RefCell::new(None),
             body,
             settings_view: RefCell::new(None),
@@ -453,6 +460,20 @@ impl App {
             quitting: Cell::new(false),
             compose_restarts: RefCell::default(),
         });
+
+        zoom::attach_scroll(&app, &sidebar_box);
+        {
+            let w = Rc::downgrade(&app);
+            app.split.connect_position_notify(move |split| {
+                let (Some(a), Some(sidebar)) = (w.upgrade(), split.start_child()) else {
+                    return;
+                };
+                let now = split.position();
+                // At its minimum it may have been pushed wider, not dragged.
+                let pushed = now <= sidebar.measure(Orientation::Horizontal, -1).0;
+                a.sidebar_width.set(if pushed { now.min(a.sidebar_width.get()) } else { now });
+            });
+        }
 
         // Keep the island and watermark in sync with the visible workspace.
         {
@@ -2622,8 +2643,10 @@ impl App {
                     i.font_scale
                 };
                 self.apply_terminal_style();
-                // Editor and diff tabs zoom along; the rest of the window keeps its size.
-                self.zoom_css.load_from_string(&zoom::text_css(scale));
+                // Editor and diff tabs, the workspaces sidebar, the explorer and Source
+                // Control zoom along; tabs, header and status bar keep their size.
+                self.zoom_css.load_from_string(&zoom::css(scale));
+                self.split.set_position(self.sidebar_width.get());
                 editor::text_size_changed(self);
             }
             "settings" if settings::is_open(self) => settings::close(self),

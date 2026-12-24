@@ -6,9 +6,9 @@
 //! Ctrl+S on Linux and ⌘S on macOS.
 
 use super::diff_view::{DiffView, Pair};
+use super::file_tree::GitMarks;
 use super::file_view::FileView;
 use super::links::{self, FileTarget};
-use super::project_files::GitMarks;
 use super::AppRc;
 use crate::gitfiles::{self, DiffLine};
 use crate::model::{PaneId, WorkspaceId};
@@ -388,14 +388,14 @@ impl Doc {
         let diff = match &mode {
             Mode::Edit => None,
             Mode::Diff(src) => {
-                let (colors, opts, hide, layout) = {
+                let (colors, opts, layout) = {
                     let i = app.inner.borrow();
                     let g = &i.config.git;
                     let opts = crate::textdiff::Options {
                         ignore_trim_whitespace: g.ignore_whitespace,
                         ..Default::default()
                     };
-                    (i.theme.diff_colors(), opts, g.hide_unchanged, g.diff_layout.clone())
+                    (i.theme.diff_colors(), opts, g.diff_layout.clone())
                 };
                 let d = DiffView::new(&view, src.pair, colors, opts);
                 let dir = Path::new(&src.rel)
@@ -403,7 +403,6 @@ impl Doc {
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 d.set_title(&path.file_name().unwrap_or_default().to_string_lossy(), &dir);
-                d.set_hide_unchanged(hide);
                 match layout.as_str() {
                     "side-by-side" => d.set_layout(super::diff_view::Layout::SideBySide),
                     "inline" => d.set_layout(super::diff_view::Layout::Inline),
@@ -1559,6 +1558,13 @@ impl Docs {
             .cloned()
     }
 
+    /// The name of an open file at or under `path` that has unsaved edits.
+    pub fn unsaved_in(&self, path: &Path) -> Option<String> {
+        let list = self.list.borrow();
+        let doc = list.iter().find(|d| d.path.starts_with(path) && d.pending_edits().is_some())?;
+        Some(doc.title())
+    }
+
     pub fn pending_edits(&self) -> Option<(Rc<Doc>, &'static str)> {
         self.list.borrow().iter().find_map(|d| d.pending_edits().map(|m| (d.clone(), m)))
     }
@@ -1613,17 +1619,68 @@ pub(super) fn open(app: &AppRc, pane: PaneId, target: FileTarget, how: Open, foc
     show(app, wid, doc.id, focus);
 }
 
+/// The tab bar follows the title, preview and unsaved state of `doc`.
+fn sync_tab_of(app: &AppRc, doc: &Doc) {
+    let w = app.weak();
+    doc.set_on_change(Rc::new(move || {
+        if let Some(a) = w.upgrade() {
+            super::tabs::sync(&a);
+        }
+    }));
+}
+
+/// `from` is called `to` now: its tab, or those of the files in it, show the
+/// file at its new place, at the same line. Diff tabs close, as git compares by
+/// path. The files have no unsaved edits.
+pub(super) fn path_moved(app: &AppRc, wid: WorkspaceId, from: &Path, to: &Path) {
+    let Some((panel, docs)) = docs_of(app, wid) else { return };
+    let shown = docs.shown.get();
+    let focused = has_focus(app);
+    for old in docs.all() {
+        let Some(path) = crate::filetree::moved(&old.path, from, to) else {
+            continue;
+        };
+        if old.mode != Mode::Edit {
+            discard(app, wid, old.id);
+            continue;
+        }
+        let doc = Doc::new(app, old.source.get(), path, old.is_preview(), panel.git.clone(), Mode::Edit);
+        sync_tab_of(app, &doc);
+        let cursor = old.buffer.iter_at_mark(&old.buffer.get_insert());
+        let location = (cursor.line() as u32 + 1, Some(cursor.line_offset() as u32 + 1));
+        if let Some(slot) = docs.list.borrow_mut().iter_mut().find(|d| d.id == old.id) {
+            *slot = doc.clone();
+        }
+        let was_shown = shown == Some(old.id);
+        if was_shown {
+            docs.shown.set(Some(doc.id));
+        }
+        old.dispose();
+        doc.load(Some(location), was_shown && focused);
+        app.rebuild_workspace(wid);
+        if was_shown {
+            show(app, wid, doc.id, focused);
+        }
+    }
+}
+
+/// `path` went to the trash: close its tab, or those of the files in it.
+pub(super) fn path_removed(app: &AppRc, wid: WorkspaceId, path: &Path) {
+    let Some((panel, docs)) = docs_of(app, wid) else { return };
+    let tree_had_focus = !has_focus(app);
+    for doc in docs.all().into_iter().filter(|d| d.path.starts_with(path)) {
+        discard(app, wid, doc.id);
+    }
+    // The next tab took the focus; keep it where the user is working.
+    if tree_had_focus {
+        panel.focus_tree();
+    }
+}
+
 /// Put a new tab in the list: in place of the preview tab when `how` is
 /// Preview, else at the end.
 fn add_doc(app: &AppRc, _wid: WorkspaceId, docs: &Docs, doc: Rc<Doc>, how: Open) {
-    {
-        let w = app.weak();
-        doc.set_on_change(Rc::new(move || {
-            if let Some(a) = w.upgrade() {
-                super::tabs::sync(&a);
-            }
-        }));
-    }
+    sync_tab_of(app, &doc);
     let replaced = {
         let mut list = docs.list.borrow_mut();
         let old = (how == Open::Preview)
@@ -1745,7 +1802,6 @@ pub(super) fn apply_diff_settings(app: &AppRc) {
     }
     for d in panels.iter().flat_map(|p| p.docs.all()).filter_map(|d| d.diff_view()) {
         d.set_colors(colors);
-        d.set_hide_unchanged(git.hide_unchanged);
         d.set_ignore_whitespace(git.ignore_whitespace);
         match git.diff_layout.as_str() {
             "side-by-side" => d.set_layout(super::diff_view::Layout::SideBySide),

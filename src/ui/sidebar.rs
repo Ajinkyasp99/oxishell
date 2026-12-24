@@ -189,7 +189,6 @@ impl SessionLine {
         let glyph = GlyphWidget::new();
         let logo = gtk4::Image::new();
         logo.add_css_class("ws-session-logo");
-        logo.set_pixel_size(16);
         let summary = gtk4::Label::builder()
             .xalign(0.0)
             .hexpand(true)

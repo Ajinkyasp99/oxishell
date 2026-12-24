@@ -592,7 +592,6 @@ impl ScmPanel {
             empty.add_css_class("scm-empty");
             empty.set_widget_name("scm-empty");
             let icon = gtk4::Image::from_icon_name("emblem-ok-symbolic");
-            icon.set_pixel_size(32);
             icon.add_css_class("success");
             let title = gtk4::Label::new(Some("No changes"));
             title.add_css_class("heading");
@@ -1278,18 +1277,7 @@ impl ScmPanel {
         }
         self.monitored.replace(Some(top.to_path_buf()));
         let mut monitors = Vec::new();
-        let git_dir = {
-            let dot = top.join(".git");
-            if dot.is_dir() {
-                dot
-            } else {
-                // A worktree or submodule: `.git` is a file naming the real folder.
-                std::fs::read_to_string(&dot)
-                    .ok()
-                    .and_then(|s| s.strip_prefix("gitdir:").map(|p| top.join(p.trim())))
-                    .unwrap_or(dot)
-            }
-        };
+        let git_dir = crate::gitfiles::git_dir(top);
         for (path, dir) in [("index", false), ("HEAD", false), ("refs", true)] {
             let file = gio::File::for_path(git_dir.join(path));
             let m = if dir {

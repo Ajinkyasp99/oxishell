@@ -4,9 +4,8 @@
 //! Both sides are GtkSourceView views holding exactly their file's text.
 //! Rows one side lacks are made with `pixels-above-lines` tags, so the two
 //! scrolled windows have the same height and share one vertical
-//! adjustment; an overlay above each view hatches those rows. Folded runs
-//! of unchanged lines are `invisible` on both sides, with a bar button in
-//! the space above the next line. The diff is computed on a worker thread
+//! adjustment; an overlay above each view hatches those rows. The whole
+//! file is always shown. The diff is computed on a worker thread
 //! (`textdiff`) and re-run 200 ms after the working copy is edited.
 
 use super::AppRc;
@@ -22,12 +21,6 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::time::Duration;
 
-/// Rows of context kept next to each change when unchanged runs fold.
-const CONTEXT: u32 = 3;
-/// Height of a folded-lines bar.
-const BAR_HEIGHT: i32 = 26;
-/// Lines one "Show more" click reveals.
-const SHOW_MORE: u32 = 20;
 /// Narrower than this, `auto` layout shows the inline diff.
 const INLINE_BELOW: i32 = 800;
 const REDIFF_DELAY: Duration = Duration::from_millis(200);
@@ -69,42 +62,18 @@ pub(super) fn position_label(current: Option<usize>, total: usize) -> String {
     }
 }
 
-/// Lines of a fold's run that stay hidden after `expanded` lines were shown.
-/// A fold at the top of the file reveals from its end (next to the change);
-/// any other from its start.
-pub(super) fn visible_fold(run: &Range<u32>, at_top: bool, expanded: u32) -> Range<u32> {
-    let len = run.len() as u32;
-    let shown = expanded.min(len);
-    if at_top {
-        run.start..run.end - shown
-    } else {
-        run.start + shown..run.end
-    }
-}
-
-struct Fold {
-    /// The whole unchanged run (modified-side lines) that may hide.
-    run: Range<u32>,
-    at_top: bool,
-    /// Lines shown again with "Show more"; `u32::MAX` = all.
-    expanded: Cell<u32>,
-}
-
-impl Fold {
-    fn hidden(&self) -> Range<u32> {
-        visible_fold(&self.run, self.at_top, self.expanded.get())
-    }
-}
-
 /// One side of the split: the view, its scroller and the overlay.
 struct Pane {
     view: sourceview5::View,
     overlay: gtk4::Overlay,
     hatch: gtk4::DrawingArea,
-    /// (line, pixels above it) of every filler, for the hatching.
+    /// Line numbers.
+    numbers: sourceview5::GutterRendererText,
+    /// Height of a row in the fillers.
+    line_px: Cell<i32>,
+    /// (line, pixels above it) of every filler, for the hatching; -line - 1 if
+    /// it is below the line.
     gaps: RefCell<Vec<(i32, i32)>>,
-    /// Bars of folded runs, one per fold, positioned on scroll.
-    bars: RefCell<Vec<gtk4::Box>>,
     /// Tags made for one diff; removed before the next.
     temp_tags: RefCell<Vec<gtk4::TextTag>>,
 }
@@ -114,7 +83,7 @@ impl Pane {
         view.set_widget_name(name);
         view.add_css_class("editor-view");
         view.set_monospace(true);
-        view.set_show_line_numbers(true);
+        view.set_show_line_numbers(false); // `numbers` below
         view.set_tab_width(4);
         view.set_left_margin(8);
         view.set_top_margin(6);
@@ -128,23 +97,56 @@ impl Pane {
         overlay.add_overlay(&hatch);
         let buffer = view.buffer();
         let table = buffer.tag_table();
-        for name in [DEL_LINE, ADD_LINE, DEL_CHAR, ADD_CHAR, FOLDED] {
+        for name in [DEL_LINE, ADD_LINE, DEL_CHAR, ADD_CHAR] {
             if table.lookup(name).is_none() {
                 let tag = gtk4::TextTag::new(Some(name));
-                if name == FOLDED {
-                    tag.set_invisible(true);
-                }
                 table.add(&tag);
             }
         }
-        Rc::new(Pane {
+        let numbers = sourceview5::GutterRendererText::new();
+        numbers.set_xalign(1.0);
+        numbers.set_xpad(6);
+        let pane = Rc::new(Pane {
             view: view.clone(),
             overlay,
             hatch,
+            numbers: numbers.clone(),
+            line_px: Cell::new(1),
             gaps: RefCell::default(),
-            bars: RefCell::default(),
             temp_tags: RefCell::default(),
-        })
+        });
+        let weak = Rc::downgrade(&pane);
+        numbers.connect_query_data(move |r, _, line| {
+            if let Some(p) = weak.upgrade() {
+                r.set_text(&p.number(line as i32));
+            }
+        });
+        sourceview5::prelude::ViewExt::gutter(view, gtk4::TextWindowType::Left).insert(&numbers, 0);
+        pane
+    }
+
+    /// The number of `line` for the gutter. The gutter centres it in the whole
+    /// height of the line, filler included: one empty row per filler row puts
+    /// it beside the text. (GtkSourceView's own numbers cannot do that.)
+    fn number(&self, line: i32) -> String {
+        let mut text = (line + 1).to_string();
+        for (at, px) in self.gaps.borrow().iter() {
+            let rows = "\n".repeat((px / self.line_px.get()) as usize);
+            if *at == line {
+                text.insert_str(0, &rows);
+            } else if *at == -line - 1 {
+                text.push_str(&rows);
+            }
+        }
+        text
+    }
+
+    /// Make the numbers as wide as the longest one, and draw them again.
+    fn size_numbers(&self) {
+        let digits = self.buffer().line_count().to_string().len().max(2);
+        let width = self.view.create_pango_layout(Some(&"0".repeat(digits))).pixel_size().0;
+        self.numbers.set_width_request(width + 12);
+        self.numbers.queue_draw();
     }
 
     fn scroll(&self) -> gtk4::ScrolledWindow {
@@ -171,7 +173,7 @@ impl Pane {
     fn clear(&self) {
         let buffer = self.buffer();
         let (start, end) = buffer.bounds();
-        for name in [DEL_LINE, ADD_LINE, DEL_CHAR, ADD_CHAR, FOLDED] {
+        for name in [DEL_LINE, ADD_LINE, DEL_CHAR, ADD_CHAR] {
             buffer.remove_tag_by_name(name, &start, &end);
         }
         let table = buffer.tag_table();
@@ -206,26 +208,36 @@ impl Pane {
 
     /// Reserve `px` pixels above `line` (or below the last line if `line`
     /// is past the end).
-    fn space(&self, line: i32, px: i32, filler: bool) {
+    fn space(&self, line: i32, px: i32) {
         let buffer = self.buffer();
         let count = buffer.line_count();
         let tag = gtk4::TextTag::new(None);
-        let (target, above) = if line < count { (line, true) } else { (count - 1, false) };
+        // The tag covers the line with its line break: a blank line has nothing
+        // else to tag. (`forward_to_line_end` would leave a blank line for the
+        // end of the next one and space that too.)
+        let span = |line: i32| {
+            let start = buffer.iter_at_line(line)?;
+            let end = buffer.iter_at_line(line + 1).unwrap_or_else(|| buffer.end_iter());
+            (start != end).then_some((start, end))
+        };
+        // The empty line after a final line break cannot be tagged at all: put
+        // the space below the line before it.
+        let (target, above) = if line < count && (span(line).is_some() || line == 0) {
+            (line, true)
+        } else {
+            (line.min(count) - 1, false)
+        };
         if above {
             tag.set_pixels_above_lines(px);
         } else {
             tag.set_pixels_below_lines(px);
         }
         buffer.tag_table().add(&tag);
-        if let Some(start) = buffer.iter_at_line(target) {
-            let mut end = start;
-            end.forward_to_line_end();
+        if let Some((start, end)) = span(target) {
             buffer.apply_tag(&tag, &start, &end);
         }
         self.temp_tags.borrow_mut().push(tag);
-        if filler {
-            self.gaps.borrow_mut().push((if above { target } else { -target - 1 }, px));
-        }
+        self.gaps.borrow_mut().push((if above { target } else { -target - 1 }, px));
     }
 }
 
@@ -233,7 +245,6 @@ const DEL_LINE: &str = "diff-del-line";
 const ADD_LINE: &str = "diff-add-line";
 const DEL_CHAR: &str = "diff-del-char";
 const ADD_CHAR: &str = "diff-add-char";
-const FOLDED: &str = "diff-folded";
 
 fn rgba(c: Rgba) -> gdk::RGBA {
     gdk::RGBA::new(c.0, c.1, c.2, c.3)
@@ -263,7 +274,6 @@ enum Row {
     Same(u32, u32),
     Removed(u32),
     Added(u32),
-    Fold(usize),
 }
 
 type TextAction = Rc<dyn Fn(String)>;
@@ -289,7 +299,6 @@ pub(super) struct DiffView {
     fallback: gtk4::TextView,
     layout_split: gtk4::ToggleButton,
     layout_inline: gtk4::ToggleButton,
-    hide: gtk4::ToggleButton,
     pub stage_file: gtk4::Button,
     pub open_file: gtk4::Button,
     block_actions: gtk4::Box,
@@ -297,7 +306,6 @@ pub(super) struct DiffView {
     opts: RefCell<Options>,
     base: RefCell<String>,
     diff: RefCell<Diff>,
-    folds: RefCell<Vec<Fold>>,
     current: Cell<Option<usize>>,
     request: Cell<u64>,
     pending: RefCell<Option<glib::SourceId>>,
@@ -398,11 +406,6 @@ impl DiffView {
         seg.add_css_class("diff-layout");
         seg.append(&layout_split);
         seg.append(&layout_inline);
-        let hide = gtk4::ToggleButton::new();
-        hide.set_icon_name("view-restore-symbolic");
-        hide.add_css_class("flat");
-        hide.set_tooltip_text(Some("Hide unchanged regions"));
-        hide.set_widget_name("diff-hide-unchanged");
         let whitespace = gtk4::ToggleButton::new();
         whitespace.set_icon_name("format-justify-fill-symbolic");
         whitespace.add_css_class("flat");
@@ -424,7 +427,6 @@ impl DiffView {
             prev.upcast_ref(),
             next.upcast_ref(),
             seg.upcast_ref(),
-            hide.upcast_ref(),
             whitespace.upcast_ref(),
             stage_file.upcast_ref(),
             open_file.upcast_ref(),
@@ -465,6 +467,7 @@ impl DiffView {
         inline.set_top_margin(6);
         inline.update_property(&[gtk4::accessible::Property::Label("Changes, inline")]);
         let ipane = Pane::new(&inline, "diff-inline");
+        ipane.numbers.set_visible(false); // it has a column per side instead
         inline.set_show_line_numbers(false);
         set_colors(&ibuf.upcast(), &colors);
         let edit = gtk4::Button::with_label("Edit side by side");
@@ -530,7 +533,6 @@ impl DiffView {
             fallback,
             layout_split,
             layout_inline,
-            hide,
             stage_file,
             open_file,
             block_actions,
@@ -538,7 +540,6 @@ impl DiffView {
             opts: RefCell::new(opts),
             base: RefCell::default(),
             diff: RefCell::default(),
-            folds: RefCell::default(),
             current: Cell::new(None),
             request: Cell::new(0),
             pending: RefCell::default(),
@@ -591,8 +592,6 @@ impl DiffView {
             v.show_layout(l);
         });
         self.layout_inline.connect_toggled(move |_| pick());
-        let hide = with(|v| v.refresh_folds());
-        self.hide.connect_toggled(move |_| hide());
         {
             let weak = Rc::downgrade(self);
             whitespace.connect_toggled(move |b| {
@@ -626,15 +625,17 @@ impl DiffView {
             let p = Rc::downgrade(pane);
             pane.scroll().vadjustment().connect_value_changed(move |_| {
                 if let (Some(v), Some(p)) = (weak.upgrade(), p.upgrade()) {
-                    v.place_bars(&p);
                     p.hatch.queue_draw();
                     v.ruler.queue_draw();
                 }
             });
+            // Lines get their height a little after a diff is painted.
             let weak = Rc::downgrade(self);
-            pane.hatch.connect_resize(move |_, _, _| {
-                if let Some(v) = weak.upgrade() {
-                    v.schedule_place();
+            let p = Rc::downgrade(pane);
+            pane.scroll().vadjustment().connect_changed(move |_| {
+                if let (Some(v), Some(p)) = (weak.upgrade(), p.upgrade()) {
+                    p.hatch.queue_draw();
+                    v.ruler.queue_draw();
                 }
             });
             let weak = Rc::downgrade(self);
@@ -679,23 +680,6 @@ impl DiffView {
                 }
             });
             self.right.view.add_controller(motion);
-        }
-        // A click on a fold line of the inline view expands it.
-        {
-            let click = gtk4::GestureClick::new();
-            let weak = Rc::downgrade(self);
-            click.connect_released(move |_, _, x, y| {
-                if let Some(v) = weak.upgrade() {
-                    let (bx, by) = v.inline.window_to_buffer_coords(gtk4::TextWindowType::Widget, x as i32, y as i32);
-                    if let Some(iter) = v.inline.iter_at_location(bx, by) {
-                        let row = v.inline_rows.borrow().get(iter.line() as usize).copied();
-                        if let Some(Row::Fold(i)) = row {
-                            v.expand_fold(i, Some(SHOW_MORE));
-                        }
-                    }
-                }
-            });
-            self.inline.add_controller(click);
         }
         self.install_inline_gutter();
         // Zoomed while hidden, or first painted before its style was known.
@@ -783,10 +767,6 @@ impl DiffView {
         self.ruler.queue_draw();
     }
 
-    pub fn set_hide_unchanged(&self, on: bool) {
-        self.hide.set_active(on);
-    }
-
     pub fn set_ignore_whitespace(self: &Rc<Self>, on: bool) {
         if self.opts.borrow().ignore_trim_whitespace != on {
             self.opts.borrow_mut().ignore_trim_whitespace = on;
@@ -863,7 +843,6 @@ impl DiffView {
     fn right_text(&self) -> String {
         let b = self.right.buffer();
         let (s, e) = b.bounds();
-        // Include folded (invisible) lines: they are part of the file.
         b.text(&s, &e, true).to_string()
     }
 
@@ -923,22 +902,6 @@ impl DiffView {
 
     /// Paint a new diff on both sides.
     fn apply(self: &Rc<Self>, d: Diff) {
-        let folds: Vec<Fold> = {
-            let old = self.folds.borrow();
-            textdiff::folds(&d, CONTEXT, CONTEXT)
-                .into_iter()
-                .map(|run| {
-                    // Keep "Show more" state of a fold that is still there.
-                    let expanded = old.iter().find(|f| f.run == run).map_or(0, |f| f.expanded.get());
-                    Fold {
-                        at_top: run.start == 0,
-                        run,
-                        expanded: Cell::new(expanded),
-                    }
-                })
-                .collect()
-        };
-        *self.folds.borrow_mut() = folds;
         let count = d.changes.len();
         *self.diff.borrow_mut() = d;
         if self.current.get().is_some_and(|c| c >= count) {
@@ -1005,10 +968,13 @@ impl DiffView {
         for g in textdiff::align(&d) {
             let pane = if g.side == textdiff::Side::Orig { &self.left } else { &self.right };
             let line = g.after_line.map_or(0, |l| l as i32 + 1);
-            pane.space(line, g.lines as i32 * lh, true);
+            pane.space(line, g.lines as i32 * lh);
+        }
+        for p in [&self.left, &self.right] {
+            p.line_px.set(lh);
+            p.size_numbers();
         }
         drop(d);
-        self.paint_folds();
         self.paint_inline(&olines, &mlines);
         for p in [&self.left, &self.right] {
             p.hatch.queue_draw();
@@ -1016,135 +982,8 @@ impl DiffView {
         self.ruler.queue_draw();
     }
 
-    fn paint_folds(self: &Rc<Self>) {
-        let d = self.diff.borrow();
-        for pane in [&self.left, &self.right] {
-            for b in pane.bars.take() {
-                pane.overlay.remove_overlay(&b);
-            }
-            let buffer = pane.buffer();
-            let (s, e) = buffer.bounds();
-            buffer.remove_tag_by_name(FOLDED, &s, &e);
-        }
-        if !self.hide.is_active() {
-            return;
-        }
-        for (i, f) in self.folds.borrow().iter().enumerate() {
-            let hidden = f.hidden();
-            if hidden.is_empty() {
-                continue;
-            }
-            let orig_start = textdiff::orig_line(&d, hidden.start);
-            let orig = orig_start..orig_start + hidden.len() as u32;
-            for (pane, range) in [(&self.left, orig), (&self.right, hidden.clone())] {
-                pane.lines(range.clone(), FOLDED);
-                pane.space(range.end as i32, BAR_HEIGHT, false);
-                let bar = self.fold_bar(i, hidden.len() as u32);
-                bar.set_valign(gtk4::Align::Start);
-                bar.set_visible(false);
-                pane.overlay.add_overlay(&bar);
-                pane.bars.borrow_mut().push(bar);
-            }
-        }
-        drop(d);
-        self.schedule_place();
-    }
-
-    /// Position the fold bars on the next few frames, once the views have
-    /// laid out their new line heights.
-    fn schedule_place(self: &Rc<Self>) {
-        let weak = Rc::downgrade(self);
-        let frames = Cell::new(0);
-        self.root.add_tick_callback(move |_, _| {
-            let Some(v) = weak.upgrade() else { return glib::ControlFlow::Break };
-            v.place_bars(&v.left);
-            v.place_bars(&v.right);
-            frames.set(frames.get() + 1);
-            if frames.get() < 3 {
-                glib::ControlFlow::Continue
-            } else {
-                glib::ControlFlow::Break
-            }
-        });
-    }
-
-    fn fold_bar(self: &Rc<Self>, index: usize, hidden: u32) -> gtk4::Box {
-        let more = gtk4::Button::with_label(&format!("{hidden} hidden lines · show {}", SHOW_MORE.min(hidden)));
-        more.add_css_class("flat");
-        let all = gtk4::Button::with_label("Show all");
-        all.add_css_class("flat");
-        let weak = Rc::downgrade(self);
-        more.connect_clicked(move |_| {
-            if let Some(v) = weak.upgrade() {
-                v.expand_fold(index, Some(SHOW_MORE));
-            }
-        });
-        let weak = Rc::downgrade(self);
-        all.connect_clicked(move |_| {
-            if let Some(v) = weak.upgrade() {
-                v.expand_fold(index, None);
-            }
-        });
-        let bar = gtk4::Box::new(Orientation::Horizontal, 4);
-        bar.add_css_class("diff-fold-bar");
-        bar.set_widget_name(&format!("diff-fold-{index}"));
-        bar.set_height_request(BAR_HEIGHT);
-        bar.append(&more);
-        bar.append(&all);
-        bar
-    }
-
-    /// Put each fold bar in the space above the first line after its run.
-    fn place_bars(&self, pane: &Pane) {
-        let folds = self.folds.borrow();
-        let bars = pane.bars.borrow();
-        let left = std::ptr::eq(pane, Rc::as_ptr(&self.left));
-        let d = self.diff.borrow();
-        let mut b = bars.iter();
-        for f in folds.iter() {
-            let hidden = f.hidden();
-            if hidden.is_empty() {
-                continue;
-            }
-            let Some(bar) = b.next() else { break };
-            let line = if left { textdiff::orig_line(&d, hidden.end) } else { hidden.end };
-            let count = pane.buffer().line_count();
-            let at = if (line as i32) < count {
-                pane.line_box(line as i32).map(|(y, _)| y)
-            } else {
-                pane.line_box(count - 1).map(|(y, h)| y + h - BAR_HEIGHT as f64)
-            };
-            match at {
-                Some(y) if y > -(BAR_HEIGHT as f64) && y < pane.overlay.height() as f64 => {
-                    bar.set_margin_top(y.max(0.0) as i32);
-                    bar.set_visible(true);
-                }
-                _ => bar.set_visible(false),
-            }
-        }
-    }
-
-    pub fn expand_fold(self: &Rc<Self>, index: usize, lines: Option<u32>) {
-        if let Some(f) = self.folds.borrow().get(index) {
-            let e = match lines {
-                Some(n) => f.expanded.get().saturating_add(n),
-                None => u32::MAX,
-            };
-            f.expanded.set(e);
-        } else {
-            return;
-        }
-        self.paint();
-    }
-
-    fn refresh_folds(self: &Rc<Self>) {
-        self.paint();
-    }
-
     fn paint_inline(&self, olines: &[&str], mlines: &[&str]) {
         let d = self.diff.borrow();
-        let folds = self.folds.borrow();
-        let hide = self.hide.is_active();
         let mut rows = Vec::new();
         let mut text = String::new();
         let mut marks: Vec<(usize, &str)> = Vec::new();
@@ -1176,23 +1015,6 @@ impl DiffView {
             }
             if m >= mlines.len() as u32 {
                 break;
-            }
-            if hide {
-                if let Some((i, f)) = folds
-                    .iter()
-                    .enumerate()
-                    .find(|(_, f)| f.hidden().start == m && !f.hidden().is_empty())
-                {
-                    let h = f.hidden();
-                    rows.push(Row::Fold(i));
-                    text.push_str(&format!(
-                        "⋯ {} hidden lines · click to show {}\n",
-                        h.len(),
-                        SHOW_MORE.min(h.len() as u32)
-                    ));
-                    m = h.end;
-                    continue;
-                }
             }
             push_same(m, &mut rows, &mut text);
             m += 1;
@@ -1501,12 +1323,5 @@ mod tests {
         assert_eq!(position_label(None, 1), "1 change");
         assert_eq!(position_label(None, 7), "7 changes");
         assert_eq!(position_label(Some(1), 7), "2 of 7");
-    }
-
-    #[test]
-    fn folds_reveal_lines_next_to_the_change() {
-        assert_eq!(visible_fold(&(0..26), true, 20), 0..6, "top fold shows its end");
-        assert_eq!(visible_fold(&(33..60), false, 20), 53..60, "other folds show their start");
-        assert!(visible_fold(&(33..60), false, u32::MAX).is_empty());
     }
 }

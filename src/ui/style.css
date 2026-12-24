@@ -94,7 +94,15 @@ window, popover {
 .git-mark.git-modified { color: @warning_color; }
 .git-mark.git-added { color: @success_color; }
 .git-mark.git-deleted { color: @error_color; }
-.git-mark.git-folder { color: alpha(@warning_color, 0.8); }
+/* How many files changed in a closed folder. */
+.git-mark.git-count { color: @warning_color; }
+/* Names in the explorer, tinted like the letter. */
+.tree-name.git-modified { color: @warning_color; }
+.tree-name.git-added { color: @success_color; }
+.tree-name.git-deleted { color: @error_color; }
+/* Names and icons of files and folders git ignores. */
+.git-ignored { color: alpha(currentColor, 0.5); }
+.file-icon.git-ignored { opacity: 0.5; }
 .file-diff { font-size: 0.95em; }
 /* Source Control page (right panel) */
 .panel-switch { margin: 2px 0; }
@@ -124,6 +132,7 @@ window, popover {
 .scm-deleted { text-decoration: line-through; opacity: 0.7; }
 .scm-folder { padding: 2px 0 2px 18px; font-size: 0.9em; opacity: 0.7; }
 .scm-empty { padding: 24px 8px; }
+.scm-empty image { -gtk-icon-size: 32px; }
 
 /* Diff tabs */
 .diff-toolbar { padding: 4px 8px 4px 12px; border-bottom: 1px solid alpha(currentColor, 0.1); }
@@ -132,8 +141,6 @@ window, popover {
 .diff-stats { font-size: 0.85em; }
 .diff-position { font-feature-settings: "tnum"; font-size: 0.9em; opacity: 0.8; }
 .diff-ruler { border-left: 1px solid alpha(currentColor, 0.1); }
-.diff-fold-bar { background: alpha(currentColor, 0.06); border-top: 1px solid alpha(currentColor, 0.1); border-bottom: 1px solid alpha(currentColor, 0.1); padding-left: 48px; }
-.diff-fold-bar button { font-size: 0.85em; min-height: 22px; padding: 0 8px; color: @accent_color; }
 .diff-block-actions button { min-height: 18px; min-width: 18px; padding: 0; background: alpha(currentColor, 0.18); border-radius: 4px; }
 .diff-message { padding: 12px; }
 
@@ -144,36 +151,197 @@ window, popover {
   min-width: 26px;
   padding: 0;
 }
-.project-file-path {
-  font-size: 0.82em;
-  margin: 0 10px 6px;
+/* "Find files" with its "In files" switch: one field. */
+.project-find {
+  margin: var(--s2) var(--s2) var(--s1);
+  padding: 0 4px 0 0;
+  min-height: 30px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: @oxi_hover;
+  transition: border-color var(--t-fast) var(--ease), background-color var(--t-fast) var(--ease);
 }
+.project-find:focus-within {
+  border-color: alpha(@accent_color, 0.7);
+}
+.project-find entry {
+  min-height: 28px;
+  background: none;
+  box-shadow: none;
+  outline: none;
+}
+.project-find .find-in-files {
+  min-height: 22px;
+  padding: 0 7px;
+  border-radius: 5px;
+  font-size: 0.85em;
+  font-weight: 500;
+  color: @oxi_fg_2;
+}
+.project-find .find-in-files:checked {
+  background: alpha(@accent_bg_color, 0.25);
+  color: @window_fg_color;
+}
+/* The project's folder and branch, and what to add to it. */
+.project-row {
+  min-height: 30px;
+  padding: 0 6px 0 12px;
+}
+.project-title {
+  font-weight: 600;
+}
+.project-branch {
+  margin: 0 var(--s2);
+  font-size: 0.85em;
+  color: @oxi_fg_3;
+}
+.project-branch image {
+  -gtk-icon-size: 12px;
+}
+.project-row button {
+  min-width: 26px;
+  min-height: 26px;
+  padding: 0;
+  color: @oxi_fg_2;
+}
+.project-row button image {
+  -gtk-icon-size: 14px;
+}
+/* The tree. Rows of the list and the folders pinned above it look the same. */
 .project-files listview {
   background: transparent;
+  padding-bottom: var(--s3);
 }
-.project-files listview row {
+.project-files listview row,
+.tree-pinned-row {
   min-height: var(--row-h);
-  padding: 0 8px;
+  margin: 0 var(--s1);
+  padding: 0 4px 0 2px;
+  border-radius: var(--r2);
 }
-/* Names / Contents and "Find files" under the explorer header. */
-.project-tools {
-  padding: 0 var(--s2) var(--s2);
-  border-bottom: 1px solid @oxi_line;
+.file-tree row {
+  transition: background-color var(--t-fast) var(--ease);
 }
+.file-tree row:hover {
+  background: @oxi_hover;
+}
+.file-tree row:selected {
+  background: alpha(@accent_bg_color, 0.2);
+  color: inherit;
+}
+.project-files treeexpander {
+  border-spacing: 0;
+}
+.project-files treeexpander indent {
+  min-width: 14px;
+}
+.project-files treeexpander indent.no-arrow {
+  min-width: 16px;
+}
+.project-files treeexpander expander {
+  /* GTK draws the arrow as large as this box: 11px in a 16px slot. */
+  min-width: 11px;
+  min-height: 11px;
+  -gtk-icon-size: 11px;
+  padding: 0 3px 0 2px;
+  margin: 0;
+  -gtk-icon-source: -gtk-icontheme("go-next-symbolic");
+  color: @oxi_fg_3;
+  transition: -gtk-icon-transform var(--t-norm) var(--ease);
+}
+.project-files treeexpander expander:dir(ltr):checked,
+.project-files treeexpander expander:checked {
+  -gtk-icon-source: -gtk-icontheme("go-next-symbolic");
+  -gtk-icon-transform: rotate(90deg);
+}
+/* One line under every open folder, brighter for the selected row's own. */
+.project-files treeexpander indent.guide {
+  background: linear-gradient(alpha(@window_fg_color, 0.11), alpha(@window_fg_color, 0.11)) center / 1px 100% no-repeat;
+}
+.project-files treeexpander indent.guide-active {
+  background: linear-gradient(alpha(@window_fg_color, 0.4), alpha(@window_fg_color, 0.4)) center / 1px 100% no-repeat;
+}
+.tree-pinned {
+  padding-bottom: 0;
+  border-bottom: 1px solid @oxi_line_2;
+  box-shadow: 0 6px 10px -6px alpha(black, 0.5);
+}
+/* `@` and `…` of the row under the pointer. */
+.row-actions {
+  animation: row-actions var(--t-fast) var(--ease);
+}
+@keyframes row-actions { from { opacity: 0; } to { opacity: 1; } }
+.row-actions button {
+  min-width: 20px;
+  min-height: 20px;
+  padding: 0;
+  border-radius: 5px;
+  font-size: 0.92em;
+  font-weight: 600;
+  color: @oxi_fg_2;
+}
+.row-actions button:hover {
+  background: @oxi_line_2;
+  color: @window_fg_color;
+}
+/* A name being typed in its row. */
+.tree-entry {
+  min-height: 20px;
+  padding: 0 5px;
+  border-radius: var(--r1);
+  background: @view_bg_color;
+  outline: none;
+  box-shadow: 0 0 0 1.5px @accent_color;
+}
+.tree-entry.error {
+  box-shadow: 0 0 0 1.5px @error_color;
+}
+.file-menu button {
+  min-width: 190px;
+  min-height: 28px;
+  padding: 0 10px;
+  font-weight: normal;
+}
+.file-menu separator {
+  margin: 4px 6px;
+}
+.file-menu-key {
+  font-size: 0.85em;
+}
+/* Lines found with "In files", under the file they are in. */
 .project-results {
   background: transparent;
 }
 .project-results > row {
   min-height: var(--row-h);
-  padding: 3px 8px;
-  border-radius: var(--r1);
+  margin: 0 var(--s1);
+  padding: 0 8px;
+  border-radius: var(--r2);
+}
+.project-results > row:selected {
+  background: alpha(@accent_bg_color, 0.2);
+  color: inherit;
+}
+.project-results > row.project-result-file {
+  margin-top: var(--s1);
 }
 .project-result-sub {
   font-size: var(--fs1);
+  color: @oxi_fg_3;
+}
+.project-result-text {
+  font-size: 0.92em;
+}
+.project-result-count {
+  padding: 0 7px;
+  border-radius: 999px;
+  background: @oxi_line_2;
+  font-size: 0.8em;
 }
 .project-results-note {
-  padding: var(--s3) var(--s3) var(--s1);
+  padding: var(--s1) 14px var(--s2);
   font-size: var(--fs2);
+  color: @oxi_fg_2;
 }
 /* A workspace card's branch and folder line. */
 .ws-meta {

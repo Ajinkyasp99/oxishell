@@ -1,6 +1,6 @@
 //! Line and character diffs for the split diff view: which lines changed,
-//! which characters inside them, how to align the two sides, which
-//! unchanged runs to fold, and how to apply or revert one change.
+//! which characters inside them, how to align the two sides,
+//! and how to apply or revert one change.
 //!
 //! Pure and OS-independent; built on the `similar` crate.
 
@@ -145,25 +145,6 @@ pub fn align(d: &Diff) -> Vec<Gap> {
             } else {
                 None
             }
-        })
-        .collect()
-}
-
-/// Unchanged runs of the modified side to fold, keeping `context` lines
-/// next to every change, and only where at least `min` lines would hide.
-pub fn folds(d: &Diff, context: u32, min: u32) -> Vec<Range<u32>> {
-    let mut runs = Vec::new();
-    let mut start = 0;
-    for c in &d.changes {
-        runs.push((start, c.modi.start, start > 0, true));
-        start = c.modi.end;
-    }
-    runs.push((start, d.modi_lines, !d.changes.is_empty(), false));
-    runs.into_iter()
-        .filter_map(|(s, e, after_change, before_change)| {
-            let s = if after_change { s + context } else { s };
-            let e = if before_change { e.saturating_sub(context) } else { e };
-            (e > s && e - s >= min).then_some(s..e)
         })
         .collect()
 }
@@ -387,15 +368,6 @@ mod tests {
             let sum = |s: Side| gaps.iter().filter(|g| g.side == s).map(|g| g.lines).sum::<u32>();
             assert_eq!(d.orig_lines + sum(Side::Orig), d.modi_lines + sum(Side::Modi), "{a:?} vs {b:?}");
         }
-    }
-
-    #[test]
-    fn folds_keep_three_lines_of_context_and_skip_short_runs() {
-        let a: String = (0..40).map(|i| format!("{i}\n")).collect();
-        let b = a.replace("20\n", "twenty\n");
-        let d = diff(&a, &b, &Options::default());
-        assert_eq!(folds(&d, 3, 3), vec![0..17, 24..40]);
-        assert!(folds(&diff("a\nb\n", "a\nc\n", &Options::default()), 3, 3).is_empty());
     }
 
     #[test]
