@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::ffi::{c_int, c_void, CStr};
 use std::mem::{size_of, zeroed};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
@@ -300,4 +300,84 @@ pub fn reduce_motion() -> bool {
         .ok()
         .filter(|o| o.status.success())
         .is_some_and(|o| crate::platform::parse_defaults_bool(&String::from_utf8_lossy(&o.stdout)))
+}
+/// The few Objective-C runtime calls `trash_item` needs.
+mod objc {
+    use std::ffi::{c_char, c_void};
+
+    pub type Id = *mut c_void;
+
+    #[link(name = "objc")]
+    unsafe extern "C" {
+        pub fn objc_getClass(name: *const c_char) -> Id;
+        pub fn sel_registerName(name: *const c_char) -> *const c_void;
+        /// Called only through a pointer cast to the method's real signature.
+        pub fn objc_msgSend();
+        pub fn objc_autoreleasePoolPush() -> *mut c_void;
+        pub fn objc_autoreleasePoolPop(pool: *mut c_void);
+    }
+
+    #[link(name = "Foundation", kind = "framework")]
+    unsafe extern "C" {}
+}
+
+/// Move `path` to the Trash with `NSFileManager`, as Finder does. Returns where
+/// it is now, if macOS says so. Blocking; works on any thread.
+pub fn trash_item(path: &Path) -> Result<Option<PathBuf>, String> {
+    use objc::*;
+    use std::ffi::c_char;
+    use std::os::unix::ffi::OsStrExt;
+
+    let bytes = path.as_os_str().as_bytes();
+    let send = objc_msgSend as *const c_void;
+    // SAFETY: each cast gives objc_msgSend the C signature of the method called
+    // with it: `id (id, SEL)`, `id (id, SEL, id)`, `id (id, SEL, const char *,
+    // NSUInteger)`, `BOOL (id, SEL, id, id *, id *)` and `const char * (id,
+    // SEL)`. Messages to nil return nil. Every object is autoreleased, so it
+    // lives until the pool is popped, after the last use; the returned C strings
+    // are copied before that.
+    unsafe {
+        let get: unsafe extern "C" fn(Id, *const c_void) -> Id = std::mem::transmute(send);
+        let with: unsafe extern "C" fn(Id, *const c_void, Id) -> Id = std::mem::transmute(send);
+        let from_bytes: unsafe extern "C" fn(Id, *const c_void, *const c_char, usize) -> Id = std::mem::transmute(send);
+        let trash: unsafe extern "C" fn(Id, *const c_void, Id, *mut Id, *mut Id) -> bool = std::mem::transmute(send);
+        let chars: unsafe extern "C" fn(Id, *const c_void) -> *const c_char = std::mem::transmute(send);
+        let sel = |name: &CStr| sel_registerName(name.as_ptr());
+
+        let pool = objc_autoreleasePoolPush();
+        let manager = get(objc_getClass(c"NSFileManager".as_ptr()), sel(c"defaultManager"));
+        let name = from_bytes(
+            manager,
+            sel(c"stringWithFileSystemRepresentation:length:"),
+            bytes.as_ptr().cast(),
+            bytes.len(),
+        );
+        let url = if name.is_null() {
+            std::ptr::null_mut()
+        } else {
+            with(objc_getClass(c"NSURL".as_ptr()), sel(c"fileURLWithPath:"), name)
+        };
+        let (mut now, mut error): (Id, Id) = (std::ptr::null_mut(), std::ptr::null_mut());
+        let done = !url.is_null() && trash(manager, sel(c"trashItemAtURL:resultingItemURL:error:"), url, &mut now, &mut error);
+        let result = if done {
+            let place = chars(now, sel(c"fileSystemRepresentation"));
+            Ok((!place.is_null()).then(|| PathBuf::from(std::ffi::OsStr::from_bytes(CStr::from_ptr(place).to_bytes()))))
+        } else {
+            let text = chars(get(error, sel(c"localizedDescription")), sel(c"UTF8String"));
+            Err(if text.is_null() {
+                "macOS refused".to_string()
+            } else {
+                CStr::from_ptr(text).to_string_lossy().into_owned()
+            })
+        };
+        objc_autoreleasePoolPop(pool);
+        result
+    }
+}
+
+/// Show `path` selected in Finder.
+pub fn reveal_in_finder(path: &Path) -> std::io::Result<()> {
+    let mut child = Command::new("/usr/bin/open").arg("-R").arg(path).spawn()?;
+    std::thread::spawn(move || child.wait());
+    Ok(())
 }

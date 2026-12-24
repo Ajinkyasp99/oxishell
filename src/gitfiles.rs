@@ -1,11 +1,12 @@
 //! Per-file git status and diffs for the file explorer.
 //!
-//! `git` runs only when asked (explorer opened or refreshed, a file saved, an
-//! agent finished its turn, the window regained focus): there is no polling.
+//! `git` runs only when asked (explorer opened, a file saved, an open folder or
+//! git's index changed on disk, an agent finished its turn, the window regained
+//! focus): there is no polling.
 //! Both commands use `GIT_OPTIONAL_LOCKS=0` so they never contend with the
 //! user's own git commands. The parsers are pure and tested on every OS.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -59,22 +60,33 @@ impl Mark {
 pub struct Status {
     /// Absolute paths. An untracked folder is listed once, as the folder.
     files: HashMap<PathBuf, Mark>,
+    /// Absolute paths git ignores. An ignored folder is listed once, as the folder.
+    ignored: HashSet<PathBuf>,
 }
 
 impl Status {
+    /// `.gitignore` (or another exclude file) covers `path` or a folder holding it.
+    pub fn is_ignored(&self, path: &Path) -> bool {
+        !self.ignored.is_empty() && path.ancestors().any(|a| self.ignored.contains(a))
+    }
+
     /// The mark of `path`: its own, or that of an untracked folder holding it.
+    /// An ignored path in an untracked folder has none.
     pub fn file(&self, path: &Path) -> Option<Mark> {
         if let Some(m) = self.files.get(path) {
             return Some(*m);
+        }
+        if self.is_ignored(path) {
+            return None;
         }
         path.ancestors()
             .skip(1)
             .find_map(|a| self.files.get(a).filter(|m| **m == Mark::Untracked).copied())
     }
 
-    /// A folder contains a change somewhere below it.
-    pub fn folder_changed(&self, dir: &Path) -> bool {
-        self.files.keys().any(|p| p != dir && p.starts_with(dir))
+    /// How many changes git reports below folder `dir` (a new folder is one).
+    pub fn changed_under(&self, dir: &Path) -> usize {
+        self.files.keys().filter(|p| *p != dir && p.starts_with(dir)).count()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -90,7 +102,12 @@ impl Status {
             .into_iter()
             .filter_map(|(p, m)| Some((to.join(p.strip_prefix(from).ok()?), m)))
             .collect();
-        Status { files }
+        let ignored = self
+            .ignored
+            .into_iter()
+            .filter_map(|p| Some(to.join(p.strip_prefix(from).ok()?)))
+            .collect();
+        Status { files, ignored }
     }
 }
 
@@ -101,6 +118,7 @@ pub const CSS_CLASSES: [&str; 3] = ["git-modified", "git-added", "git-deleted"];
 /// repository root). Renames and copies carry the old path as an extra entry.
 pub fn parse_porcelain_z(top: &Path, out: &[u8]) -> Status {
     let mut files = HashMap::new();
+    let mut ignored = HashSet::new();
     let mut fields = out.split(|b| *b == 0);
     while let Some(entry) = fields.next() {
         if entry.len() < 4 || entry[2] != b' ' {
@@ -115,11 +133,13 @@ pub fn parse_porcelain_z(top: &Path, out: &[u8]) -> Status {
         if rel.is_empty() {
             continue;
         }
-        if let Some(mark) = Mark::from_xy(x, y) {
+        if (x, y) == (b'!', b'!') {
+            ignored.insert(top.join(rel));
+        } else if let Some(mark) = Mark::from_xy(x, y) {
             files.insert(top.join(rel), mark);
         }
     }
-    Status { files }
+    Status { files, ignored }
 }
 
 fn git(dir: &Path) -> Command {
@@ -140,13 +160,38 @@ pub fn toplevel(dir: &Path) -> Option<PathBuf> {
     (out.status.success() && !s.is_empty()).then(|| PathBuf::from(s))
 }
 
+/// The branch checked out in `dir`, or the short commit when there is none. Blocking.
+pub fn branch(dir: &Path) -> Option<String> {
+    let run = |args: &[&str]| {
+        let out = git(dir).args(args).output().ok().filter(|o| o.status.success())?;
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        (!s.is_empty()).then_some(s)
+    };
+    run(&["symbolic-ref", "--short", "-q", "HEAD"]).or_else(|| run(&["rev-parse", "--short", "HEAD"]))
+}
+
+/// Where the repository at `top` keeps its index and HEAD: `.git`, or the
+/// folder it names in a worktree or submodule.
+pub fn git_dir(top: &Path) -> PathBuf {
+    let dot = top.join(".git");
+    if dot.is_dir() {
+        return dot;
+    }
+    std::fs::read_to_string(&dot)
+        .ok()
+        .and_then(|s| s.strip_prefix("gitdir:").map(|p| top.join(p.trim())))
+        .unwrap_or(dot)
+}
+
 /// Status of the repository holding `dir`; empty outside a repository. Blocking.
 pub fn status(dir: &Path) -> Status {
     let Some(top) = toplevel(dir) else {
         return Status::default();
     };
     match git(&top)
-        .args(["status", "--porcelain=v1", "-z", "--untracked-files=normal"])
+        // "matching" lists what the ignore patterns name, and does not look
+        // inside an ignored folder. A tracked file is never ignored.
+        .args(["status", "--porcelain=v1", "-z", "--untracked-files=normal", "--ignored=matching"])
         .output()
     {
         Ok(out) if out.status.success() => parse_porcelain_z(&top, &out.stdout),
@@ -257,10 +302,26 @@ mod tests {
         let s = parse_porcelain_z(Path::new("/repo"), b"?? scratch/\0 M src/ui/x.rs\0");
         assert_eq!(s.file(Path::new("/repo/scratch")), Some(Mark::Untracked));
         assert_eq!(s.file(Path::new("/repo/scratch/deep/a.txt")), Some(Mark::Untracked));
-        assert!(s.folder_changed(Path::new("/repo/src")));
-        assert!(s.folder_changed(Path::new("/repo/src/ui")));
-        assert!(!s.folder_changed(Path::new("/repo/docs")));
-        assert!(!s.folder_changed(Path::new("/repo/src/ui/x.rs")), "a file is not its own folder");
+        assert_eq!(s.changed_under(Path::new("/repo/src")), 1);
+        assert_eq!(s.changed_under(Path::new("/repo/src/ui")), 1);
+        assert_eq!(s.changed_under(Path::new("/repo")), 2);
+        assert_eq!(s.changed_under(Path::new("/repo/docs")), 0);
+        assert_eq!(s.changed_under(Path::new("/repo/src/ui/x.rs")), 0, "a file is not its own folder");
+    }
+
+    #[test]
+    fn ignored_paths_cover_what_is_inside_and_carry_no_letter() {
+        let s = parse_porcelain_z(Path::new("/real"), b"?? new/\0!! target/\0!! new/a.log\0!! .env\0");
+        let s = s.rebase(Path::new("/real"), Path::new("/link"));
+        for p in ["/link/target", "/link/target/debug/x", "/link/.env", "/link/new/a.log"] {
+            assert!(s.is_ignored(Path::new(p)), "{p}");
+            assert_eq!(s.file(Path::new(p)), None, "{p}");
+        }
+        for p in ["/link", "/link/new", "/link/new/a.txt", "/link/targets", "/real/target"] {
+            assert!(!s.is_ignored(Path::new(p)), "{p}");
+        }
+        assert_eq!(s.file(Path::new("/link/new/a.txt")), Some(Mark::Untracked));
+        assert_eq!(s.changed_under(Path::new("/link/target")), 0);
     }
 
     #[test]
@@ -269,7 +330,7 @@ mod tests {
         let s = s.rebase(Path::new("/real/repo/app"), Path::new("/home/me/link"));
         assert_eq!(s.file(Path::new("/home/me/link/x.rs")), Some(Mark::Modified));
         assert_eq!(s.file(Path::new("/real/repo/other/y.rs")), None, "outside the opened root");
-        assert!(!s.folder_changed(Path::new("/home/me/other")));
+        assert_eq!(s.changed_under(Path::new("/home/me/other")), 0);
     }
 
     #[test]

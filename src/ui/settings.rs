@@ -1131,14 +1131,6 @@ fn scm_page(cfg: &Config, ap: &Ap) -> adw::PreferencesPage {
     switch(
         &diff,
         ap,
-        "Hide unchanged regions",
-        "Fold long runs of unchanged lines, keeping three lines around each change",
-        cfg.git.hide_unchanged,
-        |c, v| c.git.hide_unchanged = v,
-    );
-    switch(
-        &diff,
-        ap,
         "Ignore trim whitespace",
         "Lines that differ only in leading or trailing spaces count as unchanged",
         cfg.git.ignore_whitespace,

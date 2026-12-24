@@ -63,7 +63,6 @@ command = ""             # used by Open in External Editor for terminal file lin
 smart_commit = "ask"     # Commit with nothing staged: "ask", "always" (stage all and commit) or "never"
 confirm_discard = true   # ask before discarding changes (untracked files go to the Trash)
 diff_layout = "auto"     # "auto" (inline below 800 px), "side-by-side" or "inline"
-hide_unchanged = true    # fold long runs of unchanged lines, keeping 3 lines around each change
 ignore_whitespace = false # lines that differ only in leading/trailing whitespace count as equal
 default_view = "list"    # Changes list: "list" (folder path beside each name) or "tree"
 

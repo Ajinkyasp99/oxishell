@@ -13,7 +13,8 @@
  │ editor.rs   editor + diff tabs: GtkSourceView, save/autosave, preview/pin    │
  │ file_view.rs image + read-only table viewers in file tabs, auto-reload       │
  │ diff_view.rs side-by-side/inline diff: aligned views, folds, ruler, blocks   │
- │ project_files.rs right panel: explorer tree, Find files, Source Control page │
+ │ project_files.rs right panel: explorer, Find files, Source Control page      │
+ │ file_tree.rs the explorer's tree: rows, pinned folders, names typed in place │
  │ scm_panel.rs Source Control: branch/sync, commit box, groups, row actions    │
  │ usage_footer.rs  status-bar usage, popover, flyouts; activity.rs stats       │
  │ pane.rs     VTE terminal per pane (owns PTY + child), search, lifecycle      │
@@ -88,6 +89,14 @@
   zoomable widget (GTK decodes via gdk-pixbuf; WebP via the `image` crate) and tables in a `GtkColumnView`.
   A viewer is one more page of an `editor::Doc`, so tabs, preview/pin and Open with Default App are shared;
   it watches its file with `gio::FileMonitor` and keeps the last good content while a rewrite is half done.
+- Project explorer: `filetree.rs` (GTK-free) lists folders in people's order, joins chains of single folders,
+  picks the pinned parents, and creates and renames without ever replacing a file. `ui/file_tree.rs` is one
+  `GtkListView` over a `GtkTreeListModel`, used for the project and for name results; it reports what the user
+  asks for as an `Action` that `project_files.rs` carries out. Every open folder has a `gio::FileMonitor`, and a
+  new listing touches only the rows that differ, so open folders and the selection stay. `ui/slide.rs` wraps the
+  list and, for 180 ms after rows come or go, draws it in moving parts over an image of the old rows.
+- `trash.rs` moves to the trash and back: GIO and the `.trashinfo` file on Linux, `NSFileManager` on macOS
+  (as Finder does it; it also returns where the item went, for Undo).
 - Refresh never polls: the Source Control page watches `.git/index`, `.git/HEAD` and `.git/refs` with
   `gio::FileMonitor` (inotify on Linux, FSEvents/kqueue on macOS) besides the explorer's triggers.
 

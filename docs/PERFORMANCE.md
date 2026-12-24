@@ -129,6 +129,7 @@ of this change, one run each unless noted. Nothing here was measured on macOS.
   (125.1 MB without, 132.3 MB with, two runs each), because GTK keeps rendered copies of each page's
   terminals. Workspaces switch at once; the sidebar and the file panel fade instead.
 - **Pane-tab crossfade was dropped** too: it kept the previous tab's terminal drawing during the fade.
-- **Git letters in the explorer** run one `git status` when the explorer opens or refreshes, after a save,
-  when an agent finishes a turn and when the window becomes active, never on a timer. The child-process
+- **Git letters and grey ignored names in the explorer** share one `git status`, when the explorer opens, after a save,
+  when an agent finishes a turn and when the window becomes active, never on a timer. Since 2026-12-24 also after a
+  change in an open folder or to git's index, at most once in 2 seconds and only while the explorer is on screen. The child-process
   count of an idle pane in a git repository is unchanged (3 per minute).

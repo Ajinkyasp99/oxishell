@@ -181,8 +181,10 @@ pub struct Git {
     pub confirm_discard: bool,
     /// "auto" (inline below 800 px), "side-by-side" or "inline".
     pub diff_layout: String,
-    /// Fold long runs of unchanged lines in diffs.
-    pub hide_unchanged: bool,
+    /// Up to 1.4: fold unchanged lines in diffs. Still read, so older files
+    /// load; diffs always show the whole file and it is not written back.
+    #[serde(default, rename = "hide_unchanged", skip_serializing)]
+    pub legacy_hide_unchanged: Option<toml::Value>,
     /// Lines that differ only in leading or trailing whitespace are equal.
     pub ignore_whitespace: bool,
     /// Changes list: "list" or "tree".
@@ -195,7 +197,7 @@ impl Default for Git {
             smart_commit: "ask".into(),
             confirm_discard: true,
             diff_layout: "auto".into(),
-            hide_unchanged: true,
+            legacy_hide_unchanged: None,
             ignore_whitespace: false,
             default_view: "list".into(),
         }
@@ -684,13 +686,20 @@ mod tests {
             (c.git.smart_commit.as_str(), c.git.diff_layout.as_str(), c.git.default_view.as_str()),
             ("ask", "auto", "list")
         );
-        assert!(c.git.confirm_discard && c.git.hide_unchanged && !c.git.ignore_whitespace);
+        assert!(c.git.confirm_discard && !c.git.ignore_whitespace);
         assert!(Config::parse("[git]\nsmart_commit = \"maybe\"").is_err());
         assert!(Config::parse("[git]\ndiff_layout = \"stacked\"").is_err());
         assert!(Config::parse("[git]\ndefault_view = \"grid\"").is_err());
         assert!(Config::parse("[git]\nsmartcommit = \"ask\"").is_err());
         let c = Config::parse("[git]\nsmart_commit = \"always\"\ndiff_layout = \"inline\"\ndefault_view = \"tree\"").unwrap();
         assert_eq!((c.git.smart_commit.as_str(), c.git.diff_layout.as_str()), ("always", "inline"));
+    }
+
+    #[test]
+    fn the_old_diff_folding_setting_still_loads_and_is_dropped_on_save() {
+        let c = Config::parse("[git]\nhide_unchanged = true\nignore_whitespace = true").unwrap();
+        assert!(c.git.ignore_whitespace);
+        assert!(!toml::to_string(&c).unwrap().contains("hide_unchanged"));
     }
 
     #[test]
