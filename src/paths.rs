@@ -23,6 +23,11 @@ pub fn state_dir() -> PathBuf {
     xdg("XDG_STATE_HOME", ".local/state").join("oxishell")
 }
 
+/// Downloaded parts of oxishell (language servers).
+pub fn data_dir() -> PathBuf {
+    xdg("XDG_DATA_HOME", ".local/share").join("oxishell")
+}
+
 /// Directory for the control socket: `$XDG_RUNTIME_DIR/oxishell`, or
 /// `/tmp/oxishell-<uid>` when no runtime dir exists. On macOS, which has no
 /// runtime dir, the per-user private `$TMPDIR` (`/var/folders/…/T/`) is used

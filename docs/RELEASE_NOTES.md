@@ -1,5 +1,13 @@
 # Release notes
 
+## Unreleased
+
+- **Go to definition.** Ctrl-click a name in a Python, JavaScript or TypeScript file (⌘-click on macOS), or press
+  F12, to open where it is defined: in your project, an installed package or the standard library. On the
+  definition itself it goes to where the name is used. Hold Ctrl/⌘ over a name for its signature and documentation,
+  and return with Ctrl+Alt+− (⌃− on macOS). The first jump asks before it downloads a language server, which needs
+  Node.js.
+
 ## 1.4.0 — 2026-12-21
 
 - **Agent status.** If Codex, Claude Code, or Grok Build goes silent without reporting completion,

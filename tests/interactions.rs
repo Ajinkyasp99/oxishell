@@ -8498,3 +8498,245 @@ fn file_viewers_show_images_tables_and_reload_from_disk() {
         screenshot(&h.app.window, "file-viewers-other");
     });
 }
+
+/// Put the fake language server where the downloaded Pyright would be.
+fn install_fake_pyright() {
+    let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap());
+    let lock = include_str!("../src/lsp/locks/python/package.json");
+    let version = lock.split("\"pyright\": \"").nth(1).unwrap().split('"').next().unwrap();
+    let dir = data.join(format!("oxishell/language-servers/python-{version}/node_modules/pyright"));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("langserver.index.js"), include_str!("fixtures/fake-lsp.js")).unwrap();
+}
+
+/// Open `name` from the explorer's Find files box.
+fn open_from_explorer(h: &Harness, page: &gtk4::Widget, name: &str) {
+    if !widgets(page).iter().any(|w| w.widget_name() == "project-find" && w.is_mapped()) {
+        h.app.run_action("explore-project");
+    }
+    let find = named_widget(page, "project-find").downcast::<gtk4::SearchEntry>().unwrap();
+    assert!(wait_until(&|| find.is_mapped(), 6));
+    find.set_text(name);
+    let results = named_widget(page, "project-results");
+    assert!(wait_until(
+        &|| results.is_mapped() && label_texts(&results).iter().any(|l| l.contains(name)),
+        6
+    ));
+    pump(200);
+    find.emit_by_name::<()>("activate", &[]);
+    assert!(wait_until(&|| shown_editor(page).is_some_and(|e| e.is_editable()), 6));
+    pump(200);
+}
+
+/// Move the pointer onto character `col` of `line` in the shown editor.
+fn point_at_text(h: &Harness, view: &gtk4::TextView, line: i32, col: i32) {
+    let at = view.iter_location(&view.buffer().iter_at_line_offset(line, col).unwrap());
+    let (x, y) = view.buffer_to_window_coords(gtk4::TextWindowType::Widget, at.x() + at.width() / 2, at.y() + at.height() / 2);
+    let p = view
+        .compute_point(&h.app.window, &gtk4::graphene::Point::new(x as f32, y as f32))
+        .unwrap();
+    xdo(&[
+        "mousemove",
+        "--window",
+        &h.window,
+        &(p.x() as i32).to_string(),
+        &(p.y() as i32).to_string(),
+    ]);
+    pump(60);
+}
+
+fn selected_text(view: &gtk4::TextView) -> Option<(i32, String)> {
+    let (a, b) = view.buffer().selection_bounds()?;
+    Some((a.line(), view.buffer().text(&a, &b, true).to_string()))
+}
+
+#[test]
+fn ctrl_click_goes_to_the_definition_and_back() {
+    if !have_input() {
+        return;
+    }
+    if Command::new("node").arg("--version").output().is_err() {
+        eprintln!("SKIPPED: the fake language server needs node");
+        return;
+    }
+    gtk4::test_synced(|| {
+        install_fake_pyright();
+        let h = Harness::new("definition");
+        let repo = h.root.join("home/nav");
+        let library = h.root.join("env/site-packages/ext.py");
+        for dir in [&repo, &library.parent().unwrap().to_path_buf()] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        assert!(Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+        std::fs::write(&library, "x = 0\ndef outside").unwrap();
+        std::env::set_var("FAKE_LSP_LIBRARY", &library);
+        std::fs::write(repo.join("lib.py"), "# a\n\ndef helper():\n    pass\n\ndef two():\n    pass\n").unwrap();
+        std::fs::write(repo.join("other.py"), "def two():\n    pass\n").unwrap();
+        std::fs::write(repo.join("main.py"), "x = 1\nhelper()\ntwo()\noutside()\nmissing()\n").unwrap();
+        std::fs::write(repo.join("web.js"), "widget();\n").unwrap();
+        h.app.new_workspace(Some("nav"), Some(repo.clone())).unwrap();
+        let page = h.app.stack.visible_child().unwrap();
+        open_from_explorer(&h, &page, "main.py");
+        let tabs = || file_tabs(&page).into_iter().map(|(n, _)| n).collect::<Vec<_>>();
+        let main = shown_editor(&page).unwrap();
+
+        // Ctrl over a name: underlined, with its signature. Letting go hides both.
+        let hint = named_widget(&main, "nav-hint");
+        let underlined = || {
+            main.buffer()
+                .iter_at_line_offset(1, 1)
+                .unwrap()
+                .tags()
+                .iter()
+                .any(|t| t.is_underline_set())
+        };
+        point_at_text(&h, &main, 1, 2);
+        pump(300);
+        assert!(!hint.is_mapped() && !underlined(), "nothing without Ctrl");
+        xdo(&["keydown", "ctrl"]);
+        assert!(wait_until(&|| hint.is_mapped() && underlined(), 8), "Ctrl shows the link");
+        assert!(
+            label_texts(&hint).contains(&"function helper()".to_string()),
+            "{:?}",
+            label_texts(&hint)
+        );
+        assert!(label_texts(&hint).contains(&"About helper.".to_string()));
+        screenshot(&h.app.window, "definition-hover");
+        screenshot(&hint, "definition-hover-box");
+        xdo(&["keyup", "ctrl"]);
+        assert!(wait_until(&|| !hint.is_mapped() && !underlined(), 3), "gone without Ctrl");
+
+        // A plain click still only places the cursor.
+        xdo(&["click", "1"]);
+        pump(300);
+        assert_eq!(tabs(), ["main.py"]);
+        assert_eq!(main.buffer().iter_at_mark(&main.buffer().get_insert()).line(), 1);
+
+        // Ctrl+click: the definition, selected, in a preview tab. Main was opened
+        // as a preview; keep it so there are two.
+        let ctrl_click = |line: i32, col: i32| {
+            let view = shown_editor(&page).unwrap();
+            point_at_text(&h, &view, line, col);
+            xdo(&["keydown", "ctrl"]);
+            xdo(&["click", "1"]);
+            xdo(&["keyup", "ctrl"]);
+        };
+        let selection = || shown_editor(&page).and_then(|v| selected_text(&v));
+        ctrl_click(1, 2);
+        assert!(wait_until(&|| selection() == Some((2, "helper".into())), 8), "{:?}", selection());
+        assert!(shown_editor(&page).unwrap().is_editable(), "a project file");
+
+        // Back with the shortcut: the place that was clicked.
+        xdo(&["key", "ctrl+alt+minus"]);
+        let line = || {
+            let b = shown_editor(&page).map(|v| v.buffer())?;
+            Some((
+                b.iter_at_mark(&b.get_insert()).line(),
+                b.text(&b.start_iter(), &b.end_iter(), true).starts_with("x = 1"),
+            ))
+        };
+        assert!(wait_until(&|| line() == Some((1, true)), 6), "{:?}", line());
+
+        // F12 at the cursor does the same; on the definition it goes to the use.
+        pump(300);
+        xdo(&["key", "F12"]);
+        assert!(wait_until(&|| selection() == Some((2, "helper".into())), 8));
+        pump(300);
+        xdo(&["key", "F12"]);
+        assert!(wait_until(&|| selection() == Some((1, "helper".into())), 8), "{:?}", selection());
+
+        // Two definitions: a list.
+        pump(300);
+        ctrl_click(2, 1);
+        let list = || {
+            widgets(&page)
+                .into_iter()
+                .find(|w| w.widget_name() == "nav-results" && w.is_mapped())
+        };
+        assert!(wait_until(&|| list().is_some(), 8));
+        let texts = label_texts(&list().unwrap());
+        assert!(
+            texts.contains(&"lib.py:6".to_string()) && texts.contains(&"other.py:1".to_string()),
+            "{texts:?}"
+        );
+        pump(200);
+        let popover = list().unwrap().ancestor(gtk4::Popover::static_type()).unwrap();
+        screenshot(&popover.first_child().unwrap(), "definition-list");
+        xdo(&["key", "Down"]);
+        xdo(&["key", "Return"]);
+        assert!(wait_until(&|| selection() == Some((0, "two".into())), 8), "{:?}", selection());
+        assert!(wait_until(&|| list().is_none(), 3));
+
+        // A package's file is read-only, until it is opened by hand.
+        xdo(&["key", "ctrl+alt+minus"]);
+        assert!(wait_until(&|| line() == Some((2, true)), 6), "{:?}", line());
+        pump(300);
+        ctrl_click(3, 2);
+        assert!(wait_until(&|| selection() == Some((1, "outside".into())), 8), "{:?}", selection());
+        assert!(!shown_editor(&page).unwrap().is_editable());
+        let status = named_widget(&shown_doc(&page), "project-edit-status")
+            .downcast::<gtk4::Label>()
+            .unwrap();
+        assert_eq!((status.is_visible(), status.label().as_str()), (true, "Read-only"));
+        screenshot(&h.app.window, "definition-library");
+        xdo(&["type", "zz"]);
+        pump(1500);
+        assert_eq!(std::fs::read_to_string(&library).unwrap(), "x = 0\ndef outside");
+
+        // No definition: says so and stays.
+        xdo(&["key", "ctrl+alt+minus"]);
+        assert!(wait_until(&|| line() == Some((3, true)), 6));
+        pump(300);
+        ctrl_click(4, 2);
+        let said = |text: &str| label_texts(&h.app.window).iter().any(|l| l.contains(text));
+        assert!(wait_until(&|| said("No definition found for missing"), 8));
+
+        // No server for this language yet: a hover downloads nothing, a click asks.
+        open_from_explorer(&h, &page, "web.js");
+        let web = shown_editor(&page).unwrap();
+        point_at_text(&h, &web, 0, 2);
+        xdo(&["keydown", "ctrl"]);
+        pump(500);
+        assert!(h.app.window.visible_dialog().is_none());
+        xdo(&["keyup", "ctrl"]);
+        ctrl_click(0, 2);
+        assert!(wait_until(&|| h.app.window.visible_dialog().is_some(), 6));
+        pump(400);
+        screenshot(&h.app.window, "definition-setup");
+        let dialog = h.app.window.visible_dialog().unwrap().downcast::<adw::AlertDialog>().unwrap();
+        assert!(dialog.heading().unwrap().contains("JavaScript and TypeScript"));
+        close_dialog(&h, &dialog);
+
+        // Closing a tab while its answer is on the way.
+        open_from_explorer(&h, &page, "main.py");
+        ctrl_click(1, 2);
+        h.app.run_action("close-pane");
+        pump(800);
+    });
+}
+
+#[test]
+fn f12_reaches_the_terminal_program() {
+    if !have_input() {
+        return;
+    }
+    gtk4::test_synced(|| {
+        let h = Harness::new("f12");
+        let term = h.app.inner.borrow().panes.values().next().unwrap().term.clone();
+        let text = || term.text_format(vte4::Format::Text).unwrap_or_default().to_string();
+        assert!(wait_until(&|| !text().trim().is_empty(), 8));
+        h.point(&term);
+        xdo(&["click", "1"]);
+        xdo(&["type", "cat -v\n"]);
+        pump(500);
+        xdo(&["key", "F12"]);
+        assert!(wait_until(&|| text().contains("^[[24~"), 5), "{}", text());
+        xdo(&["key", "ctrl+c"]);
+        pump(200);
+    });
+}

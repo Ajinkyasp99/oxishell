@@ -122,7 +122,8 @@ fi
 /// the command block's separator and header.
 ///
 /// The env file's third line is the last exit status: its modification time
-/// tells oxishell when a command finished, and the status how.
+/// tells oxishell when a command finished, and the status how. Lines four and
+/// five are the full paths of the virtualenv and the conda environment.
 pub const BASH_PROMPT_COMMAND: &str = concat!(
     r#"__oxishell_status=$?; "#,
     codex_pane_hook!(),
@@ -140,7 +141,7 @@ pub const BASH_PROMPT_COMMAND: &str = concat!(
     r#"if [ -n "$OXISHELL_ENV_FILE" ]; then "#,
     r#"if (( BASH_VERSINFO[0] >= 5 )); then __oxishell_n=$HISTCMD; else __oxishell_h=$(HISTTIMEFORMAT= builtin history 1); __oxishell_h=${__oxishell_h#"${__oxishell_h%%[! ]*}"}; __oxishell_n=${__oxishell_h%%[!0-9]*}; fi; "#,
     r#"if [ "${__oxishell_hn-}" != "$__oxishell_n" ]; then if [ -n "${__oxishell_hn+x}" ]; then if (( BASH_VERSINFO[0] >= 5 )); then builtin fc -l -1; else builtin printf '%s\t %s\n' "$__oxishell_n" "${__oxishell_h#"$__oxishell_n"??}"; fi >> "${OXISHELL_ENV_FILE%.env}.hist" 2>/dev/null; fi; __oxishell_hn=$__oxishell_n; fi; fi; "#,
-    r#"[ -n "$OXISHELL_ENV_FILE" ] && builtin printf '%s\n%s\n%s\n' "${VIRTUAL_ENV##*/}" "$CONDA_DEFAULT_ENV" "$__oxishell_status" >| "$OXISHELL_ENV_FILE" 2>/dev/null; "#,
+    r#"[ -n "$OXISHELL_ENV_FILE" ] && builtin printf '%s\n%s\n%s\n%s\n%s\n' "${VIRTUAL_ENV##*/}" "$CONDA_DEFAULT_ENV" "$__oxishell_status" "$VIRTUAL_ENV" "$CONDA_PREFIX" >| "$OXISHELL_ENV_FILE" 2>/dev/null; "#,
     r#"if [ "$OXISHELL_COMPACT_PROMPT" = 1 ]; then if [ "$__oxishell_status" = 0 ]; then PS1='\[\e[1;32m\]❯\[\e[0m\] '; else PS1='\[\e[1;31m\]❯\[\e[0m\] '; fi; "#,
     r#"if [ "$OXISHELL_BLOCKS" = 1 ]; then PS1='\n'"$PS1"; fi; "#,
     r#"if [ "$OXISHELL_HIGHLIGHT_CMD" = 1 ] && (( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 404 )); then PS1="$PS1"'\[\e[1;36m\]'; PS0='\e[0m'; fi; fi"#
@@ -162,7 +163,7 @@ if [[ -n "$OXISHELL_ENV_FILE" ]]; then
       builtin print -r -- "$HISTCMD"$'\t '"$__oxishell_cmd" >>|"${OXISHELL_ENV_FILE%.env}.hist" 2>/dev/null
     fi
     __oxishell_cmd=
-    builtin printf '%s\n%s\n%s\n' "${VIRTUAL_ENV:t}" "$CONDA_DEFAULT_ENV" "$s" >| "$OXISHELL_ENV_FILE" 2>/dev/null
+    builtin printf '%s\n%s\n%s\n%s\n%s\n' "${VIRTUAL_ENV:t}" "$CONDA_DEFAULT_ENV" "$s" "$VIRTUAL_ENV" "$CONDA_PREFIX" >| "$OXISHELL_ENV_FILE" 2>/dev/null
     [[ "$OXISHELL_COMPACT_PROMPT" == 1 ]] && PROMPT='%(?.%F{green}.%F{red})%B❯%b%f ' && RPROMPT=''
     [[ "$OXISHELL_COMPACT_PROMPT" == 1 && "$OXISHELL_BLOCKS" == 1 ]] && PROMPT=$'\n'"$PROMPT"
     return 0
@@ -208,7 +209,7 @@ if set -q OXISHELL_ENV_FILE
         set -e __oxishell_cmd
         set -l venv ''
         set -q VIRTUAL_ENV; and set venv (path basename $VIRTUAL_ENV)
-        printf '%s\n%s\n%s\n' "$venv" "$CONDA_DEFAULT_ENV" $s > $OXISHELL_ENV_FILE 2>/dev/null
+        printf '%s\n%s\n%s\n%s\n%s\n' "$venv" "$CONDA_DEFAULT_ENV" $s "$VIRTUAL_ENV" "$CONDA_PREFIX" > $OXISHELL_ENV_FILE 2>/dev/null
     end
     if test "$OXISHELL_COMPACT_PROMPT" = 1
         function fish_prompt
@@ -280,6 +281,18 @@ pub fn parse_env_file(text: &str) -> Option<String> {
 /// Exit status of the last command (third line of the env file).
 pub fn parse_status(text: &str) -> Option<i32> {
     text.lines().nth(2)?.trim().parse().ok()
+}
+
+/// The folder of the environment [`parse_env_file`] names. None in shells whose
+/// snippet predates it (fish users paste theirs).
+pub fn parse_env_dir(text: &str) -> Option<PathBuf> {
+    let line = |n: usize| text.lines().nth(n).map(str::trim).filter(|l| !l.is_empty());
+    let dir = match (line(3), line(1)) {
+        (Some(venv), _) => venv,
+        (None, Some(conda)) if conda != "base" => line(4)?,
+        _ => return None,
+    };
+    Some(PathBuf::from(dir)).filter(|d| d.is_absolute())
 }
 
 pub fn read_env(path: &Path) -> Option<String> {
@@ -424,6 +437,7 @@ if [ "$1" = --help ]; then echo "$SUPPORTED"; else printf '<%s>' "$@"; fi
         assert_eq!(stdout.lines().last(), Some("11:unset"), "{stdout}");
         let report = std::fs::read_to_string(&file).unwrap();
         assert_eq!(parse_env_file(&report), Some("venv".into()));
+        assert_eq!(parse_env_dir(&report), Some("/x/venv".into()));
         assert_eq!(parse_status(&report), Some(4));
         // Every command line zsh ran is logged (even with `setopt noclobber`);
         // an empty Enter runs no preexec and logs nothing.
@@ -460,6 +474,13 @@ if [ "$1" = --help ]; then echo "$SUPPORTED"; else printf '<%s>' "$@"; fi
         assert_eq!(parse_status("\n\n1\n"), Some(1));
         assert_eq!(parse_status("venv\n\n0\n"), Some(0));
         assert_eq!(parse_status("\n\n"), None);
+        let dir = |t: &str| parse_env_dir(t);
+        assert_eq!(dir("v\n\n0\n/x/v\n\n"), Some("/x/v".into()));
+        assert_eq!(dir("v\nml\n0\n/x/v\n/c/ml\n"), Some("/x/v".into()));
+        assert_eq!(dir("\nml\n0\n\n/c/ml\n"), Some("/c/ml".into()));
+        assert_eq!(dir("\nbase\n0\n\n/c\n"), None);
+        assert_eq!(dir("v\n\n0\n"), None, "an older fish snippet");
+        assert_eq!(dir("v\n\n0\nrelative/v\n"), None);
     }
 
     #[test]
@@ -479,6 +500,8 @@ if [ "$1" = --help ]; then echo "$SUPPORTED"; else printf '<%s>' "$@"; fi
             .success();
         assert!(ok);
         assert_eq!(read_env(&file), Some("CommonVenv".into()));
+        let report = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(parse_env_dir(&report), Some("/home/u/proj/CommonVenv".into()));
         // The last command's exit status is reported too.
         let ok = std::process::Command::new("bash")
             .args(["--norc", "--noprofile", "-c", "(exit 3); eval \"$PROMPT_COMMAND\""])

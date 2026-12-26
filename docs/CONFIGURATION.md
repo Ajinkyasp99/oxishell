@@ -58,6 +58,9 @@ command = ""             # used by Open in External Editor for terminal file lin
                          # Empty = $VISUAL, then $EDITOR, then the first of code, zed, codium, subl, kate,
                          # gnome-text-editor, gedit that is installed. Terminal editors open in a new pane.
                          # Ctrl-click (Cmd-click on macOS) opens a built-in editor tab.
+python_path = ""         # Python for Go to definition: an interpreter or a virtualenv folder ("~/" works).
+                         # Empty = the virtualenv active in the workspace's terminal, then the project's
+                         # .venv or venv, then the system's Python.
 
 [git]                    # Source Control panel and diff tabs (Settings → Source Control)
 smart_commit = "ask"     # Commit with nothing staged: "ask", "always" (stage all and commit) or "never"
@@ -73,7 +76,8 @@ replay_lines = 0         # replay N lines of each pane's old output after restar
 
 [updates]
 check = false            # ask GitHub once a day whether a newer version is out and show a notice (off by default;
-                         # the only network request oxishell can make; nothing is downloaded)
+                         # nothing is downloaded). The only other network use is the language server
+                         # download for Go to definition, which asks first
 
 [compose]                # Docker Compose launcher (see docs/COMPOSE_LAUNCHER.md)
 enabled = true           # false hides the pane button, the stack bar and Ctrl+Shift+L, and skips the scan;

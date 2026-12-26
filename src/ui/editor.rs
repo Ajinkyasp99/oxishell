@@ -11,6 +11,7 @@ use super::file_view::FileView;
 use super::links::{self, FileTarget};
 use super::AppRc;
 use crate::gitfiles::{self, DiffLine};
+use crate::lsp::client::OpenFile;
 use crate::model::{PaneId, WorkspaceId};
 use crate::scm;
 use crate::viewers::{self, Kind};
@@ -262,6 +263,15 @@ pub(super) struct Doc {
     mode_buttons: Option<(gtk4::ToggleButton, gtk4::ToggleButton)>,
     /// "Open with Default App" on the card of a file that can't be shown.
     card_default_app: gtk4::Button,
+    /// Go to definition, in languages that have it.
+    link: std::cell::OnceCell<super::code_nav::Link>,
+    /// Opened by a jump into a package or the standard library: read-only, so
+    /// autosave can't write a stray key press there. Holds the project it was
+    /// opened from, if any.
+    library: RefCell<Option<Option<PathBuf>>>,
+    /// Characters to select at the next place shown.
+    select: Cell<u32>,
+    finding: Cell<bool>,
 }
 
 /// "~ / proj / src / <b>main.rs</b>": the folders muted, the file name in bold.
@@ -503,6 +513,10 @@ impl Doc {
             view_mode: Cell::new(ViewMode::Viewer),
             mode_buttons,
             card_default_app,
+            link: Default::default(),
+            library: RefCell::new(None),
+            select: Cell::new(0),
+            finding: Cell::new(false),
         });
         doc.connect(app);
         doc
@@ -548,6 +562,9 @@ impl Doc {
                     open_changes_of(&app, doc.source.get(), &doc.path, false, Open::Pin);
                 }
             });
+        }
+        if self.mode == Mode::Edit && crate::lsp::lang_of(&self.path).is_some() {
+            super::code_nav::attach(app, self);
         }
         if let (Some(d), Mode::Diff(src)) = (&self.diff, &self.mode) {
             self.connect_diff(app, d, src.clone());
@@ -716,7 +733,9 @@ impl Doc {
     }
 
     fn editing(&self) -> bool {
-        self.loaded.borrow().is_some() && !matches!(&self.mode, Mode::Diff(s) if s.pair == Pair::HeadIndex)
+        self.loaded.borrow().is_some()
+            && self.library.borrow().is_none()
+            && !matches!(&self.mode, Mode::Diff(s) if s.pair == Pair::HeadIndex)
     }
 
     fn show_status(&self, title: Option<&str>, message: &str, retry: bool) {
@@ -891,6 +910,11 @@ impl Doc {
         // The current-line highlight marks the target line.
         let position = buffer.iter_at_line_offset(line, column).unwrap_or(start);
         buffer.place_cursor(&position);
+        let mut selected = position;
+        selected.forward_chars(self.select.take() as i32);
+        if selected != position && selected.line() == line {
+            buffer.select_range(&position, &selected);
+        }
         if location.is_none() {
             for adjustment in [self.view.hadjustment(), self.view.vadjustment()].into_iter().flatten() {
                 adjustment.set_value(adjustment.lower());
@@ -1029,7 +1053,12 @@ impl Doc {
             .as_ref()
             .filter(|_| self.autosave_delay.get().is_some())
             .map(|message| format!("Autosave paused. {message}"));
-        let status = if self.saving.get() {
+        let library = self.library.borrow().is_some() && loaded;
+        let status = if self.finding.get() {
+            "Finding definition…"
+        } else if library {
+            "Read-only"
+        } else if self.saving.get() {
             "Saving…"
         } else if let Some(message) = autosave_error.as_deref() {
             message
@@ -1041,8 +1070,12 @@ impl Doc {
             ""
         };
         self.edit_status.set_label(status);
-        self.edit_status.set_tooltip_text(Some(status).filter(|s| !s.is_empty()));
-        self.edit_status.set_visible(editing && !status.is_empty());
+        self.edit_status.set_tooltip_text(if library {
+            Some("This file is outside your project. To edit it, open it from the explorer or a terminal.")
+        } else {
+            Some(status).filter(|s| !s.is_empty())
+        });
+        self.edit_status.set_visible((editing || library) && !status.is_empty());
     }
 
     /// Save because the user asked (Save button, Ctrl+S / ⌘S), and say so
@@ -1606,6 +1639,10 @@ pub(super) fn open(app: &AppRc, pane: PaneId, target: FileTarget, how: Open, foc
         if how == Open::Pin {
             doc.pin();
         }
+        if doc.library.take().is_some() {
+            // Asked for by name: theirs to edit.
+            doc.sync_edit_actions();
+        }
         if let Some(location) = target.location {
             doc.goto(location);
         }
@@ -1617,6 +1654,73 @@ pub(super) fn open(app: &AppRc, pane: PaneId, target: FileTarget, how: Open, foc
     doc.load(target.location, focus);
     app.rebuild_workspace(wid);
     show(app, wid, doc.id, focus);
+}
+
+/// Show `place` in workspace `wid`: in its tab, or a new preview tab. False if
+/// the workspace is gone.
+pub(super) fn open_place(app: &AppRc, wid: WorkspaceId, place: &super::code_nav::Place) -> bool {
+    let Some(pane) = app.inner.borrow().state.workspace(wid).map(|w| w.focused()) else {
+        return false;
+    };
+    let Some((panel, docs)) = docs_of(app, wid) else { return false };
+    let location = (place.line, Some(place.col));
+    if let Some(doc) = docs.find(&place.path, None) {
+        doc.select.set(place.len);
+        doc.goto(location);
+        show(app, wid, doc.id, true);
+        return true;
+    }
+    let doc = Doc::new(app, pane, place.path.clone(), true, panel.git.clone(), Mode::Edit);
+    doc.library.replace(place.library.clone());
+    doc.select.set(place.len);
+    add_doc(app, wid, &docs, doc.clone(), Open::Preview);
+    doc.load(Some(location), true);
+    app.rebuild_workspace(wid);
+    show(app, wid, doc.id, true);
+    true
+}
+
+/// Files of workspace `wid` with edits not on disk yet.
+pub(super) fn unsaved_files(app: &AppRc, wid: WorkspaceId) -> Vec<OpenFile> {
+    let docs = docs_of(app, wid).map(|(_, docs)| docs.all()).unwrap_or_default();
+    docs.iter()
+        .filter(|d| d.editing() && d.is_dirty())
+        .filter_map(|d| d.open_file())
+        .collect()
+}
+
+/// What go to definition needs of a tab.
+impl Doc {
+    pub(super) fn view(&self) -> &sourceview5::View {
+        &self.view
+    }
+
+    pub(super) fn link(&self) -> Option<&super::code_nav::Link> {
+        self.link.get()
+    }
+
+    pub(super) fn set_link(&self, link: super::code_nav::Link) {
+        let _ = self.link.set(link);
+    }
+
+    pub(super) fn library_root(&self) -> Option<Option<PathBuf>> {
+        self.library.borrow().clone()
+    }
+
+    pub(super) fn set_finding(&self, on: bool) {
+        if self.finding.replace(on) != on {
+            self.sync_edit_actions();
+        }
+    }
+
+    /// The file as it is in the editor, once loaded.
+    pub(super) fn open_file(&self) -> Option<OpenFile> {
+        let path = self.loaded.borrow().as_ref()?.path.clone();
+        let (_, language) = crate::lsp::lang_of(&path)?;
+        let (start, end) = self.buffer.bounds();
+        let text = self.buffer.text(&start, &end, true).to_string();
+        Some(OpenFile { path, language, text })
+    }
 }
 
 /// The tab bar follows the title, preview and unsaved state of `doc`.

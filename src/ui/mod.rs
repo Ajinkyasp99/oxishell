@@ -5,6 +5,7 @@ mod activity;
 mod agent_status;
 mod blocks;
 mod chips;
+mod code_nav;
 pub mod compose_ui;
 mod corner_resize;
 mod desktop_notify;
@@ -110,6 +111,8 @@ pub struct App {
     /// The sidebar width the user chose. A zoomed sidebar can need more; this is
     /// what it goes back to.
     sidebar_width: Cell<i32>,
+    /// Go to definition: language servers and the way back.
+    code_nav: code_nav::CodeNav,
     /// The "new version available" toast, once shown (see `updates`).
     pub update_notice: RefCell<Option<adw::Toast>>,
     /// Everything under the header: the app ("app") or Settings ("settings").
@@ -439,6 +442,7 @@ impl App {
             theme_css,
             zoom_css,
             sidebar_width: Cell::new(sidebar_width),
+            code_nav: code_nav::CodeNav::default(),
             update_notice: RefCell::new(None),
             body,
             settings_view: RefCell::new(None),
@@ -515,6 +519,7 @@ impl App {
         }
         app.install_actions();
         app.install_key_handler();
+        code_nav::install(&app);
         sidebar::connect(&app);
         dialogs::connect_notifications_popover(&app);
         meta_worker::attach(&app, meta_rx);
@@ -577,6 +582,7 @@ impl App {
                         return glib::Propagation::Stop;
                     }
                     a.quitting.set(true);
+                    a.code_nav.stop();
                     a.desktop.close_all();
                     a.save_session(true);
                     a.shutdown_panes();
@@ -2329,6 +2335,12 @@ impl App {
                         glib::Propagation::Proceed
                     };
                 }
+                if action == "go-to-definition" || action == "go-back" {
+                    // Only in an editor tab; a terminal program gets the key.
+                    if !editor::has_focus(&a) {
+                        return glib::Propagation::Proceed;
+                    }
+                }
                 if action == "newline" || action == "newline-alt" {
                     // Only in a focused terminal; elsewhere (dialogs, entries)
                     // Shift/Ctrl+Enter keep their own meaning.
@@ -2612,6 +2624,8 @@ impl App {
             "prev-change" => {
                 diff_view::step_shown(self, -1);
             }
+            "go-to-definition" => code_nav::go_at_cursor(self),
+            "go-back" => code_nav::go_back(self),
             "compose-files" => {
                 if let Some(p) = focused {
                     compose_ui::open_picker(self, p);

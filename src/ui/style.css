@@ -1659,6 +1659,35 @@ popover.compose-picker > contents {
   background-color: transparent;
 }
 
+/* Go to definition (code_nav.rs): the box over a name, the list of results. */
+.nav-hint {
+  padding: var(--s2) var(--s3);
+  border-radius: var(--r2);
+  border: 1px solid @oxi_line_2;
+  background-color: @popover_bg_color;
+  color: @popover_fg_color;
+  box-shadow: 0 2px 8px alpha(black, 0.25);
+}
+.nav-docs {
+  color: @oxi_fg_2;
+}
+.nav-title {
+  padding: var(--s1) var(--s2) 0;
+  font-size: var(--fs1);
+  color: @oxi_fg_3;
+}
+.nav-results {
+  background: transparent;
+}
+.nav-results > row {
+  padding: var(--s1) var(--s2);
+  border-radius: var(--r1);
+}
+.nav-line {
+  font-size: var(--fs1);
+  color: @oxi_fg_2;
+}
+
 /* Settings (settings.rs): a full-window view under the header. Left: back,
    search and categories; right: a breadcrumb over the page's cards. */
 .settings-side {

@@ -218,6 +218,16 @@ optional first prompt, and start it in a new tab.
   and when the window comes back to the front. Git is never run on a timer.
 - **Diff** in the header of a changed file opens its changes in a side-by-side diff tab (see
   [Source Control and diffs](#source-control-and-diffs)); the editor tab stays open.
+- **Go to definition** in Python, JavaScript and TypeScript files: Ctrl-click a name on Linux, ⌘-click on macOS, or
+  press F12 with the cursor on it. It opens where the name is defined, in your project, an installed package or the
+  standard library. On a definition, the same click goes to where the name is used. Several results are listed to
+  pick from. Hold Ctrl/⌘ over a name to see its signature and documentation, and go back with Ctrl+Alt+− on Linux
+  or ⌃− on macOS. Files outside your project open read-only.
+- The first jump in each language asks before it downloads a language server from the npm registry (Pyright for
+  Python, TypeScript for the rest; about 40 MB on disk each), which needs [Node.js](https://nodejs.org). Servers run on
+  your computer, start when first used and stop after 10 idle minutes. Python packages are looked up in the
+  virtualenv active in the workspace's terminal, then the project's `.venv` or `venv`, then the system's Python; set
+  another in **Settings → Editor**.
 - The editor supports UTF-8 files up to 1 MiB. Autosave writes after one second of inactivity or when
   you leave the editor. Choose **Settings → Editor** to change the delay or turn autosave off.
   **Save**, Ctrl+S on Linux, and Cmd+S on macOS still save immediately and say "Saved" with the file name.
@@ -365,6 +375,8 @@ The CLI also supports splitting and focusing panes, reading recent output, and p
 | Show Source Control | Ctrl+Shift+G | ⇧⌘G |
 | Commit (in the message box) | Ctrl+Enter | ⌘Enter |
 | Next / previous change (diff tab) | F7 / Shift+F7 | F7 / Shift+F7 |
+| Go to definition (editor tab) | F12 or Ctrl+click | F12 or ⌘+click |
+| Go back (editor tab) | Ctrl+Alt+− | ⌃− |
 
 **New tab** opens a terminal straight away on both platforms; the **+** button opens the launcher instead.
 **Open folder as workspace** has no Linux default because Ctrl+Shift+O is Split down.
@@ -377,7 +389,9 @@ F5 reads the folders again, and Esc closes the explorer. These keys work only wh
 Linux and macOS alike.
 
 On macOS, Source Control uses ⇧⌘G (not VS Code's ⌃⇧G) so Ctrl keys stay with the shell. F7 only moves
-between changes while a diff tab is shown; otherwise it reaches the terminal program.
+between changes while a diff tab is shown; otherwise it reaches the terminal program. In the same way, F12 and ⌃−
+(Ctrl+Alt+− on Linux) move between definitions only while an editor tab has the focus. On Mac laptops F12 may need
+Fn, and ⌘-click takes the place of Ctrl-click, which is a right click on macOS.
 
 See **Settings → Shortcuts** for the full list of remappable actions and your current bindings.
 [Complete Linux and macOS defaults](src/config.rs) · [Shortcut configuration](docs/CONFIGURATION.md)
@@ -406,7 +420,8 @@ from the UI. Source builds use Rust 1.87+ and require GTK 4.14+ development head
 OxiShell has no account system, telemetry, or network listener. The `oxi` CLI uses an owner-only Unix
 socket. Sending keystrokes through `oxi pane send` is disabled by default. Session restoration displays
 optional saved output as plain text and starts fresh shells. Resume commands wait for you to press Enter.
-The optional update check contacts GitHub to show a release notice. [Security policy](SECURITY.md)
+The optional update check contacts GitHub to show a release notice. Go to definition downloads its language servers
+from the npm registry after you agree; they run locally and your code stays on your computer. [Security policy](SECURITY.md)
 
 ## Roadmap
 
