@@ -11,6 +11,7 @@
  │ sidebar.rs  project groups of workspace cards, agent lines, reorder, menu    │
  │ tabs.rs     tab bar (terminal + file tabs) and stack of tab pages, reorder   │
  │ editor.rs   editor + diff tabs: GtkSourceView, save/autosave, preview/pin    │
+ │ code_nav.rs go to definition: Ctrl/⌘ hover and click, results, setup, back  │
  │ file_view.rs image + read-only table viewers in file tabs, auto-reload       │
  │ diff_view.rs side-by-side/inline diff: aligned views, folds, ruler, blocks   │
  │ project_files.rs right panel: explorer, Find files, Source Control page      │
@@ -32,6 +33,7 @@
  │ agent_info.rs  session summary / model / age / tab label text                 │
  │ paths.rs   XDG paths, private dirs, atomic writes                             │
  │ project_search.rs  project files (git ls-files or walk), name/content find    │
+ │ lsp/       language servers: install (npm ci), client, project + Python env   │
  │ scm.rs     git CLI: porcelain v2 status, show HEAD/index, stage/commit/push  │
  │ textdiff.rs line + word diff (similar), alignment gaps, folds, apply/revert  │
  │ stats.rs   local agent activity: sessions, work time, resumes, tokens/day     │
@@ -49,6 +51,12 @@
   layout and tab changes; hidden tabs keep running. Session files from before tabs (version 1, a
   workspace with `layout` + `focused`) load as one tab.
 - **Workspaces are `gtk::Stack` pages.** Hidden workspaces stay alive and keep processing output.
+- **Go to definition** asks a language server per language and project (`lsp::service`), on worker threads.
+  Before each question the server gets the unsaved text of open tabs and the files whose modification time
+  changed, since agents edit files behind it; nothing is polled. A virtualenv found in a project adds its packages
+  folder but its interpreter is never run, so hovering in a cloned repository can't execute its code. Servers are
+  pinned with checksums in `src/lsp/locks` (to update one: change the version in `package.json` and
+  `lsp/install.rs`, run `npm install --package-lock-only` there, then `cargo test --test lsp_real -- --ignored`).
 - **VTE owns the PTY.** We pass env (`OXISHELL_PANE_ID`, `OXISHELL_WORKSPACE_ID`, `OXISHELL_SOCKET`,
   `TERM_PROGRAM=oxishell`) at spawn. Input sent before the shell is ready is queued until the tty
   leaves canonical mode and output is quiet (VTE drops input sent before the PTY exists).

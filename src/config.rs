@@ -204,7 +204,8 @@ impl Default for Git {
     }
 }
 
-/// Optional check for a newer release (the only network request oxishell can make).
+/// Optional check for a newer release, off by default. The only other network use is the language server
+/// download for Go to definition, which asks first.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Updates {
@@ -221,6 +222,9 @@ pub struct Editor {
     pub command: String,
     pub autosave: bool,
     pub autosave_delay_ms: u64,
+    /// Python whose packages "Go to definition" looks in: an interpreter or a
+    /// virtualenv folder. Empty = the terminal's, the project's, the system's.
+    pub python_path: String,
 }
 
 impl Default for Editor {
@@ -229,6 +233,7 @@ impl Default for Editor {
             command: String::new(),
             autosave: true,
             autosave_delay_ms: 1000,
+            python_path: String::new(),
         }
     }
 }
@@ -387,6 +392,8 @@ pub const DEFAULT_SHORTCUTS_LINUX: &[(&str, &str, &str)] = &[
     ("source-control", "<Ctrl><Shift>g", "Show Source Control"),
     ("next-change", "F7", "Next change"),
     ("prev-change", "<Shift>F7", "Previous change"),
+    ("go-to-definition", "F12", "Go to definition"),
+    ("go-back", "<Ctrl><Alt>minus", "Go back"),
 ];
 
 /// Every bindable action with its default accelerator (macOS: Command-based,
@@ -427,6 +434,8 @@ pub const DEFAULT_SHORTCUTS_MACOS: &[(&str, &str, &str)] = &[
     ("source-control", "<Meta><Shift>g", "Show Source Control"),
     ("next-change", "F7", "Next change"),
     ("prev-change", "<Shift>F7", "Previous change"),
+    ("go-to-definition", "F12", "Go to definition"),
+    ("go-back", "<Ctrl>minus", "Go back"),
 ];
 
 /// The primary modifier as shown in help texts: Ctrl, or ⌘ on macOS.
@@ -713,6 +722,18 @@ mod tests {
             assert_eq!(get(t, "next-change"), "F7");
             assert_eq!(get(t, "prev-change"), "<Shift>F7");
         }
+    }
+
+    #[test]
+    fn code_navigation_shortcuts_on_each_platform() {
+        fn get(t: &[(&'static str, &'static str, &'static str)], a: &str) -> &'static str {
+            t.iter().find(|(x, _, _)| *x == a).unwrap().1
+        }
+        for t in [DEFAULT_SHORTCUTS_LINUX, DEFAULT_SHORTCUTS_MACOS] {
+            assert_eq!(get(t, "go-to-definition"), "F12");
+        }
+        assert_eq!(get(DEFAULT_SHORTCUTS_LINUX, "go-back"), "<Ctrl><Alt>minus");
+        assert_eq!(get(DEFAULT_SHORTCUTS_MACOS, "go-back"), "<Ctrl>minus");
     }
 
     #[test]

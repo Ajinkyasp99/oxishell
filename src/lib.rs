@@ -10,6 +10,7 @@ pub mod filetree;
 pub mod gitfiles;
 pub mod history;
 pub mod ipc;
+pub mod lsp;
 pub mod meta;
 pub mod meta_schedule;
 pub mod model;

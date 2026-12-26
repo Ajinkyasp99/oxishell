@@ -80,6 +80,8 @@ pub const SHORTCUT_SECTIONS: &[(&str, &[&str])] = &[
             "source-control",
             "next-change",
             "prev-change",
+            "go-to-definition",
+            "go-back",
             "zoom-in",
             "zoom-out",
             "zoom-reset",
@@ -1194,6 +1196,37 @@ fn editor_page(app: &AppRc, cfg: &Config, ap: &Ap) -> adw::PreferencesPage {
                 return;
             }
             ap(&move |c| c.editor.command = text.clone());
+        });
+    }
+
+    let nav = group(
+        &p,
+        "Go to Definition",
+        &format!(
+            "{}-click a name in a Python, JavaScript or TypeScript file to see where it is defined. Python packages are looked up in the terminal's virtualenv, then the project's .venv or venv, then the system's Python.",
+            crate::config::PRIMARY_KEY
+        ),
+    );
+    let python = adw::EntryRow::builder()
+        .title("Python interpreter or virtualenv folder")
+        .text(&cfg.editor.python_path)
+        .show_apply_button(true)
+        .build();
+    python.set_widget_name("settings-python-path");
+    nav.add(&python);
+    {
+        let ap = ap.clone();
+        let w = app.weak();
+        python.connect_apply(move |r| {
+            let text = r.text().trim().to_string();
+            let env = crate::lsp::project::python_env(&text, None, std::path::Path::new("/"), None);
+            if !text.is_empty() && env.interpreter.is_none() {
+                if let Some(a) = w.upgrade() {
+                    a.toast(&format!("No Python found at {text:?}"));
+                }
+                return;
+            }
+            ap(&move |c| c.editor.python_path = text.clone());
         });
     }
 
