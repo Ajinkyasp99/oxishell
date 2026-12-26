@@ -1,0 +1,5 @@
+{
+  "name": "oxishell-python-navigation",
+  "private": true,
+  "dependencies": { "pyright": "1.1.414" }
+}

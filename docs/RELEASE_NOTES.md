@@ -1,12 +1,32 @@
 # Release notes
 
-## Unreleased
+## 1.5.0 — 2026-12-26
 
-- **Go to definition.** Ctrl-click a name in a Python, JavaScript or TypeScript file (⌘-click on macOS), or press
-  F12, to open where it is defined: in your project, an installed package or the standard library. On the
-  definition itself it goes to where the name is used. Hold Ctrl/⌘ over a name for its signature and documentation,
-  and return with Ctrl+Alt+− (⌃− on macOS). The first jump asks before it downloads a language server, which needs
-  Node.js.
+- **Go to definition.** In Python, JavaScript and TypeScript files, Ctrl-click a name (⌘-click on macOS) or
+  press F12 to open where it is defined: in your project, an installed package or the standard library.
+  On the definition itself, the same click goes to where the name is used. Hold Ctrl/⌘ over a name for its
+  signature and documentation, and go back with Ctrl+Alt+− (⌃− on macOS). Files outside your project open
+  read-only.
+- **Language servers.** The first jump in each language asks before it downloads a language server from the
+  npm registry, which needs Node.js. It runs on your computer and your code is not sent anywhere. Python
+  packages come from the virtualenv active in the terminal, then the project's `.venv` or `venv`; set another
+  in **Settings → Editor**. If you use fish, replace the snippet in `config.fish` with the output of
+  `oxi shell-integration fish` so that the terminal's virtualenv is found.
+- **New file explorer.** The tree follows the disk, so files that an agent, a build or Git adds, renames or
+  removes in an open folder show up by themselves. Changed files take the colour of their Git status, closed
+  folders count the changes inside, and ignored files are dim. Folders that hold only one folder share a row,
+  and the folders you are in stay pinned while you scroll.
+- **Work with files in the tree.** Create files and folders and rename them with F2 in place. Delete (⌘⌫ on
+  macOS) moves to the Trash, with **Undo**. Right-click for **Open Changes**, **Open Terminal Here**, copying
+  paths and showing the file in your file manager or Finder.
+- **Send a path to your agent.** Press **@** on a file to type its path at the agent's prompt. Nothing is sent
+  until you press Enter.
+- **Find files.** The search field filters the tree by name. Turn on **In files** to search inside files, with
+  the matching lines listed under each file.
+- **Zoom.** The font zoom keys and Ctrl/⌘ + scroll wheel now also resize the workspaces sidebar, the explorer
+  and Source Control.
+- **Diffs show the whole file.** Unchanged lines no longer fold. The `hide_unchanged` setting is gone; config
+  files that still have it load as before.
 
 ## 1.4.0 — 2026-12-21
 

@@ -1,0 +1,5 @@
+{
+  "name": "oxishell-typescript-navigation",
+  "private": true,
+  "dependencies": { "typescript": "7.1.2" }
+}
