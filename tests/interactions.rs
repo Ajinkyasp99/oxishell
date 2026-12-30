@@ -8740,3 +8740,1268 @@ fn f12_reaches_the_terminal_program() {
         pump(200);
     });
 }
+
+const COLOURS_PY: &str = "import os\n\ndef load(path, limit=10):\n    # A note\n    total = sum([1, (2 + 3)])\n\n    if path:\n        for name in os.listdir(path):\n            total += len(name)\n    else:\n        total = limit\n    return total\n\nprint(load(\"x\"))\n";
+const COLOURS_TSX: &str = "export function List({ rows }: Props) {\n  const items = rows.map((row) => (\n    <li key={row.id}>\n      <b>{row.name}</b>\n    </li>\n  ));\n  return <ul>{items}</ul>;\n}\n";
+
+/// A project with `files`, and its page.
+fn colours_project(h: &Harness, name: &str, files: &[(&str, &str)]) -> (PathBuf, gtk4::Widget) {
+    let repo = test_repo(h, name, files, &[]);
+    h.app.new_workspace(Some(name), Some(repo.clone())).unwrap();
+    let page = h.app.stack.visible_child().unwrap();
+    (repo, page)
+}
+
+/// Text colour of character `col` of `line`, as `#rrggbb`.
+fn colour_at(view: &gtk4::TextView, line: i32, col: i32) -> String {
+    let at = view.buffer().iter_at_line_offset(line, col).unwrap();
+    // Lowest priority first.
+    let tags = at.tags();
+    let Some(c) = tags.iter().rev().find(|t| t.is_foreground_set()).and_then(|t| t.foreground_rgba()) else {
+        return String::new();
+    };
+    let byte = |x: f32| (x * 255.0).round() as u8;
+    format!("#{:02x}{:02x}{:02x}", byte(c.red()), byte(c.green()), byte(c.blue()))
+}
+
+/// Where the `nth` (from 0) `text` is: line and column.
+fn place_of(view: &gtk4::TextView, text: &str, nth: usize) -> (i32, i32) {
+    let buffer = view.buffer();
+    let all = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true);
+    let byte = all.match_indices(text).nth(nth).unwrap_or_else(|| panic!("no {text:?}")).0;
+    let at = buffer.iter_at_offset(all[..byte].chars().count() as i32);
+    (at.line(), at.line_offset())
+}
+
+fn colour_of(view: &gtk4::TextView, text: &str, nth: usize) -> String {
+    let (line, col) = place_of(view, text, nth);
+    colour_at(view, line, col)
+}
+
+fn put_cursor(view: &gtk4::TextView, text: &str, nth: usize) {
+    let (line, col) = place_of(view, text, nth);
+    let buffer = view.buffer();
+    buffer.place_cursor(&buffer.iter_at_line_offset(line, col).unwrap());
+    view.grab_focus();
+    pump(100);
+}
+
+fn code_colours(h: &Harness) -> (Vec<String>, Vec<String>, String) {
+    let c = h.app.inner.borrow().theme.code_colours();
+    (
+        c.depth.iter().map(|c| c.hex()).collect(),
+        c.names.iter().map(|c| c.hex()).collect(),
+        c.dim.hex(),
+    )
+}
+
+/// Colour of the pixel at (`x`, `y`) of the text, in buffer coordinates.
+fn pixel(view: &gtk4::TextView, x: i32, y: i32) -> [u8; 3] {
+    let (x, y) = view.buffer_to_window_coords(gtk4::TextWindowType::Widget, x, y);
+    let snapshot = gtk4::Snapshot::new();
+    gtk4::WidgetPaintable::new(Some(view)).snapshot(&snapshot, view.width() as f64, view.height() as f64);
+    let area = gtk4::graphene::Rect::new(x as f32, y as f32, 1.0, 1.0);
+    let renderer = view.native().unwrap().renderer().unwrap();
+    let texture = renderer.render_texture(snapshot.to_node().unwrap(), Some(&area));
+    let mut data = [0u8; 4];
+    texture.download(&mut data, 4);
+    [data[2], data[1], data[0]]
+}
+
+/// The pixel of the guide under the first text of `head`, on `line`; and one beside it.
+fn guide_pixels(view: &gtk4::TextView, head: i32, line: i32) -> ([u8; 3], [u8; 3]) {
+    let mut at = view.buffer().iter_at_line(head).unwrap();
+    while at.char() == ' ' {
+        at.forward_char();
+    }
+    let x = view.iter_location(&at).x() + 1;
+    let (y, height) = view.line_yrange(&view.buffer().iter_at_line(line).unwrap());
+    (pixel(view, x, y + height / 2), pixel(view, x + 5, y + height / 2))
+}
+
+#[test]
+fn colours_brackets_guides_and_names() {
+    if !have_input() {
+        return;
+    }
+    gtk4::test_synced(|| {
+        let h = Harness::new("colours-kinds");
+        let files = [
+            ("load.py", COLOURS_PY),
+            ("list.tsx", COLOURS_TSX),
+            ("main.rs", "fn main() { a(b(1)) }\n"),
+        ];
+        let (repo, page) = colours_project(&h, "kinds", &files);
+        let (depth, names, _) = code_colours(&h);
+
+        open_from_explorer(&h, &page, "load.py");
+        let py = shown_editor(&page).unwrap();
+        assert!(wait_until(&|| colour_of(&py, "(path, limit", 0) == depth[0], 5));
+        assert_eq!(colour_of(&py, "):\n    # A", 0), depth[0]);
+        assert_eq!(colour_of(&py, "([1", 0), depth[0]);
+        assert_eq!(colour_of(&py, "[1", 0), depth[1]);
+        assert_eq!(colour_of(&py, "(2 +", 0), depth[2]);
+        assert_eq!(colour_of(&py, ")])", 0), depth[2]);
+        assert_eq!(colour_of(&py, "])", 0), depth[1]);
+        assert_eq!(colour_of(&py, "def", 0), depth[0]);
+        assert_eq!(colour_of(&py, "if path", 0), colour_of(&py, "else:", 0));
+        assert_eq!(colour_of(&py, "if path", 0), depth[1]);
+        assert_eq!(colour_of(&py, "for name", 0), depth[2]);
+        let total = colour_of(&py, "total", 0);
+        assert!(names.contains(&total), "{total}");
+        for i in 1..4 {
+            assert_eq!(colour_of(&py, "total", i), total, "one name, one colour");
+        }
+        assert_ne!(colour_of(&py, "path", 0), total);
+        // The line of `def` runs through the blank line, `if`'s stops at `else`.
+        let (on, beside) = guide_pixels(&py, 2, 5);
+        assert_ne!(on, beside, "a guide on a blank line");
+        let (on, beside) = guide_pixels(&py, 6, 8);
+        assert_ne!(on, beside);
+        // Only the current block's is bright.
+        put_cursor(&py, "len(name)", 0);
+        let far = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).map(|(a, b)| a.abs_diff(b) as u32).sum::<u32>();
+        let contrast = |head, line| {
+            let (on, beside) = guide_pixels(&py, head, line);
+            far(on, beside)
+        };
+        let (current, other) = (contrast(7, 8), contrast(2, 8));
+        assert!(current > other + 40, "{current} {other}");
+        put_cursor(&py, "return", 0);
+        assert!(contrast(2, 5) > contrast(6, 7) + 40);
+        screenshot(&h.app.window, "colours-python");
+
+        open_from_explorer(&h, &page, "list.tsx");
+        let tsx = shown_editor(&page).unwrap();
+        assert!(wait_until(&|| depth.contains(&colour_of(&tsx, "<li", 0)), 5));
+        let li = colour_of(&tsx, "<li", 0);
+        assert_eq!(colour_of(&tsx, "</li", 0), li);
+        assert_ne!(colour_of(&tsx, "<b>", 0), li);
+        assert_eq!(colour_of(&tsx, "<b>", 0), colour_of(&tsx, "</b", 0));
+        assert!(names.contains(&colour_of(&tsx, "items", 0)));
+        assert_eq!(colour_of(&tsx, "items", 0), colour_of(&tsx, "items", 1));
+        screenshot(&h.app.window, "colours-tsx");
+
+        // Another language, and a diff, are left alone.
+        open_from_explorer(&h, &page, "main.rs");
+        let rs = shown_editor(&page).unwrap();
+        pump(400);
+        assert!(!depth.contains(&colour_of(&rs, "(b", 0)));
+        std::fs::write(repo.join("load.py"), COLOURS_PY.replace("limit=10", "limit=11")).unwrap();
+        open_from_explorer(&h, &page, "load.py");
+        click_widget(&h, &named_widget(&shown_doc(&page), "project-diff"));
+        let diff = || {
+            widgets(&page).into_iter().filter(|w| w.is_mapped()).find_map(|w| {
+                w.downcast::<gtk4::TextView>()
+                    .ok()
+                    .filter(|v| v.widget_name() != "editor-text" || v.has_css_class("diff") || file_tabs(&page).len() > 3)
+            })
+        };
+        assert!(wait_until(&|| diff().is_some_and(|v| v.buffer().char_count() > 100), 6));
+        pump(400);
+        assert!(
+            !names.contains(&colour_of(&diff().unwrap(), "total", 0)),
+            "a diff has its own colours"
+        );
+    });
+}
+
+#[test]
+fn colours_never_edit_the_file() {
+    if !have_input() {
+        return;
+    }
+    gtk4::test_synced(|| {
+        let h = Harness::new("colours-clean");
+        let long = COLOURS_PY.repeat(60);
+        let (repo, page) = colours_project(&h, "clean", &[("load.py", &long)]);
+        let time = || std::fs::metadata(repo.join("load.py")).unwrap().modified().unwrap();
+        let before = time();
+        open_from_explorer(&h, &page, "load.py");
+        let view = shown_editor(&page).unwrap();
+        let depth = code_colours(&h).0;
+        assert!(wait_until(&|| colour_of(&view, "(path", 0) == depth[0], 5));
+        view.vadjustment().unwrap().set_value(4000.0);
+        put_cursor(&view, "len(name)", 3);
+        xdo(&["key", "shift+F8"]);
+        xdo(&["key", "F8"]);
+        pump(1500);
+        let buffer = view.buffer();
+        assert!(!buffer.is_modified() && !buffer.can_undo());
+        assert_eq!(time(), before);
+        assert_eq!(std::fs::read_to_string(repo.join("load.py")).unwrap(), long);
+    });
+}
+
+#[test]
+fn colours_follow_typing_and_disk() {
+    if !have_input() {
+        return;
+    }
+    gtk4::test_synced(|| {
+        let h = Harness::new("colours-typing");
+        let (repo, page) = colours_project(&h, "typing", &[("load.py", COLOURS_PY)]);
+        let depth = code_colours(&h).0;
+        open_from_explorer(&h, &page, "load.py");
+        let view = shown_editor(&page).unwrap();
+        assert!(wait_until(&|| colour_of(&view, "(path", 0) == depth[0], 5));
+        let buffer = view.buffer();
+        buffer.insert(&mut buffer.start_iter(), "a = (b\n");
+        assert!(wait_until(&|| colour_of(&view, "(path", 0) == depth[0], 3));
+        pump(300);
+        assert!(!depth.contains(&colour_at(&view, 0, 4)), "no partner yet");
+        assert_eq!(colour_of(&view, "def", 0), depth[0], "nor does it change what follows");
+        buffer.insert(&mut buffer.iter_at_line_offset(0, 6).unwrap(), ")");
+        assert!(wait_until(&|| colour_at(&view, 0, 4) == depth[0], 3));
+        assert_eq!(colour_at(&view, 0, 6), depth[0]);
+
+        // An agent writes the file.
+        pump(1200);
+        std::fs::write(repo.join("load.py"), "new = [(1)]\n").unwrap();
+        assert!(wait_until(&|| buffer.char_count() < 20, 6));
+        assert!(wait_until(&|| colour_at(&view, 0, 6) == depth[0], 3));
+        assert_eq!(colour_at(&view, 0, 7), depth[1]);
+
+        // Emptied, and closed while its text is being read.
+        buffer.set_text("");
+        pump(200);
+        buffer.set_text(&COLOURS_PY.repeat(400));
+        pump(60);
+        view.grab_focus();
+        h.app.run_action("close-pane");
+        pump(800);
+    });
+}
+
+#[test]
+fn colours_reach_the_end_of_a_long_file() {
+    if !have_input() {
+        return;
+    }
+    gtk4::test_synced(|| {
+        let h = Harness::new("colours-long");
+        let long = COLOURS_PY.repeat(5000 / COLOURS_PY.lines().count());
+        let (_repo, page) = colours_project(&h, "long", &[("load.py", &long)]);
+        let depth = code_colours(&h).0;
+        open_from_explorer(&h, &page, "load.py");
+        let view = shown_editor(&page).unwrap();
+        assert!(wait_until(&|| colour_of(&view, "(path", 0) == depth[0], 5));
+        let last = view.buffer().line_count() - 2;
+        assert!(!depth.contains(&colour_at(&view, last, 5)), "not before it is in sight");
+        view.grab_focus();
+        xdo(&["key", "ctrl+End"]);
+        assert!(wait_until(&|| colour_at(&view, last, 5) == depth[0], 5));
+        // The highlighter comes by later.
+        pump(1500);
+        assert_eq!(colour_at(&view, last, 5), depth[0]);
+        assert_eq!(colour_at(&view, last, 10), depth[1]);
+    });
+}
+
+#[test]
+fn colours_follow_theme_and_switches() {
+    if !have_input() {
+        return;
+    }
+    gtk4::test_synced(|| {
+        let h = Harness::new("colours-switches");
+        let (_repo, page) = colours_project(&h, "switches", &[("load.py", COLOURS_PY), ("list.tsx", COLOURS_TSX)]);
+        open_from_explorer(&h, &page, "load.py");
+        let view = shown_editor(&page).unwrap();
+        for theme in ["dracula", "github_light"] {
+            h.app.set_theme(theme);
+            let (depth, names, _) = code_colours(&h);
+            assert!(wait_until(&|| colour_of(&view, "(path", 0) == depth[0], 5), "{theme}");
+            assert!(names.contains(&colour_of(&view, "total", 0)), "{theme}");
+            put_cursor(&view, "len(name)", 0);
+            screenshot(&h.app.window, &format!("colours-python-{theme}"));
+        }
+        let (depth, names, _) = code_colours(&h);
+        let switch = |f: fn(&mut oxishell::config::CodeColors)| {
+            f(&mut h.app.inner.borrow_mut().config.editor.colors);
+            h.app.apply_config();
+            pump(150);
+        };
+        switch(|c| c.brackets = false);
+        assert!(!depth.contains(&colour_of(&view, "(path", 0)));
+        assert_eq!(colour_of(&view, "if path", 0), depth[1], "the others stay");
+        switch(|c| c.keywords = false);
+        assert!(!depth.contains(&colour_of(&view, "if path", 0)));
+        assert!(names.contains(&colour_of(&view, "total", 0)));
+        switch(|c| c.variables = false);
+        assert!(!names.contains(&colour_of(&view, "total", 0)));
+        let (on, beside) = guide_pixels(&view, 2, 5);
+        assert_ne!(on, beside);
+        switch(|c| c.guides = false);
+        let (on, beside) = guide_pixels(&view, 2, 5);
+        assert_eq!(on, beside);
+
+        // An edited tab stays when another file is opened.
+        view.buffer().insert(&mut view.buffer().end_iter(), "# end\n");
+        open_from_explorer(&h, &page, "list.tsx");
+        assert_eq!(file_tabs(&page).len(), 2);
+        let tsx = shown_editor(&page).unwrap();
+        assert!(wait_until(&|| depth.contains(&colour_of(&tsx, "<li", 0)), 5));
+        switch(|c| c.jsx_tags = false);
+        assert!(!depth.contains(&colour_of(&tsx, "<li", 0)));
+        switch(|c| *c = Default::default());
+        assert!(depth.contains(&colour_of(&tsx, "<li", 0)));
+        assert_eq!(colour_of(&view, "(path", 0), depth[0], "a tab behind it too");
+        for theme in ["github_light", "dracula"] {
+            h.app.set_theme(theme);
+            put_cursor(&tsx, "row.name", 0);
+            screenshot(&h.app.window, &format!("colours-tsx-{theme}"));
+        }
+    });
+}
+
+#[test]
+fn colours_switch_in_settings() {
+    if !have_input() {
+        return;
+    }
+    gtk4::test_synced(|| {
+        let h = Harness::new("colours-settings");
+        let (_repo, page) = colours_project(&h, "settings", &[("load.py", COLOURS_PY)]);
+        let depth = code_colours(&h).0;
+        open_from_explorer(&h, &page, "load.py");
+        let view = shown_editor(&page).unwrap();
+        assert!(wait_until(&|| colour_of(&view, "(path", 0) == depth[0], 5));
+        h.app.run_action("settings");
+        let settings = named_widget(&h.app.window, "settings-view");
+        assert!(wait_until(&|| settings.is_mapped(), 3));
+        for title in ["Brackets", "Block guides", "JSX tags", "Python keywords", "Variables"] {
+            let row: adw::SwitchRow = settings_row(&settings, title);
+            assert!(row.is_active(), "{title}");
+            row.set_active(false);
+        }
+        let off = |c: oxishell::config::CodeColors| !(c.brackets || c.guides || c.jsx_tags || c.keywords || c.variables);
+        assert!(off(h.app.inner.borrow().config.editor.colors));
+        pump(200);
+        assert!(!depth.contains(&colour_of(&view, "(path", 0)));
+        assert!(!depth.contains(&colour_of(&view, "def", 0)));
+        let search = named_widget(&settings, "settings-search").downcast::<gtk4::SearchEntry>().unwrap();
+        search.set_text("block guides");
+        let row: adw::SwitchRow = settings_row(&settings, "Block guides");
+        assert!(wait_until(&|| row.is_mapped(), 3));
+        pump(500);
+        screenshot(&h.app.window, "colours-settings");
+    });
+}
+
+#[test]
+fn colours_skip_minified_code() {
+    if !have_input() {
+        return;
+    }
+    gtk4::test_synced(|| {
+        let h = Harness::new("colours-minified");
+        let text = format!("{}\n", "f([1],{a:(2)});".repeat(60_000));
+        let (_repo, page) = colours_project(&h, "minified", &[("plain.txt", &text), ("app.min.js", &text)]);
+        let time = |name: &str| {
+            let start = Instant::now();
+            open_from_explorer(&h, &page, name);
+            let view = shown_editor(&page).unwrap();
+            assert!(wait_until(&|| view.buffer().char_count() > 800_000, 30));
+            pump(300);
+            (view, start.elapsed())
+        };
+        let (_, plain) = time("plain.txt");
+        let (view, coloured) = time("app.min.js");
+        assert!(!code_colours(&h).0.contains(&colour_at(&view, 0, 1)));
+        // Most of the difference is the JavaScript highlighter; this only
+        // catches the whole line being read or tagged.
+        assert!(coloured < plain * 4, "{plain:?} {coloured:?}");
+    });
+}
+
+#[test]
+fn focus_grows_and_clears() {
+    if !have_input() {
+        return;
+    }
+    gtk4::test_synced(|| {
+        let h = Harness::new("focus-keys");
+        let (_repo, page) = colours_project(&h, "keys", &[("load.py", COLOURS_PY)]);
+        // It works with every colour off.
+        let off = "brackets = false\nguides = false\njsx_tags = false\nkeywords = false\nvariables = false\n";
+        h.app.inner.borrow_mut().config.editor.colors = toml::from_str(off).unwrap();
+        h.app.apply_config();
+        open_from_explorer(&h, &page, "load.py");
+        let view = shown_editor(&page).unwrap();
+        pump(400);
+        let dim = code_colours(&h).2;
+        let grey = |text: &str| colour_of(&view, text, 0) == dim;
+
+        put_cursor(&view, "2 + 3", 0);
+        xdo(&["key", "shift+F8"]);
+        assert!(wait_until(&|| grey("import"), 3));
+        assert!(!grey("(2 +") && !grey(")])") && grey("[1") && grey("return"));
+        xdo(&["key", "shift+F8"]);
+        assert!(wait_until(&|| !grey("[1"), 3), "grows to the list");
+        assert!(grey("sum"));
+        for _ in 0..6 {
+            xdo(&["key", "shift+F8"]);
+            pump(60);
+        }
+        assert!(
+            !grey("def") && !grey("return") && grey("import") && grey("print"),
+            "stops at the outermost"
+        );
+        screenshot(&h.app.window, "focus-dim");
+
+        // Highlight shows the same block, in a tinted box.
+        let inside = || {
+            let (line, _) = place_of(&view, "# A note", 0);
+            let (y, height) = view.line_yrange(&view.buffer().iter_at_line(line).unwrap());
+            let below = view.line_yrange(&view.buffer().iter_at_line(1).unwrap());
+            let x = view.iter_location(&view.buffer().iter_at_line_offset(line, 2).unwrap()).x();
+            (pixel(&view, x, y + height / 2), pixel(&view, x, below.0 + below.1 / 2))
+        };
+        let (a, b) = inside();
+        assert_eq!(a, b);
+        xdo(&["key", "F8"]);
+        assert!(wait_until(&|| !grey("import"), 3));
+        let (a, b) = inside();
+        assert_ne!(a, b, "a box");
+        screenshot(&h.app.window, "focus-box");
+        xdo(&["key", "Escape"]);
+        pump(150);
+        let (a, b) = inside();
+        assert_eq!(a, b, "Esc clears it");
+
+        // The cursor moving, and an edit, clear it too.
+        put_cursor(&view, "2 + 3", 0);
+        xdo(&["key", "shift+F8"]);
+        assert!(wait_until(&|| grey("import"), 3));
+        xdo(&["key", "Right"]);
+        assert!(wait_until(&|| !grey("import"), 3));
+        xdo(&["key", "shift+F8"]);
+        assert!(wait_until(&|| grey("import"), 3));
+        let buffer = view.buffer();
+        buffer.insert(&mut buffer.end_iter(), "# end\n");
+        assert!(!grey("import"));
+        // Asked for before the text is read again: shown right after.
+        xdo(&["key", "shift+F8"]);
+        assert!(wait_until(&|| grey("import"), 3));
+
+        // The search bar's Esc first.
+        xdo(&["key", "ctrl+f"]);
+        let find = || widgets(&page).iter().any(|w| w.widget_name() == "editor-find" && w.is_mapped());
+        assert!(wait_until(&find, 3));
+        assert!(grey("import"));
+        xdo(&["key", "Escape"]);
+        assert!(wait_until(&|| !find(), 3));
+        assert!(grey("import"), "only the search bar closed");
+        xdo(&["key", "Escape"]);
+        assert!(wait_until(&|| !grey("import"), 3));
+
+        put_cursor(&view, "import", 0);
+        xdo(&["key", "F8"]);
+        let said = |text: &str| label_texts(&h.app.window).iter().any(|l| l.contains(text));
+        assert!(wait_until(&|| said("No block at the cursor"), 3));
+    });
+}
+
+#[test]
+fn focus_keeps_the_guide_of_the_block() {
+    if !have_input() {
+        return;
+    }
+    gtk4::test_synced(|| {
+        let h = Harness::new("focus-guide");
+        let js = "function f() {\n  one;\n  two;\n}\n";
+        let (repo, page) = colours_project(&h, "guide", &[("a.js", js), ("b.py", "a = 1\n")]);
+        open_from_explorer(&h, &page, "a.js");
+        let view = shown_editor(&page).unwrap();
+        pump(400);
+        put_cursor(&view, "one", 0);
+        let before = guide_pixels(&view, 0, 2);
+        assert_ne!(before.0, before.1);
+        xdo(&["key", "shift+F8"]);
+        let dim = code_colours(&h).2;
+        assert!(wait_until(&|| colour_of(&view, "function", 0) == dim, 3));
+        assert_eq!(guide_pixels(&view, 0, 2), before, "it is inside the block");
+
+        // Asked for while an edit is still to be read: it says so afterwards.
+        let said = |text: &str| label_texts(&h.app.window).iter().any(|l| l.contains(text));
+        open_from_explorer(&h, &page, "b.py");
+        let view = shown_editor(&page).unwrap();
+        put_cursor(&view, "1", 0);
+        view.buffer().insert_at_cursor("2");
+        h.app.run_action("highlight-block");
+        assert!(wait_until(&|| said("No block at the cursor"), 3));
+
+        // A diff is no editor tab.
+        pump(1500);
+        std::fs::write(repo.join("b.py"), "a = 3\n").unwrap();
+        pump(500);
+        click_widget(&h, &named_widget(&shown_doc(&page), "project-diff"));
+        pump(800);
+        h.app.run_action("highlight-block");
+        assert!(wait_until(&|| said("editor tab, not in a diff"), 3));
+    });
+}
+
+#[test]
+fn colours_never_block_typing_in_dense_code() {
+    if !have_input() {
+        return;
+    }
+    gtk4::test_synced(|| {
+        let h = Harness::new("colours-dense");
+        // Code squeezed into lines below the limit for minified code.
+        let text = format!("{}\n", "f([1],{a:(2)});".repeat(33)).repeat(90);
+        let (_repo, page) = colours_project(&h, "dense", &[("app.js", &text)]);
+        open_from_explorer(&h, &page, "app.js");
+        let view = shown_editor(&page).unwrap();
+        pump(3000);
+        let context = glib::MainContext::default();
+        let mut longest = Duration::ZERO;
+        view.buffer().insert(&mut view.buffer().start_iter(), "a;\n");
+        let until = Instant::now() + Duration::from_millis(2500);
+        while Instant::now() < until {
+            let start = Instant::now();
+            if context.iteration(false) {
+                longest = longest.max(start.elapsed());
+            } else {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        eprintln!("LONGEST {longest:?}");
+        assert!(longest < Duration::from_millis(500), "{longest:?}");
+    });
+}
+
+#[test]
+fn focus_by_right_click() {
+    if !have_input() {
+        return;
+    }
+    gtk4::test_synced(|| {
+        let h = Harness::new("focus-click");
+        let (_repo, page) = colours_project(&h, "click", &[("load.py", COLOURS_PY)]);
+        open_from_explorer(&h, &page, "load.py");
+        let view = shown_editor(&page).unwrap();
+        pump(400);
+        let dim = code_colours(&h).2;
+        let grey = |text: &str| colour_of(&view, text, 0) == dim;
+        let menu = || widgets(&view).iter().any(|w| w.is::<gtk4::PopoverMenu>() && w.is_mapped());
+        let click = |key: Option<&str>| {
+            let (line, col) = place_of(&view, "2 + 3", 0);
+            point_at_text(&h, &view, line, col);
+            if let Some(key) = key {
+                xdo(&["keydown", key]);
+            }
+            xdo(&["click", "3"]);
+            if let Some(key) = key {
+                xdo(&["keyup", key]);
+            }
+            pump(250);
+        };
+        click(Some("alt"));
+        assert!(grey("import") && !grey("(2 +") && !menu());
+        assert_eq!(view.buffer().iter_at_mark(&view.buffer().get_insert()).line(), 4);
+        click(Some("alt"));
+        assert!(!grey("[1"), "again: the block around it");
+        click(Some("ctrl"));
+        assert!(!grey("import") && !menu(), "a box instead");
+        click(None);
+        assert!(menu(), "a plain right click opens the menu");
+    });
+}
+
+#[test]
+fn focus_keys_reach_the_terminal_program() {
+    if !have_input() {
+        return;
+    }
+    gtk4::test_synced(|| {
+        let h = Harness::new("focus-terminal");
+        let term = h.app.inner.borrow().panes.values().next().unwrap().term.clone();
+        let text = || term.text_format(vte4::Format::Text).unwrap_or_default().to_string();
+        assert!(wait_until(&|| !text().trim().is_empty(), 8));
+        h.point(&term);
+        xdo(&["click", "1"]);
+        xdo(&["type", "cat -v\n"]);
+        pump(500);
+        xdo(&["key", "F8"]);
+        assert!(wait_until(&|| text().contains("^[[19~"), 5), "{}", text());
+        xdo(&["key", "ctrl+c"]);
+        pump(200);
+    });
+}
+
+/// The suggestion popup of `view`, if it is on screen.
+fn suggest_popup(view: &gtk4::TextView) -> Option<gtk4::Widget> {
+    let mut child = view.first_child();
+    while let Some(w) = child {
+        if w.type_().name() == "GtkSourceCompletionList" {
+            return Some(w).filter(|w| w.is_mapped());
+        }
+        child = w.next_sibling();
+    }
+    None
+}
+
+/// The names on screen, and the selected one.
+fn suggested(view: &gtk4::TextView) -> (Vec<String>, String) {
+    let Some(popup) = suggest_popup(view) else {
+        return Default::default();
+    };
+    let mut names = Vec::new();
+    let mut selected = String::new();
+    for cell in widgets(&popup)
+        .into_iter()
+        .filter(|w| w.type_().name() == "GtkSourceCompletionCell" && w.has_css_class("typed-text") && w.is_mapped())
+    {
+        let name = label_texts(&cell).concat();
+        if cell.parent().is_some_and(|row| {
+            std::iter::successors(Some(row), |w| w.parent())
+                .take(3)
+                .any(|w| w.state_flags().contains(gtk4::StateFlags::SELECTED))
+        }) {
+            selected = name.clone();
+        }
+        names.push(name);
+    }
+    (names, selected)
+}
+
+/// The popup is as high as its rows ask for.
+fn suggest_fits(view: &gtk4::TextView) -> bool {
+    suggest_popup(view).is_some_and(|p| {
+        let surface = p.native().unwrap().surface().unwrap();
+        surface.height() == p.measure(gtk4::Orientation::Vertical, -1).1
+    })
+}
+
+fn whole_text(view: &gtk4::TextView) -> String {
+    let (start, end) = view.buffer().bounds();
+    view.buffer().text(&start, &end, true).to_string()
+}
+
+const SUGGEST_LIB: &str = "def helper():\n    pass\n\ndef helper_two():\n    pass\n\ndef helium():\n    pass\n";
+
+/// A project with the fake Python server; None without node.
+fn suggest_project(h: &Harness, name: &str, files: &[(&str, &str)]) -> (PathBuf, gtk4::Widget) {
+    let mut all = vec![("lib.py", SUGGEST_LIB)];
+    all.extend(files);
+    colours_project(h, name, &all)
+}
+
+fn suggest_ready() -> bool {
+    if !have_input() {
+        return false;
+    }
+    if Command::new("node").arg("--version").output().is_err() {
+        eprintln!("SKIPPED: the fake language server needs node");
+        return false;
+    }
+    install_fake_pyright();
+    true
+}
+
+/// Put the cursor at the end of the text and type there.
+fn type_at_end(view: &gtk4::TextView, text: &str) {
+    view.buffer().place_cursor(&view.buffer().end_iter());
+    view.grab_focus();
+    pump(100);
+    for (i, line) in text.split('\n').enumerate() {
+        // `type` sends a line feed, which a text view ignores.
+        if i > 0 {
+            xdo(&["key", "Return"]);
+        }
+        if !line.is_empty() {
+            xdo(&["type", "--delay", "30", line]);
+        }
+    }
+    pump(300);
+}
+
+#[test]
+fn suggest_while_typing() {
+    if !suggest_ready() {
+        return;
+    }
+    gtk4::test_synced(|| {
+        let h = Harness::new("suggest-typing");
+        let (_repo, page) = suggest_project(&h, "typing", &[("main.py", "x = 1\n")]);
+        open_from_explorer(&h, &page, "main.py");
+        let view = shown_editor(&page).unwrap();
+        type_at_end(&view, "hel");
+        assert!(
+            wait_until(&|| suggested(&view).0 == ["helium", "helper", "helper_two"], 8),
+            "{:?}",
+            suggested(&view)
+        );
+        assert_eq!(suggested(&view).1, "helium");
+        screenshot(&h.app.window, "suggest-list");
+        xdo(&["key", "Down"]);
+        assert!(wait_until(&|| suggested(&view).1 == "helper", 3), "{:?}", suggested(&view));
+        xdo(&["key", "Return"]);
+        assert!(wait_until(&|| whole_text(&view) == "x = 1\nhelper", 3), "{:?}", whole_text(&view));
+        assert!(wait_until(&|| suggest_popup(&view).is_none(), 3));
+        xdo(&["key", "ctrl+z"]);
+        assert!(wait_until(&|| whole_text(&view) == "x = 1\nhel", 3), "{:?}", whole_text(&view));
+
+        // Narrowed letter by letter, and wider again after a backspace.
+        type_at_end(&view, "p");
+        assert!(wait_until(&|| suggested(&view).0 == ["helper", "helper_two"], 5));
+        xdo(&["key", "BackSpace"]);
+        assert!(wait_until(&|| suggested(&view).0.len() == 3, 5), "{:?}", suggested(&view));
+        xdo(&["key", "Tab"]);
+        assert!(wait_until(&|| whole_text(&view) == "x = 1\nhelium", 3), "{:?}", whole_text(&view));
+
+        // Opened anew, it is as high as it needs to be.
+        type_at_end(&view, "\nh");
+        assert!(wait_until(&|| suggested(&view).0.len() == 3 && suggest_fits(&view), 5), "cut off");
+        // A click, after the pointer rested there.
+        type_at_end(&view, "el");
+        assert!(wait_until(&|| suggested(&view).0.len() == 3, 5));
+        let popup = suggest_popup(&view).unwrap();
+        let row = widgets(&popup)
+            .into_iter()
+            .find(|w| w.downcast_ref::<gtk4::Label>().is_some_and(|l| l.label() == "helper_two"))
+            .unwrap();
+        let at = window_point(&h, &row);
+        xdo(&["mousemove", "--window", &h.window, &at.0.to_string(), &at.1.to_string()]);
+        pump(150);
+        xdo(&["click", "1"]);
+        assert!(
+            wait_until(&|| whole_text(&view).ends_with("\nhelper_two"), 3),
+            "{:?}",
+            whole_text(&view)
+        );
+
+        // Esc closes the list and nothing else.
+        type_at_end(&view, "\nhel");
+        assert!(wait_until(&|| suggest_popup(&view).is_some(), 5));
+        xdo(&["key", "Escape"]);
+        assert!(wait_until(&|| suggest_popup(&view).is_none(), 3));
+        assert!(whole_text(&view).ends_with("\nhel") && view.has_focus());
+        // Ctrl+Space brings it back; moving away closes it.
+        xdo(&["key", "ctrl+space"]);
+        assert!(wait_until(&|| suggest_popup(&view).is_some(), 5), "Ctrl+Space");
+        xdo(&["key", "Home"]);
+        assert!(wait_until(&|| suggest_popup(&view).is_none(), 3));
+    });
+}
+
+#[test]
+fn suggest_after_a_dot_and_details() {
+    if !suggest_ready() {
+        return;
+    }
+    gtk4::test_synced(|| {
+        let h = Harness::new("suggest-dot");
+        let (_repo, page) = suggest_project(&h, "dot", &[("main.py", "/* 😀é */ obj")]);
+        open_from_explorer(&h, &page, "main.py");
+        let view = shown_editor(&page).unwrap();
+        type_at_end(&view, ".");
+        assert!(wait_until(&|| suggested(&view).0 == ["alpha", "beta"], 8), "{:?}", suggested(&view));
+        let docs = |text: &str| suggest_popup(&view).is_some_and(|p| label_texts(&p).iter().any(|l| l == text));
+        pump(300);
+        assert!(!docs("About alpha."), "only when asked");
+        xdo(&["key", "ctrl+space"]);
+        assert!(wait_until(&|| docs("About alpha.") && docs("function alpha()"), 5));
+        screenshot(&h.app.window, "suggest-details");
+        xdo(&["key", "Down"]);
+        assert!(wait_until(&|| docs("About beta."), 5));
+        xdo(&["key", "Return"]);
+        assert!(
+            wait_until(&|| whole_text(&view) == "/* 😀é */ obj.beta", 3),
+            "{:?}",
+            whole_text(&view)
+        );
+        type_at_end(&view, ".");
+        assert!(wait_until(&|| docs("About alpha."), 5), "stays as left");
+        xdo(&["key", "ctrl+space"]);
+        assert!(wait_until(&|| !docs("About alpha."), 3));
+        assert_eq!(suggested(&view).0, ["alpha", "beta"], "the list is still there");
+    });
+}
+
+#[test]
+fn suggest_keeps_enter_and_tab() {
+    if !suggest_ready() {
+        return;
+    }
+    gtk4::test_synced(|| {
+        let h = Harness::new("suggest-keys");
+        let term = h.app.inner.borrow().panes.values().next().unwrap().term.clone();
+        let screen = || term.text_format(vte4::Format::Text).unwrap_or_default().to_string();
+        assert!(wait_until(&|| !screen().trim().is_empty(), 8));
+        h.point(&term);
+        xdo(&["click", "1"]);
+        xdo(&["type", "cat -v\n"]);
+        pump(500);
+        xdo(&["key", "ctrl+space"]);
+        assert!(wait_until(&|| screen().contains("^@"), 5), "{}", screen());
+        xdo(&["key", "ctrl+c"]);
+
+        let (_repo, page) = suggest_project(&h, "keys", &[("main.py", "")]);
+        open_from_explorer(&h, &page, "main.py");
+        let view = shown_editor(&page).unwrap();
+        type_at_end(&view, "helium");
+        pump(1500);
+        assert!(suggest_popup(&view).is_none(), "{:?}", suggested(&view));
+        xdo(&["key", "Return"]);
+        xdo(&["key", "Tab"]);
+        assert!(wait_until(&|| whole_text(&view) == "helium\n\t", 3), "{:?}", whole_text(&view));
+    });
+}
+
+#[test]
+fn suggest_not_everywhere() {
+    if !suggest_ready() {
+        return;
+    }
+    gtk4::test_synced(|| {
+        let h = Harness::new("suggest-where");
+        let (repo, page) = suggest_project(
+            &h,
+            "where",
+            &[
+                ("main.py", "x = 1\n"),
+                ("notes.md", "helper helium\n"),
+                ("plain.txt", "helper helium\n"),
+            ],
+        );
+        open_from_explorer(&h, &page, "main.py");
+        let view = shown_editor(&page).unwrap();
+        type_at_end(&view, "hel");
+        assert!(wait_until(&|| suggest_popup(&view).is_some(), 8));
+        let typed = |text: &str| {
+            view.buffer().set_text("x = 1\n");
+            pump(50);
+            type_at_end(&view, text);
+            pump(500);
+            suggested(&view).0
+        };
+        for none in ["# hel", "x # hel", "\"hel", "\"\"\"\nhel", "12", "12."] {
+            assert_eq!(typed(none), Vec::<String>::new(), "{none:?}");
+        }
+        for some in ["f\"{hel", "\"a\" + hel", "# a\nhel", "(hel"] {
+            assert_eq!(typed(some).len(), 3, "{some:?}");
+        }
+        // Pasted text is not typing.
+        view.buffer().set_text("hel");
+        pump(400);
+        assert!(suggest_popup(&view).is_none());
+        // Read-only, as a library file is.
+        view.buffer().set_text("x = 1\nhel");
+        view.set_editable(false);
+        type_at_end(&view, "");
+        xdo(&["key", "ctrl+space"]);
+        pump(500);
+        assert!(suggest_popup(&view).is_none());
+        view.set_editable(true);
+        h.app.inner.borrow_mut().config.editor.suggestions = false;
+        h.app.apply_config();
+        assert_eq!(typed("hel"), Vec::<String>::new(), "switched off");
+        h.app.inner.borrow_mut().config.editor.suggestions = true;
+        h.app.apply_config();
+        assert_eq!(typed("hel").len(), 3);
+        xdo(&["key", "Escape"]);
+
+        for name in ["notes.md", "plain.txt"] {
+            open_from_explorer(&h, &page, name);
+            let view = shown_editor(&page).unwrap();
+            type_at_end(&view, "hel");
+            pump(400);
+            assert!(suggest_popup(&view).is_none(), "{name}");
+        }
+        std::fs::write(repo.join("lib.py"), format!("{SUGGEST_LIB}\nx = 1\n")).unwrap();
+        h.app.open_changes(&repo.join("lib.py"), false).unwrap();
+        pump(800);
+        let view = named_widget(&shown_doc(&page), "diff-right").downcast::<gtk4::TextView>().unwrap();
+        type_at_end(&view, "hel");
+        pump(500);
+        assert!(whole_text(&view).ends_with("hel") && suggest_popup(&view).is_none(), "a diff tab");
+    });
+}
+
+#[test]
+fn suggest_words_in_other_languages() {
+    if !have_input() {
+        return;
+    }
+    gtk4::test_synced(|| {
+        let h = Harness::new("suggest-words");
+        let text = "fn main() {\n    let settings = read_settings();\n    /* é😀 */ ";
+        let (_repo, page) = suggest_project(&h, "words", &[("main.rs", text)]);
+        open_from_explorer(&h, &page, "main.rs");
+        let view = shown_editor(&page).unwrap();
+        type_at_end(&view, "se");
+        assert!(
+            wait_until(&|| suggested(&view).0 == ["settings", "read_settings"], 5),
+            "{:?}",
+            suggested(&view)
+        );
+        screenshot(&h.app.window, "suggest-words");
+        xdo(&["key", "Return"]);
+        assert!(
+            wait_until(&|| whole_text(&view) == format!("{text}settings"), 3),
+            "{:?}",
+            whole_text(&view)
+        );
+        // In the middle of a name: what follows is not doubled.
+        let buffer = view.buffer();
+        buffer.set_text(&format!("{text}ings"));
+        put_cursor(&view, "ings", 2);
+        type_keys(&h, "sett");
+        assert!(wait_until(&|| suggest_popup(&view).is_some(), 5));
+        xdo(&["key", "Tab"]);
+        assert!(
+            wait_until(&|| whole_text(&view) == format!("{text}settings"), 3),
+            "{:?}",
+            whole_text(&view)
+        );
+        let cursor = || buffer.iter_at_mark(&buffer.get_insert()).offset();
+        assert!(wait_until(&|| cursor() == buffer.char_count(), 3), "after the name: {}", cursor());
+        assert_eq!(whole_text(&view), format!("{text}settings"));
+        // Nothing after a dot alone.
+        type_keys(&h, ".");
+        pump(400);
+        assert!(suggest_popup(&view).is_none());
+    });
+}
+
+#[test]
+fn suggest_survives_slow_answers() {
+    if !suggest_ready() {
+        return;
+    }
+    gtk4::test_synced(|| {
+        std::env::set_var("FAKE_LSP_DELAY", "1000");
+        let h = Harness::new("suggest-slow");
+        let (_repo, page) = suggest_project(&h, "slow", &[("main.py", "x = 1\n")]);
+        open_from_explorer(&h, &page, "main.py");
+        let view = shown_editor(&page).unwrap();
+        type_at_end(&view, "helper");
+        assert_eq!(whole_text(&view), "x = 1\nhelper");
+        assert!(
+            wait_until(&|| suggested(&view).0 == ["helper", "helper_two"], 8),
+            "{:?}",
+            suggested(&view)
+        );
+        pump(1500);
+        assert_eq!(whole_text(&view), "x = 1\nhelper");
+        // A new line while an answer is on its way: it must not land there.
+        type_at_end(&view, "\nhel");
+        type_at_end(&view, " = 2\n");
+        pump(3500);
+        assert!(suggest_popup(&view).is_none(), "{:?}", suggested(&view));
+        assert_eq!(whole_text(&view), "x = 1\nhelper\nhel = 2\n");
+        type_at_end(&view, "hel");
+        h.app.run_action("close-pane");
+        pump(2500);
+        std::env::remove_var("FAKE_LSP_DELAY");
+    });
+}
+
+#[test]
+fn suggest_with_autosave_and_agents() {
+    if !suggest_ready() {
+        return;
+    }
+    gtk4::test_synced(|| {
+        let h = Harness::new("suggest-disk");
+        let (repo, page) = suggest_project(&h, "disk", &[("main.py", "x = 1\n")]);
+        open_from_explorer(&h, &page, "main.py");
+        let view = shown_editor(&page).unwrap();
+        type_at_end(&view, "hel");
+        assert!(wait_until(&|| suggested(&view).0.len() == 3, 8));
+        let file = repo.join("main.py");
+        assert!(
+            wait_until(&|| std::fs::read_to_string(&file).unwrap() == "x = 1\nhel", 6),
+            "autosave"
+        );
+        pump(300);
+        assert_eq!(suggested(&view).0.len(), 3, "the list stays open");
+        std::fs::write(&file, "# an agent's\nnew = 2\n").unwrap();
+        assert!(wait_until(&|| whole_text(&view) == "# an agent's\nnew = 2\n", 6));
+        assert!(wait_until(&|| suggest_popup(&view).is_none(), 3));
+        xdo(&["key", "Return"]);
+        pump(300);
+        assert!(!whole_text(&view).contains("helium"), "{:?}", whole_text(&view));
+    });
+}
+
+#[test]
+fn suggest_long_list_scrolls() {
+    if !have_input() {
+        return;
+    }
+    gtk4::test_synced(|| {
+        let h = Harness::new("suggest-long");
+        let names: String = (10..60).map(|i| format!("let name_{i} = {i};\n")).collect();
+        let (_repo, page) = suggest_project(&h, "long", &[("main.rs", &names)]);
+        open_from_explorer(&h, &page, "main.rs");
+        let view = shown_editor(&page).unwrap();
+        type_at_end(&view, "na");
+        assert!(
+            wait_until(&|| suggested(&view).0.len() == 9 && suggest_fits(&view), 5),
+            "{:?}",
+            suggested(&view)
+        );
+        assert_eq!(suggested(&view).0[0], "name_10");
+        let at = window_point(&h, &suggest_popup(&view).unwrap());
+        xdo(&["mousemove", "--window", &h.window, &at.0.to_string(), &at.1.to_string()]);
+        pump(300);
+        xdo(&["click", "5"]);
+        assert!(
+            wait_until(&|| suggested(&view).0.first().is_some_and(|n| n != "name_10"), 3),
+            "{:?}",
+            suggested(&view)
+        );
+        xdo(&["key", "Next"]);
+        let moved = || !["", "name_10"].contains(&suggested(&view).1.as_str());
+        assert!(wait_until(&moved, 3), "Page Down");
+        let chosen = suggested(&view).1;
+        xdo(&["key", "Return"]);
+        assert!(wait_until(&|| whole_text(&view).ends_with(&format!(";\n{chosen}")), 3), "{chosen}");
+    });
+}
+
+/// No language server is installed, and `npm` is this script.
+fn suggest_without_server(h: &Harness, npm: &str) {
+    let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap());
+    assert!(data.starts_with(std::env::temp_dir()), "never the real one");
+    let _ = std::fs::remove_dir_all(data.join("oxishell/language-servers"));
+    let bin = h.root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(bin.join("npm"), npm).unwrap();
+    std::fs::set_permissions(bin.join("npm"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(bin.join("fake-lsp.js"), include_str!("fixtures/fake-lsp.js")).unwrap();
+    // Found before the real one, which must never run here.
+    let path = std::env::var("PATH").unwrap();
+    std::env::set_var("PATH", format!("{}:{path}", bin.display()));
+}
+
+const NPM_WORKS: &str =
+    "#!/bin/sh\nsleep 1\nmkdir -p node_modules/pyright\ncp \"${0%/*}/fake-lsp.js\" node_modules/pyright/langserver.index.js\n";
+
+fn setup_bar(page: &gtk4::Widget) -> Option<gtk4::Widget> {
+    widgets(page)
+        .into_iter()
+        .find(|w| w.widget_name() == "suggest-setup" && w.is_mapped())
+}
+
+/// The texts of the bar's buttons on screen.
+fn setup_buttons(page: &gtk4::Widget) -> Vec<String> {
+    let Some(bar) = setup_bar(page) else { return Vec::new() };
+    let buttons = widgets(&bar).into_iter().filter(|w| w.is_mapped());
+    buttons
+        .filter_map(|w| w.downcast::<gtk4::Button>().ok())
+        .filter_map(|b| b.label().map(|l| l.to_string()))
+        .collect()
+}
+
+fn press_setup(h: &Harness, page: &gtk4::Widget, label: &str) {
+    let bar = setup_bar(page).expect("the bar");
+    let button = widgets(&bar)
+        .into_iter()
+        .find(|w| {
+            w.downcast_ref::<gtk4::Button>()
+                .is_some_and(|b| b.label().as_deref() == Some(label))
+        })
+        .unwrap();
+    click_widget(h, &button);
+}
+
+#[test]
+fn suggest_setup_downloads() {
+    if !suggest_ready() {
+        return;
+    }
+    gtk4::test_synced(|| {
+        let h = Harness::new("suggest-get");
+        let text = "helper_local = 1\n";
+        let (_repo, page) = suggest_project(&h, "get", &[("main.py", text), ("other.py", "x = 1\n")]);
+        suggest_without_server(&h, NPM_WORKS);
+        open_from_explorer(&h, &page, "main.py");
+        let view = shown_editor(&page).unwrap();
+        pump(500);
+        assert!(setup_bar(&page).is_none(), "not before typing");
+        type_at_end(&view, "hel");
+        assert!(wait_until(&|| setup_bar(&page).is_some(), 5));
+        assert!(wait_until(&|| suggested(&view).0 == ["helper_local"], 5), "{:?}", suggested(&view));
+        assert_eq!(setup_buttons(&page), ["Download", "Not now"]);
+        let texts = label_texts(&setup_bar(&page).unwrap()).concat();
+        assert!(
+            texts.contains("Suggestions for Python need Pyright") && texts.contains("npm"),
+            "{texts}"
+        );
+        assert!(view.has_focus());
+        screenshot(&h.app.window, "suggest-setup");
+        press_setup(&h, &page, "Download");
+        assert!(wait_until(
+            &|| setup_bar(&page).is_some_and(|b| label_texts(&b).concat().contains("Downloading")),
+            3
+        ));
+        assert_eq!(setup_buttons(&page), Vec::<String>::new());
+        assert!(wait_until(&|| setup_bar(&page).is_none(), 8), "gone when done");
+        type_at_end(&view, "\nhel");
+        assert!(
+            wait_until(&|| suggested(&view).0.contains(&"helium".into()), 8),
+            "{:?}",
+            suggested(&view)
+        );
+        assert!(setup_bar(&page).is_none());
+    });
+}
+
+#[test]
+fn suggest_setup_not_now_and_failures() {
+    if !suggest_ready() {
+        return;
+    }
+    gtk4::test_synced(|| {
+        let h = Harness::new("suggest-later");
+        let files = [("main.py", "x = 1\n"), ("other.py", "y = 1\n"), ("app.js", "let z = 1;\n")];
+        let (_repo, page) = suggest_project(&h, "later", &files);
+        suggest_without_server(&h, "#!/bin/sh\necho 'npm error network ENOTFOUND' >&2\nexit 1\n");
+        open_from_explorer(&h, &page, "main.py");
+        type_at_end(&shown_editor(&page).unwrap(), "a");
+        assert!(wait_until(&|| setup_bar(&page).is_some(), 5));
+        press_setup(&h, &page, "Download");
+        // Offline: said so, and it can be tried again.
+        let toast = || label_texts(&h.app.window).iter().any(|l| l.contains("reach the npm registry"));
+        assert!(wait_until(&toast, 6));
+        assert!(wait_until(&|| setup_buttons(&page) == ["Download", "Not now"], 3));
+        press_setup(&h, &page, "Not now");
+        assert!(wait_until(&|| setup_bar(&page).is_none(), 3));
+        type_at_end(&shown_editor(&page).unwrap(), "b");
+        open_from_explorer(&h, &page, "other.py");
+        type_at_end(&shown_editor(&page).unwrap(), "a");
+        pump(700);
+        assert!(setup_bar(&page).is_none(), "in no Python tab");
+        open_from_explorer(&h, &page, "app.js");
+        type_at_end(&shown_editor(&page).unwrap(), "a");
+        assert!(wait_until(&|| setup_bar(&page).is_some(), 5), "JavaScript still asks");
+        assert!(label_texts(&setup_bar(&page).unwrap()).concat().contains("TypeScript"));
+    });
+}
+
+/// The fake server in the place of TypeScript's.
+fn install_fake_typescript() {
+    use std::os::unix::fs::PermissionsExt;
+    let data = PathBuf::from(std::env::var_os("XDG_DATA_HOME").unwrap());
+    let lock = include_str!("../src/lsp/locks/typescript/package.json");
+    let version = lock.split("\"typescript\": \"").nth(1).unwrap().split('"').next().unwrap();
+    let arch = if cfg!(target_arch = "aarch64") { "arm64" } else { "x64" };
+    let dir = data.join(format!(
+        "oxishell/language-servers/typescript-{version}/node_modules/@typescript/typescript-linux-{arch}/lib"
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = format!("#!/usr/bin/env node\n{}", include_str!("fixtures/fake-lsp.js"));
+    std::fs::write(dir.join("tsc"), script).unwrap();
+    std::fs::set_permissions(dir.join("tsc"), std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn suggest_leaves_finished_names_alone() {
+    if !suggest_ready() {
+        return;
+    }
+    gtk4::test_synced(|| {
+        let h = Harness::new("suggest-finished");
+        let (_repo, page) = suggest_project(&h, "finished", &[("main.py", "if x:\n    y = 1\n")]);
+        open_from_explorer(&h, &page, "main.py");
+        let view = shown_editor(&page).unwrap();
+        let start = whole_text(&view);
+        type_at_end(&view, "helper");
+        assert!(
+            wait_until(&|| suggested(&view).0 == ["helper", "helper_two"], 8),
+            "{:?}",
+            suggested(&view)
+        );
+        xdo(&["key", "Return"]);
+        assert!(
+            wait_until(&|| whole_text(&view) == format!("{start}helper\n"), 3),
+            "{:?}",
+            whole_text(&view)
+        );
+        assert!(wait_until(&|| suggest_popup(&view).is_none(), 3));
+        // Another row is still inserted.
+        type_at_end(&view, "helper");
+        assert!(wait_until(&|| suggested(&view).0.len() == 2, 5));
+        xdo(&["key", "Down"]);
+        assert!(wait_until(&|| suggested(&view).1 == "helper_two", 3));
+        xdo(&["key", "Return"]);
+        assert!(
+            wait_until(&|| whole_text(&view) == format!("{start}helper\nhelper_two"), 3),
+            "{:?}",
+            whole_text(&view)
+        );
+
+        // Esc closes the list, and only the next one ends Dim outside block.
+        view.buffer().set_text("import os\nif x:\n    hel\n");
+        pump(300);
+        let buffer = view.buffer();
+        buffer.place_cursor(&buffer.iter_at_line_offset(2, 7).unwrap());
+        view.grab_focus();
+        pump(100);
+        let dim = code_colours(&h).2;
+        let dimmed = || colour_of(&view, "import", 0) == dim;
+        xdo(&["key", "shift+F8"]);
+        assert!(wait_until(&dimmed, 3), "all but the block");
+        xdo(&["key", "ctrl+space"]);
+        assert!(wait_until(&|| suggest_popup(&view).is_some(), 5));
+        xdo(&["key", "Escape"]);
+        assert!(wait_until(&|| suggest_popup(&view).is_none(), 3));
+        pump(200);
+        assert!(dimmed(), "still dimmed");
+        xdo(&["key", "Escape"]);
+        assert!(wait_until(&|| !dimmed(), 3));
+    });
+}
+
+#[test]
+fn suggest_dollar_names_and_vowel_signs() {
+    if !suggest_ready() {
+        return;
+    }
+    install_fake_typescript();
+    gtk4::test_synced(|| {
+        let h = Harness::new("suggest-dollar");
+        let js = "function $form() {}\nfunction form() {}\nfunction console() {}\nfunction a$bar() {}\n";
+        let files = [("app.js", js), ("page.html", "<p>किताब</p>\n<p>")];
+        let (_repo, page) = suggest_project(&h, "dollar", &files);
+        open_from_explorer(&h, &page, "app.js");
+        let view = shown_editor(&page).unwrap();
+        for (typed, name) in [("$fo", "$form"), ("a$b", "a$bar"), ("con", "console")] {
+            view.buffer().set_text(js);
+            pump(50);
+            type_at_end(&view, typed);
+            assert!(wait_until(&|| suggested(&view).0 == [name], 8), "{typed}: {:?}", suggested(&view));
+            xdo(&["key", "Return"]);
+            assert!(
+                wait_until(&|| whole_text(&view) == format!("{js}{name}"), 3),
+                "{:?}",
+                whole_text(&view)
+            );
+        }
+        open_from_explorer(&h, &page, "page.html");
+        let view = shown_editor(&page).unwrap();
+        let start = whole_text(&view);
+        let buffer = view.buffer();
+        buffer.place_cursor(&buffer.end_iter());
+        view.grab_focus();
+        buffer.insert_interactive_at_cursor("कित", true);
+        pump(400);
+        if suggest_popup(&view).is_none() {
+            xdo(&["key", "ctrl+space"]);
+        }
+        assert!(wait_until(&|| suggested(&view).0 == ["किताब"], 5), "{:?}", suggested(&view));
+        xdo(&["key", "Return"]);
+        assert!(
+            wait_until(&|| whole_text(&view) == format!("{start}किताब"), 3),
+            "{:?}",
+            whole_text(&view)
+        );
+    });
+}

@@ -25,6 +25,38 @@ const BRANCH_FALLBACK: &str = "emblem-shared-symbolic";
 pub const ACTIVITY: &str = "oxishell-activity-symbolic";
 const ACTIVITY_FALLBACK: &str = "x-office-spreadsheet-symbolic";
 
+/// The kinds of names in the editor's suggestion list.
+const SUGGEST_ICONS: [(&str, &[u8]); 7] = [
+    (
+        "oxishell-suggest-function-symbolic",
+        include_bytes!("../../data/icons/oxishell-suggest-function-symbolic.svg"),
+    ),
+    (
+        "oxishell-suggest-variable-symbolic",
+        include_bytes!("../../data/icons/oxishell-suggest-variable-symbolic.svg"),
+    ),
+    (
+        "oxishell-suggest-class-symbolic",
+        include_bytes!("../../data/icons/oxishell-suggest-class-symbolic.svg"),
+    ),
+    (
+        "oxishell-suggest-keyword-symbolic",
+        include_bytes!("../../data/icons/oxishell-suggest-keyword-symbolic.svg"),
+    ),
+    (
+        "oxishell-suggest-property-symbolic",
+        include_bytes!("../../data/icons/oxishell-suggest-property-symbolic.svg"),
+    ),
+    (
+        "oxishell-suggest-module-symbolic",
+        include_bytes!("../../data/icons/oxishell-suggest-module-symbolic.svg"),
+    ),
+    (
+        "oxishell-suggest-word-symbolic",
+        include_bytes!("../../data/icons/oxishell-suggest-word-symbolic.svg"),
+    ),
+];
+
 /// Sidebar logos of AI agents (one colour, recoloured by CSS).
 const AGENT_ICONS: [(&str, &str, &[u8]); 6] = [
     (
@@ -103,7 +135,7 @@ fn install(display: &gdk::Display) -> Result<(), String> {
         (ACTIVITY, include_bytes!("../../data/icons/oxishell-activity-symbolic.svg")),
     ];
     let agent_icons = AGENT_ICONS.iter().map(|(_, name, bytes)| (*name, *bytes));
-    for (name, bytes) in icons.into_iter().chain(agent_icons) {
+    for (name, bytes) in icons.into_iter().chain(SUGGEST_ICONS).chain(agent_icons) {
         let path = icon_dir.join(format!("{name}.svg"));
         if std::fs::read(&path).ok().as_deref() != Some(bytes) {
             crate::paths::write_atomic(&path, bytes, 0o600).map_err(|e| format!("{name}: {e}"))?;
@@ -161,6 +193,21 @@ pub fn resolve(name: &'static str) -> &'static str {
         BRANCH => BRANCH_FALLBACK,
         ACTIVITY => ACTIVITY_FALLBACK,
         _ => name,
+    }
+}
+
+/// Icon and CSS class of a kind of suggestion. Without the bundled icons GTK
+/// draws nothing useful; the class still colours it.
+pub fn suggestion(kind: crate::completion::Kind) -> (&'static str, &'static str) {
+    use crate::completion::Kind::*;
+    match kind {
+        Function => ("oxishell-suggest-function-symbolic", "suggest-function"),
+        Variable => ("oxishell-suggest-variable-symbolic", "suggest-variable"),
+        Class => ("oxishell-suggest-class-symbolic", "suggest-class"),
+        Keyword => ("oxishell-suggest-keyword-symbolic", "suggest-keyword"),
+        Property => ("oxishell-suggest-property-symbolic", "suggest-variable"),
+        Module => ("oxishell-suggest-module-symbolic", "suggest-class"),
+        Word => ("oxishell-suggest-word-symbolic", "suggest-word"),
     }
 }
 

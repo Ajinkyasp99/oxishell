@@ -103,6 +103,11 @@ impl Client {
                     "textDocument": {
                         "definition": {"linkSupport": true},
                         "hover": {"contentFormat": ["markdown", "plaintext"]},
+                        "completion": {"completionItem": {
+                            "snippetSupport": false,
+                            "documentationFormat": ["markdown", "plaintext"],
+                            "resolveSupport": {"properties": ["documentation", "detail"]},
+                        }},
                     },
                 },
             }),

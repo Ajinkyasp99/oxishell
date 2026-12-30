@@ -205,7 +205,7 @@ impl Default for Git {
 }
 
 /// Optional check for a newer release, off by default. The only other network use is the language server
-/// download for Go to definition, which asks first.
+/// download for Go to definition and suggestions, which asks first.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Updates {
@@ -222,9 +222,12 @@ pub struct Editor {
     pub command: String,
     pub autosave: bool,
     pub autosave_delay_ms: u64,
-    /// Python whose packages "Go to definition" looks in: an interpreter or a
-    /// virtualenv folder. Empty = the terminal's, the project's, the system's.
+    /// Python whose packages "Go to definition" and suggestions look in: an
+    /// interpreter or a virtualenv folder. Empty = the terminal's, the project's, the system's.
     pub python_path: String,
+    pub colors: CodeColors,
+    /// Offer names while typing in an editor tab.
+    pub suggestions: bool,
 }
 
 impl Default for Editor {
@@ -234,6 +237,32 @@ impl Default for Editor {
             autosave: true,
             autosave_delay_ms: 1000,
             python_path: String::new(),
+            colors: CodeColors::default(),
+            suggestions: true,
+        }
+    }
+}
+
+/// Which parts of Python, JavaScript and TypeScript code editor tabs colour by
+/// structure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CodeColors {
+    pub brackets: bool,
+    pub guides: bool,
+    pub jsx_tags: bool,
+    pub keywords: bool,
+    pub variables: bool,
+}
+
+impl Default for CodeColors {
+    fn default() -> Self {
+        Self {
+            brackets: true,
+            guides: true,
+            jsx_tags: true,
+            keywords: true,
+            variables: true,
         }
     }
 }
@@ -394,6 +423,10 @@ pub const DEFAULT_SHORTCUTS_LINUX: &[(&str, &str, &str)] = &[
     ("prev-change", "<Shift>F7", "Previous change"),
     ("go-to-definition", "F12", "Go to definition"),
     ("go-back", "<Ctrl><Alt>minus", "Go back"),
+    ("highlight-block", "F8", "Highlight block"),
+    ("dim-outside-block", "<Shift>F8", "Dim outside block"),
+    // Ctrl on macOS too, as in other editors: ⌘Space is Spotlight.
+    ("suggest", "<Ctrl>space", "Show suggestions"),
 ];
 
 /// Every bindable action with its default accelerator (macOS: Command-based,
@@ -436,6 +469,10 @@ pub const DEFAULT_SHORTCUTS_MACOS: &[(&str, &str, &str)] = &[
     ("prev-change", "<Shift>F7", "Previous change"),
     ("go-to-definition", "F12", "Go to definition"),
     ("go-back", "<Ctrl>minus", "Go back"),
+    ("highlight-block", "F8", "Highlight block"),
+    ("dim-outside-block", "<Shift>F8", "Dim outside block"),
+    // Ctrl on macOS too, as in other editors: ⌘Space is Spotlight.
+    ("suggest", "<Ctrl>space", "Show suggestions"),
 ];
 
 /// The primary modifier as shown in help texts: Ctrl, or ⌘ on macOS.
@@ -734,6 +771,41 @@ mod tests {
         }
         assert_eq!(get(DEFAULT_SHORTCUTS_LINUX, "go-back"), "<Ctrl><Alt>minus");
         assert_eq!(get(DEFAULT_SHORTCUTS_MACOS, "go-back"), "<Ctrl>minus");
+    }
+
+    #[test]
+    fn block_focus_shortcuts_on_each_platform() {
+        for t in [DEFAULT_SHORTCUTS_LINUX, DEFAULT_SHORTCUTS_MACOS] {
+            let get = |a: &str| t.iter().find(|(x, _, _)| *x == a).unwrap().1;
+            assert_eq!(get("highlight-block"), "F8");
+            assert_eq!(get("dim-outside-block"), "<Shift>F8");
+            for key in ["F8", "<Shift>F8"] {
+                assert_eq!(t.iter().filter(|(_, k, _)| *k == key).count(), 1, "{key}");
+            }
+        }
+    }
+
+    #[test]
+    fn suggestions_are_on_with_one_shortcut_on_each_platform() {
+        for t in [DEFAULT_SHORTCUTS_LINUX, DEFAULT_SHORTCUTS_MACOS] {
+            assert_eq!(t.iter().find(|(x, _, _)| *x == "suggest").unwrap().1, "<Ctrl>space");
+            assert_eq!(t.iter().filter(|(_, k, _)| *k == "<Ctrl>space").count(), 1);
+        }
+        assert!(Config::default().editor.suggestions);
+        let c = Config::parse("[editor]\nsuggestions = false\n").unwrap();
+        assert!(!c.editor.suggestions && c.editor.autosave);
+        assert_eq!(Config::parse(&toml::to_string(&c).unwrap()).unwrap().editor, c.editor);
+    }
+
+    #[test]
+    fn code_colors_are_on_and_can_be_switched_off() {
+        let all = CodeColors::default();
+        assert!(all.brackets && all.guides && all.jsx_tags && all.keywords && all.variables);
+        let c = Config::parse("[editor.colors]\nvariables = false\n").unwrap();
+        assert_eq!(c.editor.colors, CodeColors { variables: false, ..all });
+        let text = toml::to_string(&c).unwrap();
+        assert_eq!(Config::parse(&text).unwrap().editor.colors, c.editor.colors);
+        assert!(Config::parse("[editor.colors]\ntags = true\n").is_err());
     }
 
     #[test]

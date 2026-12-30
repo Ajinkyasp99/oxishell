@@ -53,18 +53,30 @@ pub struct CodeNav {
     back: RefCell<Vec<(WorkspaceId, Place)>>,
     /// The latest jump asked for; an older answer is ignored.
     turn: Cell<u64>,
-    installing: Cell<bool>,
+    installing: Cell<Option<Lang>>,
     idle: RefCell<Option<glib::SourceId>>,
+    /// Languages whose server the user doesn't want now: suggestions ask again
+    /// after a restart.
+    pub(super) declined: RefCell<Vec<Lang>>,
 }
 
 impl CodeNav {
+    pub(super) fn service(&self) -> Arc<Service> {
+        self.service.clone()
+    }
+
+    /// The language whose server is being downloaded.
+    pub(super) fn installing(&self) -> Option<Lang> {
+        self.installing.get()
+    }
+
     /// The app closes.
     pub fn stop(&self) {
         self.service.stop_idle(Duration::ZERO);
     }
 
     /// Check for unused servers once, [`IDLE`] after the last question.
-    fn stop_later(app: &AppRc) {
+    pub(super) fn stop_later(app: &AppRc) {
         let w = app.weak();
         let timer = glib::timeout_add_local_once(IDLE, move || {
             let Some(app) = w.upgrade() else { return };
@@ -84,7 +96,7 @@ impl CodeNav {
 
 /// A name in the text, counted from 0: its line, first column, and the column
 /// after its last.
-type Word = (i32, i32, i32);
+pub(super) type Word = (i32, i32, i32);
 
 /// One editor's part: the underlined name and the box above it.
 pub(super) struct Link {
@@ -375,7 +387,7 @@ fn show_link(doc: &Doc, word: Word, hover: Option<Hover>, found: bool) {
 
 /// What the window knows, gathered on its thread; the rest of the question is
 /// read from the disk on a worker.
-struct Question {
+pub(super) struct Question {
     lang: Lang,
     file: OpenFile,
     word: Word,
@@ -389,7 +401,7 @@ struct Question {
 }
 
 impl Question {
-    fn new(app: &AppRc, doc: &Rc<Doc>, word: Word) -> Option<Question> {
+    pub(super) fn new(app: &AppRc, doc: &Rc<Doc>, word: Word) -> Option<Question> {
         let file = doc.open_file()?;
         let (lang, _) = lang_of(&file.path)?;
         let (line, start, end) = word;
@@ -422,7 +434,7 @@ impl Question {
     }
 
     /// Blocking: looks at folders.
-    fn query(self) -> Query {
+    pub(super) fn query(self) -> Query {
         let home = crate::paths::home();
         let home = home.canonicalize().unwrap_or(home);
         let folder = self.folder.and_then(|f| f.canonicalize().ok());
@@ -649,7 +661,7 @@ fn set_up(app: &AppRc, doc: &Rc<Doc>, word: Word, lang: Lang, missing: Missing) 
         dialog.present(Some(&app.window));
         return;
     }
-    if app.code_nav.installing.get() {
+    if app.code_nav.installing.get().is_some() {
         app.toast("Still downloading. Try again in a moment.");
         return;
     }
@@ -672,25 +684,42 @@ fn set_up(app: &AppRc, doc: &Rc<Doc>, word: Word, lang: Lang, missing: Missing) 
         let Some(app) = w.upgrade().filter(|_| response == "download") else {
             return;
         };
-        app.code_nav.installing.set(true);
-        app.toast(&format!("Downloading {what}…"));
-        let (weak, w, what) = (weak.clone(), w.clone(), what.clone());
-        glib::spawn_future_local(async move {
-            let result = gio::spawn_blocking(move || install::install(lang)).await;
-            let Some(app) = w.upgrade() else { return };
-            app.code_nav.installing.set(false);
-            match result {
-                Ok(Ok(())) => {
-                    app.toast(&format!("{what} is ready"));
-                    let here = editor::shown(&app).map(|(_, d)| d);
-                    if let Some(doc) = weak.upgrade().filter(|d| here.is_some_and(|h| Rc::ptr_eq(&h, d))) {
-                        go(&app, &doc, word);
-                    }
-                }
-                Ok(Err(message)) => app.toast(&message),
-                Err(_) => app.toast("The download was interrupted."),
+        let weak = weak.clone();
+        download(&app, lang, move |app| {
+            let here = editor::shown(app).map(|(_, d)| d);
+            if let Some(doc) = weak.upgrade().filter(|d| here.is_some_and(|h| Rc::ptr_eq(&h, d))) {
+                go(app, &doc, word);
             }
         });
     });
     dialog.present(Some(&app.window));
+}
+
+/// Download the server of `lang`, then do `then` if that worked.
+pub(super) fn download(app: &AppRc, lang: Lang, then: impl FnOnce(&AppRc) + 'static) {
+    if app.code_nav.installing.get().is_some() {
+        app.toast("Still downloading. Try again in a moment.");
+        return;
+    }
+    app.code_nav.installing.set(Some(lang));
+    super::code_suggest::setup_changed(app);
+    let what = install::describe(lang);
+    if !super::code_suggest::setup_shown(app) {
+        app.toast(&format!("Downloading {what}…"));
+    }
+    let w = app.weak();
+    glib::spawn_future_local(async move {
+        let result = gio::spawn_blocking(move || install::install(lang)).await;
+        let Some(app) = w.upgrade() else { return };
+        app.code_nav.installing.set(None);
+        super::code_suggest::setup_changed(&app);
+        match result {
+            Ok(Ok(())) => {
+                app.toast(&format!("{what} is ready"));
+                then(&app);
+            }
+            Ok(Err(message)) => app.toast(&message),
+            Err(_) => app.toast("The download was interrupted."),
+        }
+    });
 }

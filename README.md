@@ -228,6 +228,20 @@ optional first prompt, and start it in a new tab.
   your computer, start when first used and stop after 10 idle minutes. Python packages are looked up in the
   virtualenv active in the workspace's terminal, then the project's `.venv` or `venv`, then the system's Python; set
   another in **Settings → Editor**.
+- **Suggestions while typing** in editor tabs. In Python, JavaScript and TypeScript files the list knows your project's
+  names, a value's members after a dot, and the language's own; in other languages it offers the words of the file
+  (not in Markdown or plain text). ↑ ↓ move, Enter, Tab or a click inserts (after a name typed in full, Enter is a new line), Esc closes, and Ctrl+Space (⌃Space on
+  macOS) opens the list or, with it open, shows the selected name's signature and documentation. It uses the same
+  language servers as Go to definition: if one is missing, a bar above the text offers the download, and until then
+  the list has the file's words. Names that need an import are not offered. Switch it off in **Settings → Editor**.
+- **Code colours** in Python, JavaScript and TypeScript files (JSX and TSX too) show how the code is nested. Each
+  pair of brackets, each JSX tag and each Python keyword such as `if` / `elif` / `else` has a colour for its depth, a
+  thin line runs down each block (the one around the cursor is brighter), and each variable keeps one colour. A
+  bracket without a partner stays plain. The colours come from your theme; switch each kind off in
+  **Settings → Editor**. Minified and very dense code is left as it is.
+- **Highlight block** (F8, or Ctrl + right-click on Linux and ⌘ + right-click on macOS) draws a box around the block
+  at the cursor. **Dim outside block** (Shift+F8, or Alt / ⌥ + right-click) greys everything else. Repeat it for the block
+  around that one; Esc, moving the cursor or typing ends it.
 - The editor supports UTF-8 files up to 1 MiB. Autosave writes after one second of inactivity or when
   you leave the editor. Choose **Settings → Editor** to change the delay or turn autosave off.
   **Save**, Ctrl+S on Linux, and Cmd+S on macOS still save immediately and say "Saved" with the file name.
@@ -377,6 +391,9 @@ The CLI also supports splitting and focusing panes, reading recent output, and p
 | Next / previous change (diff tab) | F7 / Shift+F7 | F7 / Shift+F7 |
 | Go to definition (editor tab) | F12 or Ctrl+click | F12 or ⌘+click |
 | Go back (editor tab) | Ctrl+Alt+− | ⌃− |
+| Show suggestions, then their details (editor tab) | Ctrl+Space | ⌃Space |
+| Highlight block (editor tab) | F8 or Ctrl+right-click | F8 or ⌘+right-click |
+| Dim outside block (editor tab) | Shift+F8 or Alt+right-click | ⇧F8 or ⌥+right-click |
 
 **New tab** opens a terminal straight away on both platforms; the **+** button opens the launcher instead.
 **Open folder as workspace** has no Linux default because Ctrl+Shift+O is Split down.
@@ -390,8 +407,9 @@ Linux and macOS alike.
 
 On macOS, Source Control uses ⇧⌘G (not VS Code's ⌃⇧G) so Ctrl keys stay with the shell. F7 only moves
 between changes while a diff tab is shown; otherwise it reaches the terminal program. In the same way, F12 and ⌃−
-(Ctrl+Alt+− on Linux) move between definitions only while an editor tab has the focus. On Mac laptops F12 may need
-Fn, and ⌘-click takes the place of Ctrl-click, which is a right click on macOS.
+(Ctrl+Alt+− on Linux) move between definitions, F8 and Shift+F8 show a block, and Ctrl+Space (⌃Space on macOS too, as ⌘Space is Spotlight)
+shows suggestions, only while an editor tab has the focus. If macOS uses ⌃Space to switch between keyboard languages, set
+another key in **Settings → Shortcuts**; the list still opens as you type. On Mac laptops F8 and F12 may need Fn, and ⌘-click takes the place of Ctrl-click, which is a right click on macOS.
 
 See **Settings → Shortcuts** for the full list of remappable actions and your current bindings.
 [Complete Linux and macOS defaults](src/config.rs) · [Shortcut configuration](docs/CONFIGURATION.md)
@@ -420,8 +438,8 @@ from the UI. Source builds use Rust 1.87+ and require GTK 4.14+ development head
 OxiShell has no account system, telemetry, or network listener. The `oxi` CLI uses an owner-only Unix
 socket. Sending keystrokes through `oxi pane send` is disabled by default. Session restoration displays
 optional saved output as plain text and starts fresh shells. Resume commands wait for you to press Enter.
-The optional update check contacts GitHub to show a release notice. Go to definition downloads its language servers
-from the npm registry after you agree; they run locally and your code stays on your computer. [Security policy](SECURITY.md)
+The optional update check contacts GitHub to show a release notice. Go to definition and
+suggestions download their language servers from the npm registry after you agree; they run locally and your code stays on your computer. [Security policy](SECURITY.md)
 
 ## Roadmap
 

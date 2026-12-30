@@ -5,7 +5,10 @@ mod activity;
 mod agent_status;
 mod blocks;
 mod chips;
+mod code_colours;
 mod code_nav;
+mod code_suggest;
+mod code_view;
 pub mod compose_ui;
 mod corner_resize;
 mod desktop_notify;
@@ -2184,6 +2187,7 @@ impl App {
             .load_from_string(&(theme.css() + &theme.opacity_css(opacity) + &padding));
         self.inner.borrow_mut().theme = theme;
         editor::apply_diff_settings(self);
+        code_colours::restyle(self);
         {
             let w = self.weak();
             // The default theme re-colours terminals when the system switches light/dark.
@@ -2195,6 +2199,7 @@ impl App {
                         if native {
                             a.inner.borrow_mut().theme = crate::theme::default_theme(sm.is_dark());
                             a.apply_terminal_style();
+                            code_colours::restyle(&a);
                         }
                     }
                 });
@@ -2335,7 +2340,10 @@ impl App {
                         glib::Propagation::Proceed
                     };
                 }
-                if action == "go-to-definition" || action == "go-back" {
+                if matches!(
+                    action.as_str(),
+                    "go-to-definition" | "go-back" | "highlight-block" | "dim-outside-block" | "suggest"
+                ) {
                     // Only in an editor tab; a terminal program gets the key.
                     if !editor::has_focus(&a) {
                         return glib::Propagation::Proceed;
@@ -2626,6 +2634,9 @@ impl App {
             }
             "go-to-definition" => code_nav::go_at_cursor(self),
             "go-back" => code_nav::go_back(self),
+            "highlight-block" => code_colours::focus_block(self, code_colours::Focus::Highlight),
+            "dim-outside-block" => code_colours::focus_block(self, code_colours::Focus::Dim),
+            "suggest" => code_suggest::show_or_details(self),
             "compose-files" => {
                 if let Some(p) = focused {
                     compose_ui::open_picker(self, p);

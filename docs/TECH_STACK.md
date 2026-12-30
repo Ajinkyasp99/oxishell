@@ -30,6 +30,7 @@ session); Wayland testing in Phase 11.10 is limited to what can be run (e.g. a n
 | Notifications | `gio::Notification` (D-Bus via GApplication) |
 | Git | `git` CLI (porcelain v2) — avoids libgit2 build dependency |
 | Ports | parse `/proc/net/tcp{,6}` + `/proc/<pid>/fd` for panes' process trees |
+| Code structure | `tree-sitter` 0.25 with the Python, JavaScript and TypeScript grammars (MIT, C code built in; 0.27 needs Rust 1.90) |
 | Packaging | `cargo-deb` -> .deb |
 | License | GPL-3.0-or-later |
 

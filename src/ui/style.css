@@ -2084,3 +2084,68 @@ columnview.viewer-table > header > button {
   background-color: @oxi_active;
   box-shadow: inset 0 2px @accent_color;
 }
+
+/* Suggestions while typing (code_suggest.rs): GtkSourceView's popup. */
+GtkSourceAssistant.completion,
+GtkSourceAssistant.completion-info {
+  border: 1px solid @oxi_line_2;
+  border-radius: var(--r2);
+  background-color: @popover_bg_color;
+  color: @popover_fg_color;
+  box-shadow: 0 2px 8px alpha(black, 0.25);
+  outline: none;
+}
+GtkSourceAssistant.completion {
+  min-width: 280px;
+}
+GtkSourceAssistant.completion-info {
+  padding: var(--s2) var(--s3);
+}
+GtkSourceAssistant.completion list {
+  background: none;
+  margin: var(--s1);
+}
+GtkSourceAssistant.completion list row {
+  border-radius: var(--r1);
+}
+GtkSourceAssistant.completion list row:selected:not(:backdrop),
+GtkSourceAssistant.completion list row:selected {
+  background-color: alpha(@accent_bg_color, 0.32);
+  color: @popover_fg_color;
+}
+GtkSourceAssistant.completion list row cell.icon {
+  padding: 3px 4px 3px 8px;
+}
+GtkSourceAssistant.completion list row cell.typed-text {
+  min-height: 24px;
+}
+/* Its "Details" button is hidden: the shortcut shows the box. */
+GtkSourceAssistant.completion box.details {
+  min-height: 0;
+  padding: 0;
+  border: none;
+  background: none;
+}
+.suggest-function {
+  color: @purple_2;
+}
+.suggest-variable {
+  color: @blue_3;
+}
+.suggest-class {
+  color: @orange_3;
+}
+.suggest-keyword,
+.suggest-word {
+  color: @oxi_fg_2;
+}
+.suggest-setup {
+  padding: var(--s1) var(--s2) var(--s1) var(--s3);
+  border-bottom: 1px solid @oxi_line_2;
+  background-color: @popover_bg_color;
+  color: @popover_fg_color;
+}
+.suggest-setup button {
+  min-height: 24px;
+  padding: 2px 10px;
+}
