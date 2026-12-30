@@ -2,6 +2,7 @@
 //! addresses, UTF-16 columns, and turning results into [`Target`]s.
 
 use super::{Hover, Target};
+use crate::completion::{Item, Kind};
 use serde_json::Value;
 use std::io::{self, BufRead, Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -214,6 +215,54 @@ pub fn hover(result: &Value) -> Option<Hover> {
     (hover != Hover::default()).then_some(hover)
 }
 
+/// The names of a completion result, and whether they are all there are (else
+/// more letters need another question). `word_start` is where the typed name
+/// begins, in UTF-16 units. Left out: names that need an import, templates, and
+/// names that would rewrite text before the word.
+pub fn completion(result: &Value, word_start: usize) -> (Vec<Item>, bool) {
+    let list = result.as_array().or_else(|| result["items"].as_array());
+    let item = |v: &Value| {
+        let label = v["label"].as_str()?;
+        let edit = &v["textEdit"];
+        let range = edit.get("range").or_else(|| edit.get("insert"));
+        let start = range.and_then(|r| r["start"]["character"].as_u64());
+        let imports = v["additionalTextEdits"].as_array().is_some_and(|e| !e.is_empty());
+        if imports || v["insertTextFormat"] == 2 || start.is_some_and(|s| (s as usize) < word_start) {
+            return None;
+        }
+        let insert = edit["newText"].as_str().or_else(|| v["insertText"].as_str());
+        Some(Item {
+            label: label.into(),
+            insert: insert.unwrap_or(label).into(),
+            kind: match v["kind"].as_u64() {
+                Some(2..=4) => Kind::Function,
+                Some(7 | 8 | 13 | 22 | 25) => Kind::Class,
+                Some(14) => Kind::Keyword,
+                Some(5 | 10 | 20) => Kind::Property,
+                Some(9 | 17 | 19) => Kind::Module,
+                Some(1) => Kind::Word,
+                _ => Kind::Variable,
+            },
+            sort: v["sortText"].as_str().unwrap_or(label).into(),
+            raw: v.clone(),
+        })
+    };
+    let items = list.into_iter().flatten().filter_map(item).collect();
+    (items, result["isIncomplete"] != true)
+}
+
+/// Signature and documentation of a resolved completion item.
+pub fn details(item: &Value) -> Option<Hover> {
+    let docs = item.get("documentation").cloned().unwrap_or("".into());
+    match item["detail"].as_str().filter(|d| !d.is_empty()) {
+        Some(signature) => {
+            let signature = serde_json::json!({"language": "", "value": signature});
+            hover(&serde_json::json!({"contents": [signature, docs]}))
+        }
+        None => hover(&serde_json::json!({ "contents": docs })),
+    }
+}
+
 /// Markdown marks removed from one line, except in code.
 fn plain(line: &str, code: bool) -> String {
     if code {
@@ -329,6 +378,70 @@ mod tests {
         }
         let two = vec![func.clone(), target("/d.js", 10, 15, "function other() {}")];
         assert_eq!(tidy(two.clone()), two, "real choices stay");
+    }
+
+    #[test]
+    fn every_completion_shape() {
+        use crate::completion::Kind;
+        assert_eq!(completion(&Value::Null, 0), (vec![], true));
+        let edit = |a: u32, extra: Value| {
+            let mut item = json!({"label": "é", "kind": 6, "textEdit": {"newText": "é()", "range": range(0, a, 9)}});
+            item.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            item
+        };
+        let (items, all) = completion(
+            &json!({"isIncomplete": true, "items": [
+                {"label": "save", "kind": 2, "sortText": "09"},
+                {"label": "Item?", "kind": 7, "insertText": "Item"},
+                edit(4, json!({})),
+                edit(3, json!({})),
+                edit(4, json!({"additionalTextEdits": [{"newText": "import x", "range": range(0, 0, 0)}]})),
+                edit(4, json!({"insertTextFormat": 2})),
+                {"label": "both", "textEdit": {"newText": "both", "insert": range(0, 4, 5), "replace": range(0, 4, 9)}},
+                {"label": "before", "textEdit": {"newText": "x", "insert": range(0, 1, 5), "replace": range(0, 1, 9)}},
+                {"kind": 3},
+            ]}),
+            4,
+        );
+        assert!(!all);
+        let short: Vec<_> = items
+            .iter()
+            .map(|i| (i.label.as_str(), i.insert.as_str(), i.kind, i.sort.as_str()))
+            .collect();
+        assert_eq!(
+            short,
+            [
+                ("save", "save", Kind::Function, "09"),
+                ("Item?", "Item", Kind::Class, "Item?"),
+                ("é", "é()", Kind::Variable, "é"),
+                ("both", "both", Kind::Variable, "both"),
+            ]
+        );
+        assert_eq!(items[0].raw["sortText"], "09");
+        // A bare list is complete.
+        let (items, all) = completion(
+            &json!([{"label": "if", "kind": 14}, {"label": "os", "kind": 9}, {"label": "w", "kind": 1}]),
+            0,
+        );
+        assert!(all);
+        assert_eq!(
+            items.iter().map(|i| i.kind).collect::<Vec<_>>(),
+            [Kind::Keyword, Kind::Module, Kind::Word]
+        );
+    }
+
+    #[test]
+    fn details_of_a_suggestion() {
+        let pyright = json!({"label": "x", "documentation": {"kind": "markdown", "value": "```python\nx: int\n```\n---\nAn `x`."}});
+        let h = details(&pyright).unwrap();
+        assert_eq!((h.signature.as_str(), h.docs.as_str()), ("x: int", "An x."));
+        let typescript = json!({"detail": "(property) length: number", "documentation": "The length."});
+        let h = details(&typescript).unwrap();
+        assert_eq!(
+            (h.signature.as_str(), h.docs.as_str()),
+            ("(property) length: number", "The length.")
+        );
+        assert_eq!(details(&json!({"label": "x"})), None);
     }
 
     #[test]

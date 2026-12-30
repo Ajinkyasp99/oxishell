@@ -122,6 +122,67 @@ pub fn vivid(c: Rgb, slot: usize, bright: bool, dark_bg: bool) -> Rgb {
 const BLACK: Rgb = Rgb(0, 0, 0);
 const WHITE: Rgb = Rgb(255, 255, 255);
 
+/// Colours of code structure in the editor (see [`Theme::code_colours`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CodeColours {
+    /// Brackets, tags and blocks by depth, over and over.
+    pub depth: [Rgb; 5],
+    /// Variables by the number of their name, over and over.
+    pub names: [Rgb; 7],
+    /// Code outside the block in focus.
+    pub dim: Rgb,
+}
+
+const NAMES_ON_DARK: [Rgb; 7] = [
+    Rgb(0xf0, 0xa6, 0xa0),
+    Rgb(0xa8, 0xd0, 0x8d),
+    Rgb(0x8f, 0xc7, 0xf0),
+    Rgb(0xe3, 0xb7, 0xee),
+    Rgb(0xe8, 0xcf, 0x86),
+    Rgb(0x86, 0xd6, 0xcb),
+    Rgb(0xc0, 0xb6, 0xf5),
+];
+const NAMES_ON_LIGHT: [Rgb; 7] = [
+    Rgb(0xa3, 0x3a, 0x32),
+    Rgb(0x3d, 0x6e, 0x1f),
+    Rgb(0x14, 0x60, 0x8f),
+    Rgb(0x83, 0x38, 0x9a),
+    Rgb(0x7a, 0x5a, 0x00),
+    Rgb(0x0b, 0x6b, 0x62),
+    Rgb(0x57, 0x47, 0xa8),
+];
+/// Least contrast of code colours with the background. Lower than for grey text,
+/// so that light themes keep colours that can be told apart.
+const CODE_CONTRAST: f64 = 3.2;
+
+fn contrast(a: Rgb, b: Rgb) -> f64 {
+    let (a, b) = (a.luminance(), b.luminance());
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// `c`, moved toward white or black until it can be read on `background`.
+fn readable(c: Rgb, background: Rgb) -> Rgb {
+    let to = if contrast(WHITE, background) > contrast(BLACK, background) {
+        WHITE
+    } else {
+        BLACK
+    };
+    (0..=20)
+        .map(|i| c.mix(to, i as f64 / 20.0))
+        .find(|c| contrast(*c, background) >= CODE_CONTRAST)
+        .unwrap_or(to)
+}
+
+/// Too close to tell apart as neighbours.
+fn alike(a: Rgb, b: Rgb) -> bool {
+    distance(a, b) < 40.0
+}
+
+fn distance(a: Rgb, b: Rgb) -> f64 {
+    let d = |a: u8, b: u8| (a as f64 - b as f64).powi(2);
+    (d(a.0, b.0) + d(a.1, b.1) + d(a.2, b.2)).sqrt()
+}
+
 /// A colour that is either solid or a two-stop gradient.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Paint {
@@ -386,6 +447,31 @@ impl Theme {
         }
     }
 
+    /// Colours for brackets, blocks and variables in the editor, readable on the
+    /// theme's background.
+    pub fn code_colours(&self) -> CodeColours {
+        let (background, dark) = (self.background.average(), self.is_dark());
+        let (normal, bright) = self.vivid_palette();
+        let palette = if dark { bright } else { normal };
+        let mut depth = [WHITE; 5];
+        // Yellow, magenta, cyan, green, blue.
+        for (i, slot) in [3, 5, 6, 2, 4].into_iter().enumerate() {
+            let colour = readable(palette[slot], background);
+            let near = |c: Rgb| (i > 0 && alike(c, depth[i - 1])) || (i == 4 && alike(c, depth[0]));
+            depth[i] = if near(colour) {
+                readable(Rgb::from_hsl(SLOT_HUE[slot], 0.65, if dark { 0.65 } else { 0.38 }), background)
+            } else {
+                colour
+            };
+        }
+        let names = if dark { NAMES_ON_DARK } else { NAMES_ON_LIGHT };
+        CodeColours {
+            depth,
+            names: names.map(|c| readable(c, background)),
+            dim: background.mix(self.foreground, 0.34),
+        }
+    }
+
     /// The 16 ANSI colours with washed-out slots made vivid (see [`vivid`]).
     pub fn vivid_palette(&self) -> ([Rgb; 8], [Rgb; 8]) {
         let dark = self.background.average().luminance() < self.foreground.luminance();
@@ -596,6 +682,25 @@ mod tests {
         let light = default_theme(false).diff_colors();
         assert_eq!((light.add_line.3, light.add_char.3), (0.12, 0.28));
         assert_eq!(c.hatch.3, 0.08);
+    }
+
+    #[test]
+    fn code_colours_are_readable_and_distinct_in_every_theme() {
+        let mut same = default_theme(true);
+        same.bright[5] = same.bright[3];
+        same.bright[4] = same.bright[3];
+        for t in builtins().iter().cloned().chain([default_theme(true), default_theme(false), same]) {
+            let (c, background) = (t.code_colours(), t.background.average());
+            for x in c.depth.iter().chain(&c.names) {
+                assert!(contrast(*x, background) >= 3.2, "{}: {}", t.id, x.hex());
+            }
+            for i in 0..5 {
+                let (a, b) = (c.depth[i], c.depth[(i + 1) % 5]);
+                assert!(distance(a, b) >= 40.0, "{}: {} {}", t.id, a.hex(), b.hex());
+            }
+        }
+        let dracula = builtins().iter().find(|t| t.id == "dracula").unwrap().code_colours();
+        assert_eq!(dracula.depth[1].hex(), "#ff79c6", "a readable theme colour is used as it is");
     }
 
     fn solid_theme() -> Theme {

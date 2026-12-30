@@ -5,6 +5,7 @@
 //!
 //! Runs on Linux and macOS; needs Node.js and the npm registry.
 
+use oxishell::completion;
 use oxishell::lsp::client::OpenFile;
 use oxishell::lsp::service::{Answer, Query, Service};
 use oxishell::lsp::{install, lang_of, project, Lang};
@@ -54,6 +55,41 @@ fn ask(s: &Service, file: &Path, context: &str, name: &str, active: Option<&Path
         hover.signature
     );
     (found, hover.signature)
+}
+
+/// The names offered at the end of `text`, best first, as `file` with that text.
+fn suggested(s: &Service, file: &Path, text: &str, root: &Path) -> Vec<String> {
+    let line = text.rsplit('\n').next().unwrap();
+    let typed = line.rsplit(|c: char| !completion::in_word(c)).next().unwrap();
+    let (lang, language) = lang_of(file).unwrap();
+    let query = Query {
+        lang,
+        file: OpenFile {
+            path: file.into(),
+            language,
+            text: text.into(),
+        },
+        line: text.matches('\n').count(),
+        col: line.chars().count(),
+        name: typed.into(),
+        root: Some(root.into()),
+        env: project::python_env("", None, file, Some(root)),
+        unsaved: Vec::new(),
+    };
+    let start = Instant::now();
+    let (items, all) = s.complete(&query).unwrap();
+    let best = completion::rank(&items, typed);
+    let took = start.elapsed().as_millis();
+    let names: Vec<String> = best.iter().map(|(i, _)| items[*i].label.clone()).collect();
+    println!(
+        "{line:32} {took:>5} ms  {} names, all: {all}  {:?}",
+        items.len(),
+        &names[..names.len().min(9)]
+    );
+    if let Some((first, _)) = best.first() {
+        println!("{:42}  {:?}", "", s.details(&query, &items[*first].raw).unwrap());
+    }
+    names
 }
 
 #[test]
@@ -150,6 +186,22 @@ fn the_real_servers_answer() {
         uses.iter().any(|u| u == "used App.jsx:2") && uses.iter().any(|u| u == "used main.js:3"),
         "files that were never opened: {uses:?}"
     );
+
+    // Suggestions, as in VS Code; nothing that would need an import.
+    let typed = "broken = (1, 2)\n\ndef after(value):\n    return value\n\n";
+    let py = |end: &str| suggested(&s, &api, &format!("{typed}{end}"), &repo);
+    assert_eq!(py("br")[..4], ["break", "breakpoint", "broken", "BrokenPipeError"]);
+    assert_eq!(py("broken.")[..3], ["count", "index", "__add__"]);
+    assert_eq!(py("broken.se")[0], "__setattr__");
+    assert_eq!(py("get_dev"), Vec::<String>::new(), "defined in a file that is not imported");
+    assert_eq!(py("# br"), Vec::<String>::new());
+    let ts = |end: &str| suggested(&s, &web.join("src/new.ts"), &format!("const items = [1];\n{end}"), &web);
+    assert!(ts("items.pu").contains(&"push".to_string()));
+    assert_eq!(ts("ite")[0], "items");
+    assert!(!ts("makeS").contains(&"makeStore".to_string()), "not imported");
+    let js = suggested(&s, &main, "import { makeStore } from \"./store\";\nmakeStore().", &web);
+    assert!(js.contains(&"save".to_string()), "{js:?}");
+
     assert!(!base.join("cache/typescript").join("node_modules").exists());
     let downloaded: Vec<_> = std::fs::read_dir(base.join("cache/typescript"))
         .into_iter()

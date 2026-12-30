@@ -3,6 +3,7 @@ pub const APP_ID: &str = "dev.oxishell.Oxishell";
 
 pub mod agent_info;
 pub mod agents;
+pub mod completion;
 pub mod compose;
 pub mod config;
 pub mod editor;
@@ -22,6 +23,7 @@ pub mod scm;
 pub mod session;
 pub mod shellint;
 pub mod stats;
+pub mod syntax;
 pub mod sysstat;
 pub mod textdiff;
 pub mod theme;

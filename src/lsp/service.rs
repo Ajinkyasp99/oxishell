@@ -1,4 +1,4 @@
-//! Definitions, uses and hover texts, from the right server for a file.
+//! Definitions, uses, hover texts and suggestions, from the right server for a file.
 //!
 //! One server per language and project, started by the first question and
 //! stopped when idle. Calls block; questions to one server wait for each other.
@@ -7,6 +7,7 @@ use super::client::{Client, OpenFile};
 use super::install::{self, Missing};
 use super::project::{self, PythonEnv, Snapshot};
 use super::{wire, Hover, Lang, Target};
+use crate::completion::Item;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -15,6 +16,9 @@ use std::time::{Duration, Instant};
 
 /// The first answer includes reading the project.
 const TIMEOUT: Duration = Duration::from_secs(45);
+/// While typing, files changed on disk are looked for this often at most: it
+/// reads the times of the whole project.
+const LOOK_WHILE_TYPING: Duration = Duration::from_secs(5);
 /// Files opened for one "where is this used" without a `tsconfig.json`.
 const MAX_CANDIDATES: usize = 100;
 /// Largest file read to show a result's line.
@@ -25,9 +29,10 @@ const MAX_READ: u64 = 16 << 20;
 pub struct Query {
     pub lang: Lang,
     pub file: OpenFile,
-    /// From 0, in characters.
+    /// From 0, in characters. For suggestions the cursor, else the name's start.
     pub line: usize,
     pub col: usize,
+    /// For suggestions, the letters of it before the cursor.
     pub name: String,
     pub root: Option<PathBuf>,
     pub env: PythonEnv,
@@ -62,6 +67,8 @@ struct Running {
     client: Client,
     env: PythonEnv,
     seen: Option<Snapshot>,
+    /// When `seen` was last compared with the disk.
+    looked: Instant,
     used: Instant,
 }
 
@@ -94,7 +101,7 @@ impl Service {
 
     /// The hover text, and whether there is a definition to go to.
     pub fn hover(&self, q: &Query) -> Result<(Option<Hover>, bool), Error> {
-        self.ask(q, |s, r| {
+        self.ask(q, Duration::ZERO, |s, r| {
             let found = !s.locate(r, q, "textDocument/definition")?.is_empty();
             let hover = r.client.request("textDocument/hover", position(q), s.timeout)?;
             Ok((wire::hover(&hover), found))
@@ -103,7 +110,7 @@ impl Service {
 
     /// Where the name leads: its definition or, on the definition, its uses.
     pub fn go(&self, q: &Query) -> Result<Answer, Error> {
-        self.ask(q, |s, r| {
+        self.ask(q, Duration::ZERO, |s, r| {
             let found = s.locate(r, q, "textDocument/definition")?;
             let (line, col) = (q.line as u32 + 1, q.col as u32 + 1);
             let here = |t: &Target| t.path == q.file.path && t.line == line && (t.col..=t.end_col).contains(&col);
@@ -123,6 +130,25 @@ impl Service {
         })
     }
 
+    /// The names that can follow the letters typed at `q`, and whether they are
+    /// all there are: else more letters need another question.
+    pub fn complete(&self, q: &Query) -> Result<(Vec<Item>, bool), Error> {
+        self.ask(q, LOOK_WHILE_TYPING, |s, r| {
+            let result = r.client.request("textDocument/completion", position(q), s.timeout)?;
+            let line = q.file.text.split('\n').nth(q.line).unwrap_or("");
+            let start = q.col.saturating_sub(q.name.chars().count());
+            Ok(wire::completion(&result, wire::to_utf16(line, start)))
+        })
+    }
+
+    /// Signature and documentation of a name from [`Self::complete`].
+    pub fn details(&self, q: &Query, raw: &Value) -> Result<Option<Hover>, Error> {
+        self.ask(q, LOOK_WHILE_TYPING, |s, r| {
+            let item = r.client.request("completionItem/resolve", raw.clone(), s.timeout)?;
+            Ok(wire::details(&item))
+        })
+    }
+
     /// Stop servers not used for `idle`. Returns whether any is still running.
     pub fn stop_idle(&self, idle: Duration) -> bool {
         lock(&self.slots).retain(|_, slot| match slot.try_lock() {
@@ -137,8 +163,9 @@ impl Service {
         !lock(&self.slots).is_empty()
     }
 
-    /// Run `f` with the server for `q`, which knows the files as they are now.
-    fn ask<T>(&self, q: &Query, f: impl FnOnce(&Self, &mut Running) -> Result<T, String>) -> Result<T, Error> {
+    /// Run `f` with the server for `q`, which knows the open files as they are
+    /// now and the others as they were at most `age` ago.
+    fn ask<T>(&self, q: &Query, age: Duration, f: impl FnOnce(&Self, &mut Running) -> Result<T, String>) -> Result<T, Error> {
         let slot = lock(&self.slots).entry((q.lang, q.root.clone())).or_default().clone();
         let mut slot = lock(&slot);
         if slot.as_mut().is_some_and(|r| r.env != q.env || !r.client.alive()) {
@@ -146,17 +173,22 @@ impl Service {
         }
         if let Some(r) = slot.as_mut() {
             if let (Some(seen), Some(root)) = (r.seen.as_mut(), q.root.as_deref()) {
-                r.client.files_changed(&seen.refresh(root));
+                if r.looked.elapsed() >= age {
+                    r.client.files_changed(&seen.refresh(root));
+                    r.looked = Instant::now();
+                }
             }
         } else {
             let argv = (self.command)(q.lang).map_err(Error::Missing)?;
             // Looked at before the server starts, so no change is missed.
+            let looked = Instant::now();
             let seen = q.root.as_deref().map(|r| Snapshot::new(r, q.lang));
             let client = Client::start(&argv, q.root.as_deref(), settings(q.lang, &q.env), self.timeout)?;
             *slot = Some(Running {
                 client,
                 env: q.env.clone(),
                 seen,
+                looked,
                 used: Instant::now(),
             });
         }
@@ -242,6 +274,8 @@ fn settings(lang: Lang, env: &PythonEnv) -> Value {
                 // Only names are looked up: no error checking to pay for.
                 "typeCheckingMode": "off",
                 "diagnosticMode": "openFilesOnly",
+                // Suggestions insert a name, never an import.
+                "autoImportCompletions": false,
             }});
             if let Some(interpreter) = &env.interpreter {
                 python["pythonPath"] = json!(interpreter);
@@ -250,8 +284,12 @@ fn settings(lang: Lang, env: &PythonEnv) -> Value {
         }
         // Without this, TypeScript downloads type packages by itself.
         Lang::TypeScript => json!({
-            "js/ts": {"tsserver": {"automaticTypeAcquisition": {"enabled": false}}},
-            "typescript": {"disableAutomaticTypeAcquisition": true},
+            "js/ts": {
+                "tsserver": {"automaticTypeAcquisition": {"enabled": false}},
+                "suggest": {"autoImports": false},
+            },
+            "typescript": {"disableAutomaticTypeAcquisition": true, "suggest": {"autoImports": false}},
+            "javascript": {"suggest": {"autoImports": false}},
         }),
     }
 }
@@ -395,6 +433,62 @@ mod tests {
         assert_eq!(none.go(&q), Err(Error::Missing(Missing::Server)));
         let broken = Service::with(Box::new(|_| Ok(vec!["/no/such/server".into()])), Duration::from_secs(1));
         assert!(matches!(broken.go(&q), Err(Error::Failed(_))));
+    }
+
+    /// Typing at the end of `line`, the last line of main.js.
+    fn typing(p: &Project, line: &str) -> Query {
+        let mut q = p.at("main.js", 0, "helper");
+        q.file.text = format!("helper();\n{line}");
+        q.line = 1;
+        q.col = line.chars().count();
+        let name = line.rsplit(|c: char| !crate::completion::in_word(c)).next().unwrap();
+        q.name = name.into();
+        q
+    }
+
+    fn labels(s: &Service, q: &Query) -> Vec<String> {
+        s.complete(q).unwrap().0.into_iter().map(|i| i.label).collect()
+    }
+
+    #[test]
+    fn suggestions_of_a_server() {
+        use crate::completion::Kind;
+        let Some(s) = fake() else { return };
+        let p = Project::new("complete");
+        for before in ["", "/* 😀 */ "] {
+            let q = typing(&p, &format!("{before}hel"));
+            let (items, all) = s.complete(&q).unwrap();
+            assert!(!all, "ask again for more letters");
+            // The half-typed word is TypeScript's; `completion::drop_echo` removes it.
+            let found: Vec<_> = items.iter().map(|i| (i.insert.as_str(), i.kind)).collect();
+            let wanted = [("hel", Kind::Word), ("helper", Kind::Function)];
+            assert_eq!(found, wanted, "no imports, no edits before the word");
+            let hover = s.details(&q, &items[1].raw).unwrap().unwrap();
+            assert_eq!(hover.signature, "function helper()");
+        }
+        assert_eq!(labels(&s, &typing(&p, "obj.")), ["alpha", "beta"]);
+        assert_eq!(labels(&s, &typing(&p, "nothing")), ["nothing"]);
+    }
+
+    #[test]
+    fn typing_does_not_scan_the_project() {
+        let Some(s) = fake() else { return };
+        let p = Project::new("scan");
+        assert_eq!(labels(&s, &typing(&p, "hel")), ["hel", "helper"]);
+        p.write("lib.js", "function helium() {}\n");
+        assert_eq!(labels(&s, &typing(&p, "hel")), ["hel", "helper"], "looked a moment ago");
+        s.go(&p.at("main.js", 0, "helper")).unwrap();
+        assert_eq!(labels(&s, &typing(&p, "hel")), ["hel", "helium"]);
+    }
+
+    #[test]
+    fn suggestions_never_add_imports() {
+        let py = settings(Lang::Python, &PythonEnv::default());
+        assert_eq!(py["python"]["analysis"]["autoImportCompletions"], false);
+        let ts = settings(Lang::TypeScript, &PythonEnv::default());
+        for section in ["js/ts", "typescript", "javascript"] {
+            assert_eq!(ts[section]["suggest"]["autoImports"], false, "{section}");
+        }
     }
 
     #[test]

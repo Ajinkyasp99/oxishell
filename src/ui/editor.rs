@@ -265,6 +265,10 @@ pub(super) struct Doc {
     card_default_app: gtk4::Button,
     /// Go to definition, in languages that have it.
     link: std::cell::OnceCell<super::code_nav::Link>,
+    /// Code colours, in languages that have them.
+    colours: std::cell::OnceCell<super::code_colours::Colours>,
+    /// Suggestions while typing.
+    suggest: std::cell::OnceCell<super::code_suggest::Suggest>,
     /// Opened by a jump into a package or the standard library: read-only, so
     /// autosave can't write a stray key press there. Holds the project it was
     /// opened from, if any.
@@ -382,7 +386,7 @@ impl Doc {
         buffer.set_style_scheme(style_scheme().as_ref());
         let language = sourceview5::LanguageManager::default().guess_language(Some(&path), None);
         buffer.set_language(language.as_ref());
-        let view = sourceview5::View::with_buffer(&buffer);
+        let view: sourceview5::View = super::code_view::CodeView::new(&buffer).upcast();
         view.set_widget_name("editor-text");
         view.add_css_class("editor-view");
         view.set_monospace(true);
@@ -514,6 +518,8 @@ impl Doc {
             mode_buttons,
             card_default_app,
             link: Default::default(),
+            colours: Default::default(),
+            suggest: Default::default(),
             library: RefCell::new(None),
             select: Cell::new(0),
             finding: Cell::new(false),
@@ -565,6 +571,10 @@ impl Doc {
         }
         if self.mode == Mode::Edit && crate::lsp::lang_of(&self.path).is_some() {
             super::code_nav::attach(app, self);
+        }
+        if self.mode == Mode::Edit {
+            super::code_colours::attach(app, self);
+            super::code_suggest::attach(app, self);
         }
         if let (Some(d), Mode::Diff(src)) = (&self.diff, &self.mode) {
             self.connect_diff(app, d, src.clone());
@@ -1701,6 +1711,27 @@ impl Doc {
 
     pub(super) fn set_link(&self, link: super::code_nav::Link) {
         let _ = self.link.set(link);
+    }
+
+    pub(super) fn colours(&self) -> Option<&super::code_colours::Colours> {
+        self.colours.get()
+    }
+
+    pub(super) fn set_colours(&self, colours: super::code_colours::Colours) {
+        let _ = self.colours.set(colours);
+    }
+
+    pub(super) fn suggest(&self) -> Option<&super::code_suggest::Suggest> {
+        self.suggest.get()
+    }
+
+    pub(super) fn set_suggest(&self, suggest: super::code_suggest::Suggest) {
+        let _ = self.suggest.set(suggest);
+    }
+
+    /// The text is being replaced by the file's.
+    pub(super) fn is_replacing(&self) -> bool {
+        self.replacing.get()
     }
 
     pub(super) fn library_root(&self) -> Option<Option<PathBuf>> {

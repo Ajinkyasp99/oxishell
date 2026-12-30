@@ -12,6 +12,8 @@
  │ tabs.rs     tab bar (terminal + file tabs) and stack of tab pages, reorder   │
  │ editor.rs   editor + diff tabs: GtkSourceView, save/autosave, preview/pin    │
  │ code_nav.rs go to definition: Ctrl/⌘ hover and click, results, setup, back  │
+ │ code_suggest.rs suggestions while typing: popup, details, download bar       │
+ │ code_colours.rs brackets, guides, names, block focus; drawn by code_view.rs  │
  │ file_view.rs image + read-only table viewers in file tabs, auto-reload       │
  │ diff_view.rs side-by-side/inline diff: aligned views, folds, ruler, blocks   │
  │ project_files.rs right panel: explorer, Find files, Source Control page      │
@@ -34,6 +36,8 @@
  │ paths.rs   XDG paths, private dirs, atomic writes                             │
  │ project_search.rs  project files (git ls-files or walk), name/content find    │
  │ lsp/       language servers: install (npm ci), client, project + Python env   │
+ │ completion.rs  suggestions: matching, order, words of a file (no GTK)        │
+ │ syntax.rs  structure of Python/JS/TS code for code colours (tree-sitter)     │
  │ scm.rs     git CLI: porcelain v2 status, show HEAD/index, stage/commit/push  │
  │ textdiff.rs line + word diff (similar), alignment gaps, folds, apply/revert  │
  │ stats.rs   local agent activity: sessions, work time, resumes, tokens/day     │
@@ -57,6 +61,16 @@
   folder but its interpreter is never run, so hovering in a cloned repository can't execute its code. Servers are
   pinned with checksums in `src/lsp/locks` (to update one: change the version in `package.json` and
   `lsp/install.rs`, run `npm install --package-lock-only` there, then `cargo test --test lsp_real -- --ignored`).
+- **Suggestions** fill GtkSourceView's completion popup from one provider per editor tab. A question to the language
+  server runs on a worker, one per tab at a time; until the answer is there, the list is narrowed from the names already known, and
+  an answer is dropped if the cursor has left the word. `completion::rank` orders by how the letters match, then by the
+  server's order. Changed files are looked for at most every 5 s while typing. The popup's clicks, wheel and
+  height are corrected in `code_suggest.rs`, found by GtkSourceView's widget type names (checked with 5.12): if those change, its own
+  behaviour is back (two clicks to insert) and nothing breaks. The same code runs on Linux and macOS.
+- **Code colours** come from `syntax::read`, run on a worker thread 50 ms after the last change, one read at a time;
+  a result for an older text is dropped. Colours are `GtkTextTag`s on the lines in sight ± 200 (fewer in dense code, as tagging
+  blocks the main thread) and the guides and box are drawn under the text, so neither is an edit. Brackets and tags
+  without a partner are blanked and the text read again, since one of them can hide the code after it from the parser. The same code runs on Linux and macOS.
 - **VTE owns the PTY.** We pass env (`OXISHELL_PANE_ID`, `OXISHELL_WORKSPACE_ID`, `OXISHELL_SOCKET`,
   `TERM_PROGRAM=oxishell`) at spawn. Input sent before the shell is ready is queued until the tty
   leaves canonical mode and output is quiet (VTE drops input sent before the PTY exists).

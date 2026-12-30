@@ -1,7 +1,8 @@
 // A tiny language server for tests: `function name(` and `def name(` define a
 // name, every other mention is a use. Names with a meaning of their own:
 // `crash` ends the server, `hang` never gets an answer, `two` has two
-// definitions, `outside` is defined in $FAKE_LSP_LIBRARY.
+// definitions, `outside` is defined in $FAKE_LSP_LIBRARY. Suggestions are the
+// defined names that start with the typed letters, after $FAKE_LSP_DELAY ms.
 const fs = require("fs");
 const path = require("path");
 const { fileURLToPath, pathToFileURL } = require("url");
@@ -27,12 +28,32 @@ const mentions = (file, name) =>
       place: place(file, n, m.index, name),
     })));
 
+// Suggestions at a place, among them two that oxishell must leave out.
+function suggest(file, { line, character }) {
+  const before = text(file).split("\n")[line].slice(0, character);
+  if (/\.\w*$/.test(before)) return [{ label: "alpha", kind: 2 }, { label: "beta", kind: 5 }];
+  const typed = /[\w$]*$/.exec(before)[0];
+  // TypeScript lists the half-typed word itself, as text.
+  const echo = file.endsWith(".js") && typed ? [{ label: typed, kind: 1 }] : [];
+  const names = files().flatMap((f) => [...text(f).matchAll(/(?:function|def) ([\w$]+)/g)].map((m) => m[1]));
+  const start = { line, character: 0 };
+  return [
+    ...echo,
+    ...[...new Set(names)].filter((n) => n.startsWith(typed)).map((label) => ({ label, kind: 3 })),
+    { label: typed + "Import", additionalTextEdits: [{ range: { start, end: start }, newText: "import" }] },
+    ...(before === typed ? [] : [{ label: typed + "Edit", textEdit: { range: { start, end: { line, character } }, newText: "x" } }]),
+  ];
+}
+
 function answer(method, params) {
+  if (method === "completionItem/resolve")
+    return { ...params, documentation: { kind: "markdown", value: "```js\nfunction " + params.label + "()\n```\n---\nAbout `" + params.label + "`." } };
   if (method === "initialize") {
     root = params.rootUri && fileURLToPath(params.rootUri);
     return { capabilities: {} };
   }
   const file = fileURLToPath(params.textDocument.uri);
+  if (method === "textDocument/completion") return { isIncomplete: true, items: suggest(file, params.position) };
   const line = text(file).split("\n")[params.position.line];
   const word = [...line.matchAll(/\w+/g)].find(
     (m) => m.index <= params.position.character && params.position.character <= m.index + m[0].length);
@@ -61,7 +82,9 @@ function receive({ id, method, params }) {
     const result = answer(method, params);
     if (result === undefined) return;
     const body = JSON.stringify({ jsonrpc: "2.0", id, result });
-    process.stdout.write(`Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`);
+    const send = () => process.stdout.write(`Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`);
+    if (method === "textDocument/completion" && process.env.FAKE_LSP_DELAY) setTimeout(send, +process.env.FAKE_LSP_DELAY);
+    else send();
   }
 }
 

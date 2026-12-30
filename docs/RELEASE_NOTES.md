@@ -1,5 +1,17 @@
 # Release notes
 
+## 1.6.0 — 2026-12-30
+
+- **Suggestions while typing.** Editor tabs offer names as you type: from your project and its packages in Python,
+  JavaScript and TypeScript, and from the words of the file in other languages. Enter, Tab or a click inserts;
+  Ctrl+Space (⌃Space on macOS) opens the list and shows signatures and documentation. If a language server is
+  missing, a bar offers to download it. The switch is in **Settings → Editor**.
+- **Code colours.** In Python, JavaScript and TypeScript files, brackets, JSX tags and Python keywords are coloured
+  by depth, a line runs down each block, and each variable keeps one colour. The colours follow your theme, and
+  **Settings → Editor** has a switch for each.
+- **Highlight block and Dim outside block.** F8 draws a box around the block at the cursor and Shift+F8 greys everything
+  else; press again for the block around it. Also Ctrl/⌘ + right-click and Alt/⌥ + right-click.
+
 ## 1.5.0 — 2026-12-26
 
 - **Go to definition.** In Python, JavaScript and TypeScript files, Ctrl-click a name (⌘-click on macOS) or

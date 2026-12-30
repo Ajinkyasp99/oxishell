@@ -82,6 +82,9 @@ pub const SHORTCUT_SECTIONS: &[(&str, &[&str])] = &[
             "prev-change",
             "go-to-definition",
             "go-back",
+            "highlight-block",
+            "dim-outside-block",
+            "suggest",
             "zoom-in",
             "zoom-out",
             "zoom-reset",
@@ -1198,6 +1201,47 @@ fn editor_page(app: &AppRc, cfg: &Config, ap: &Ap) -> adw::PreferencesPage {
             ap(&move |c| c.editor.command = text.clone());
         });
     }
+
+    let colours = group(
+        &p,
+        "Code colours",
+        "For Python, JavaScript and TypeScript files. Colours follow the theme.",
+    );
+    let on = cfg.editor.colors;
+    switch(&colours, ap, "Brackets", "Each pair coloured by depth", on.brackets, |c, v| {
+        c.editor.colors.brackets = v
+    });
+    switch(&colours, ap, "Block guides", "A line down each block", on.guides, |c, v| {
+        c.editor.colors.guides = v
+    });
+    switch(&colours, ap, "JSX tags", "Opening and closing tag match", on.jsx_tags, |c, v| {
+        c.editor.colors.jsx_tags = v
+    });
+    switch(
+        &colours,
+        ap,
+        "Python keywords",
+        "if, elif and else share a colour",
+        on.keywords,
+        |c, v| c.editor.colors.keywords = v,
+    );
+    switch(&colours, ap, "Variables", "Each name keeps one colour", on.variables, |c, v| {
+        c.editor.colors.variables = v
+    });
+
+    let suggest = group(
+        &p,
+        "Suggestions",
+        "Names from Python, JavaScript and TypeScript projects; in other languages, words from the file.",
+    );
+    switch(
+        &suggest,
+        ap,
+        "Suggest while typing",
+        "Enter or Tab inserts, Esc closes",
+        cfg.editor.suggestions,
+        |c, v| c.editor.suggestions = v,
+    );
 
     let nav = group(
         &p,
